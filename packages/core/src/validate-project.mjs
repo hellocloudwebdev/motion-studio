@@ -97,6 +97,11 @@ export function validateProject(project) {
         else targetIds.add(target.id);
       } else if (target && typeof target.id === 'string' && target.id.trim()) targetIds.add(target.id);
       if (target?.fit !== undefined && !DELIVERY_FITS.has(target.fit)) issues.push(issue('INVALID_DELIVERY_FIT', `${tp}.fit`, 'Delivery fit must be one of contain, cover or stretch when provided.'));
+      if (target?.preset !== undefined && (typeof target.preset !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(target.preset))) issues.push(issue('INVALID_DELIVERY_PRESET', `${tp}.preset`, 'Delivery preset must be a lowercase kebab-case identifier.'));
+      for (const rateField of ['videoBitrate', 'maxrate', 'bufsize', 'audioBitrate']) {
+        if (target?.[rateField] !== undefined && (typeof target[rateField] !== 'string' || !/^\d{1,6}[kKmM]$/.test(target[rateField]))) issues.push(issue('INVALID_DELIVERY_BITRATE', `${tp}.${rateField}`, `${rateField} must match <digits>k or <digits>M.`));
+      }
+      if (target?.audioSampleRate !== undefined && ![44100, 48000, 96000].includes(target.audioSampleRate)) issues.push(issue('INVALID_AUDIO_SAMPLE_RATE', `${tp}.audioSampleRate`, 'audioSampleRate must be 44100, 48000, or 96000.'));
     });
     if (project.delivery.primaryTargetId !== undefined && !targetIds.has(project.delivery.primaryTargetId)) issues.push(issue('INVALID_PRIMARY_TARGET_ID', '$.delivery.primaryTargetId', 'primaryTargetId must reference a declared delivery target id.'));
   }

@@ -4,6 +4,9 @@ import { access, mkdir, stat, writeFile } from 'node:fs/promises';
 
 // P3.3 deterministic audio-reactive analysis (frame-bound envelope contract).
 export { analyzeAudioEnvelope, downsampleEnvelope, envelopeToChartData } from './audio-reactive.mjs';
+// M1.3 platform export presets and safe subtitle-style helpers.
+export { PLATFORM_EXPORT_PRESETS, resolvePlatformPreset, formatSubtitleForceStyle, validateSubtitleLanguage, validateBitrate, validateAudioSampleRate, validatePixelFormat } from './presets.mjs';
+import { formatSubtitleForceStyle, validateAudioSampleRate, validateBitrate, validatePixelFormat } from './presets.mjs';
 
 function assertSafePath(value, label) {
   if (typeof value !== 'string' || !value.trim()) throw new Error(label + ' must be a non-empty path.');
@@ -33,7 +36,30 @@ export function parseProbeOutput(text) {
   const video = (value.streams || []).find(stream => stream.codec_type === 'video');
   const audio = (value.streams || []).find(stream => stream.codec_type === 'audio');
   if (!video) throw new Error('No video stream found.');
-  return { durationSeconds: Number(value.format?.duration || video.duration || 0), width: video.width, height: video.height, frameRate: video.avg_frame_rate || video.r_frame_rate, videoCodec: video.codec_name, audioCodec: audio?.codec_name || null, hasAudio: Boolean(audio) };
+  const pixFmt = video.pix_fmt || null;
+  const hasAlpha = pixFmt ? /^(rgba|argb|bgra|abgr|rgba64|yuva|ya\d|pal8|gbrap)/i.test(pixFmt) : false;
+  const videoBitRate = Number.isFinite(Number(video.bit_rate)) ? Number(video.bit_rate) : null;
+  const audioSampleRate = Number.isFinite(Number(audio?.sample_rate)) ? Number(audio.sample_rate) : null;
+  const audioChannels = Number.isInteger(audio?.channels) ? audio.channels : null;
+  const audioBitRate = Number.isFinite(Number(audio?.bit_rate)) ? Number(audio.bit_rate) : null;
+  return {
+    durationSeconds: Number(value.format?.duration || video.duration || 0),
+    width: video.width,
+    height: video.height,
+    frameRate: video.avg_frame_rate || video.r_frame_rate,
+    videoCodec: video.codec_name,
+    pixFmt,
+    colorSpace: video.color_space || null,
+    colorPrimaries: video.color_primaries || null,
+    colorTransfer: video.color_transfer || null,
+    hasAlpha,
+    videoBitRate,
+    audioCodec: audio?.codec_name || null,
+    hasAudio: Boolean(audio),
+    audioSampleRate,
+    audioChannels,
+    audioBitRate
+  };
 }
 
 const SAFE_VIDEO_CODECS = new Set(['libx264', 'libx265', 'prores_ks', 'libvpx-vp9']);
@@ -110,10 +136,17 @@ function buildOverlayChain(overlays, baseLabel, width, height) {
   return { filters, finalLabel: current };
 }
 
-export function buildFinalizationPlan({ input, output, width, height, fps, durationSeconds, videoCodec = 'libx264', audioCodec = 'aac', crf = 18, audioInputs = [], subtitlePath, burnSubtitles = false, audioRequired = false, overlays = [] } = {}) {
+export function buildFinalizationPlan({ input, output, width, height, fps, durationSeconds, videoCodec = 'libx264', audioCodec = 'aac', crf = 18, videoBitrate, maxrate, bufsize, audioBitrate, audioSampleRate, pixelFormat, audioInputs = [], subtitlePath, burnSubtitles = false, subtitleStyle = null, audioRequired = false, overlays = [] } = {}) {
   const base = buildTranscodePlan({ input, output, width, height, fps, videoCodec, audioCodec, crf });
   if (durationSeconds !== undefined && (!Number.isFinite(durationSeconds) || durationSeconds <= 0)) throw new Error('durationSeconds must be a positive finite number.');
   if (!SAFE_VIDEO_CODECS.has(videoCodec) || !SAFE_AUDIO_CODECS.has(audioCodec)) throw new Error('Codec is not in the delivery allowlist.');
+  const safeVideoBitrate = validateBitrate(videoBitrate, 'videoBitrate');
+  const safeMaxrate = validateBitrate(maxrate, 'maxrate');
+  const safeBufsize = validateBitrate(bufsize, 'bufsize');
+  const safeAudioBitrate = validateBitrate(audioBitrate, 'audioBitrate');
+  const safeAudioSampleRate = validateAudioSampleRate(audioSampleRate);
+  const safePixelFormat = validatePixelFormat(pixelFormat);
+  const forceStyle = burnSubtitles ? formatSubtitleForceStyle(subtitleStyle) : null;
   if (!Array.isArray(audioInputs)) throw new Error('audioInputs must be an array.');
   const normalizedAudio = audioInputs.map((source, index) => {
     const file = assertSafePath(source.path, 'audio input ' + index);
@@ -122,7 +155,7 @@ export function buildFinalizationPlan({ input, output, width, height, fps, durat
     const fadeIn = Number(source.fadeInSeconds || 0), fadeOut = Number(source.fadeOutSeconds || 0);
     if (!Number.isFinite(offset) || offset < 0 || !Number.isFinite(volume) || volume < 0 || volume > 4 || duration !== null && (!Number.isFinite(duration) || duration <= 0) || !Number.isFinite(fadeIn) || fadeIn < 0 || !Number.isFinite(fadeOut) || fadeOut < 0 || fadeOut && duration === null || duration !== null && fadeIn + fadeOut > duration) throw new Error('Invalid audio offset, gain, cue duration or fade range.');
     if (source.duckAgainstNarration !== undefined && typeof source.duckAgainstNarration !== 'boolean') throw new Error('duckAgainstNarration must be boolean.');
-    return { path: file, offset, volume, duration, fadeIn, fadeOut, duckAgainstNarration: source.duckAgainstNarration === true, label: ['narration', 'music', 'sfx'].includes(source.kind) ? source.kind : 'audio' };
+    return { path: file, offset, volume, duration, fadeIn, fadeOut, duckAgainstNarration: source.duckAgainstNarration === true, label: ['narration', 'music', 'sfx', 'ambience'].includes(source.kind) ? source.kind : 'audio' };
   });
   if (audioRequired && !normalizedAudio.length) throw new Error('This delivery requires audio, but no audio inputs were supplied.');
   const normalizedOverlays = normalizeOverlays(overlays, { width: Math.round(width), height: Math.round(height), fps });
@@ -135,7 +168,8 @@ export function buildFinalizationPlan({ input, output, width, height, fps, durat
   let videoLabel = 'vbase';
   if (subtitlePath && burnSubtitles) {
     const escaped = assertSafePath(subtitlePath, 'subtitle').replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
-    filters.push("[vbase]subtitles='" + escaped + "'[vsub]");
+    const styleOption = forceStyle ? ":force_style='" + forceStyle + "'" : '';
+    filters.push("[vbase]subtitles='" + escaped + "'" + styleOption + '[vsub]');
     videoLabel = 'vsub';
   } else if (subtitlePath) {
     // Subtitles are packaged as sidecar files unless burnSubtitles is set.
@@ -179,15 +213,24 @@ export function buildFinalizationPlan({ input, output, width, height, fps, durat
   args.push('-filter_complex', filters.join(';'), '-map', '[vout]');
   if (normalizedAudio.length) args.push('-map', '[aout]'); else args.push('-map', '0:a?');
   args.push('-c:v', videoCodec);
-  if (videoCodec === 'prores_ks') args.push('-profile:v', '3', '-pix_fmt', 'yuv422p10le');
-  else if (videoCodec === 'libvpx-vp9') args.push('-crf', String(Math.round(crf)), '-b:v', '0', '-pix_fmt', 'yuv420p');
-  else args.push('-crf', String(Math.round(crf)), '-pix_fmt', 'yuv420p');
+  if (videoCodec === 'prores_ks') args.push('-profile:v', '3', '-pix_fmt', safePixelFormat || 'yuv422p10le');
+  else if (videoCodec === 'libvpx-vp9') {
+    args.push('-crf', String(Math.round(crf)), '-b:v', safeVideoBitrate || '0', '-pix_fmt', safePixelFormat || 'yuv420p');
+  } else {
+    args.push('-crf', String(Math.round(crf)));
+    if (safeMaxrate) args.push('-maxrate', safeMaxrate);
+    if (safeBufsize) args.push('-bufsize', safeBufsize);
+    if (safeVideoBitrate && !safeMaxrate) args.push('-b:v', safeVideoBitrate);
+    args.push('-pix_fmt', safePixelFormat || 'yuv420p');
+  }
   args.push('-c:a', audioCodec);
-  if (audioCodec === 'aac') args.push('-b:a', '192k');
+  if (safeAudioBitrate && audioCodec !== 'pcm_s16le') args.push('-b:a', safeAudioBitrate);
+  else if (audioCodec === 'aac') args.push('-b:a', '192k');
+  if (safeAudioSampleRate) args.push('-ar', String(safeAudioSampleRate));
   if (durationSeconds !== undefined) args.push('-t', Number(durationSeconds).toFixed(6));
   if (!target.toLowerCase().endsWith('.webm')) args.push('-movflags', '+faststart');
   args.push(target);
-  return { executable: 'ffmpeg', args, input: inputs[0], inputs, output: target, expected: { width: Math.round(width), height: Math.round(height), fps, durationSeconds, videoCodec, audioCodec, audioRequired, hasAudio: normalizedAudio.length > 0 }, audio: normalizedAudio, overlays: normalizedOverlays, subtitlePath: subtitlePath ? assertSafePath(subtitlePath, 'subtitle') : null };
+  return { executable: 'ffmpeg', args, input: inputs[0], inputs, output: target, expected: { width: Math.round(width), height: Math.round(height), fps, durationSeconds, videoCodec, audioCodec, audioBitrate: safeAudioBitrate || (audioCodec === 'aac' ? '192k' : null), audioSampleRate: safeAudioSampleRate || null, pixelFormat: safePixelFormat || (videoCodec === 'prores_ks' ? 'yuv422p10le' : 'yuv420p'), videoBitrate: safeVideoBitrate || null, maxrate: safeMaxrate || null, audioRequired, hasAudio: normalizedAudio.length > 0 }, audio: normalizedAudio, overlays: normalizedOverlays, subtitlePath: subtitlePath ? assertSafePath(subtitlePath, 'subtitle') : null, subtitleStyle: forceStyle };
 }
 
 export function runMediaCommand(executable, args, { cwd, signal, onProgress = () => {} } = {}) {
@@ -232,7 +275,7 @@ export async function finalizeMedia(options = {}) {
   if (!outputStat.isFile() || outputStat.size === 0) throw new Error('FFmpeg returned without a non-empty output file.');
   const media = await probeMedia(plan.output, options);
   const result = inspectMedia(media, { width: plan.expected.width, height: plan.expected.height, fps: plan.expected.fps, durationSeconds: plan.expected.durationSeconds, durationToleranceSeconds: 1 / plan.expected.fps + 0.02, audioRequired: plan.expected.audioRequired });
-  const receipt = { output: plan.output, bytes: outputStat.size, verified: result.passed, media: result.media, checks: result, createdAt: new Date().toISOString(), input: plan.input, audio: plan.audio, overlays: plan.overlays, subtitlePath: plan.subtitlePath };
+  const receipt = { output: plan.output, bytes: outputStat.size, verified: result.passed, media: result.media, checks: result, createdAt: new Date().toISOString(), input: plan.input, audio: plan.audio, overlays: plan.overlays, subtitlePath: plan.subtitlePath, subtitleStyle: plan.subtitleStyle };
   if (!result.passed) throw Object.assign(new Error('Final media failed independent FFprobe inspection.'), { receipt });
   return receipt;
 }
@@ -580,6 +623,119 @@ export async function compositeEngineLayers(options = {}) {
   const receipt = { output: plan.output, bytes: outputStat.size, verified: Object.values(checks).every(Boolean), checks, media, frameCount, expected: plan.expected, overlayCount: plan.overlays.length, createdAt: new Date().toISOString() };
   if (!receipt.verified) throw Object.assign(new Error('Composited segment failed FFprobe verification: ' + Object.entries(checks).filter(([, passed]) => !passed).map(([name]) => name).join(', ')), { receipt });
   return receipt;
+}
+
+// M1.3 audio stems and alternate mixdown exports: isolates individual track
+// families (narration, music, sfx, ambience) plus music-and-sfx (M&E /
+// instrumental) and full mix into verified standalone audio files.
+const ALLOWED_STEM_KINDS = new Set(['narration', 'music', 'sfx', 'ambience', 'music-and-sfx', 'mix']);
+const STEM_EXT_BY_CODEC = { pcm_s16le: 'wav', aac: 'm4a', libmp3lame: 'mp3', libopus: 'ogg' };
+
+function selectStemInputs(audioInputs, kind) {
+  if (!ALLOWED_STEM_KINDS.has(kind)) throw new Error('Unsupported audio stem kind: ' + kind);
+  return audioInputs.filter(entry => {
+    const label = ['narration', 'music', 'sfx', 'ambience'].includes(entry?.kind) ? entry.kind : 'audio';
+    if (kind === 'mix') return true;
+    if (kind === 'music-and-sfx') return label !== 'narration';
+    return label === kind;
+  });
+}
+
+export function buildAudioStemPlan({ audioInputs, output, kind = 'mix', durationSeconds, audioCodec = 'pcm_s16le', audioSampleRate = 48000, audioBitrate } = {}) {
+  if (!Array.isArray(audioInputs) || !audioInputs.length) throw new Error('Audio stem export requires a non-empty audioInputs array.');
+  if (!ALLOWED_STEM_KINDS.has(kind)) throw new Error('Unsupported audio stem kind: ' + kind);
+  if (!SAFE_AUDIO_CODECS.has(audioCodec)) throw new Error('Audio codec is not in the delivery allowlist.');
+  if (durationSeconds === undefined || !Number.isFinite(durationSeconds) || durationSeconds <= 0) throw new Error('durationSeconds must be a positive finite number.');
+  const safeSampleRate = validateAudioSampleRate(audioSampleRate) || 48000;
+  const safeAudioBitrate = validateBitrate(audioBitrate, 'audioBitrate');
+  const selected = selectStemInputs(audioInputs, kind);
+  if (!selected.length) throw new Error('No audio inputs match stem kind "' + kind + '".');
+  const target = assertSafePath(output, 'output');
+  const normalized = selected.map((source, index) => {
+    const file = assertSafePath(source.path, 'stem input ' + index);
+    const offset = Number(source.offsetSeconds || 0), volume = Number(source.volume ?? 1);
+    const duration = source.durationSeconds === undefined ? null : Number(source.durationSeconds);
+    const fadeIn = Number(source.fadeInSeconds || 0), fadeOut = Number(source.fadeOutSeconds || 0);
+    if (!Number.isFinite(offset) || offset < 0 || !Number.isFinite(volume) || volume < 0 || volume > 4 || duration !== null && (!Number.isFinite(duration) || duration <= 0) || !Number.isFinite(fadeIn) || fadeIn < 0 || !Number.isFinite(fadeOut) || fadeOut < 0 || fadeOut && duration === null || duration !== null && fadeIn + fadeOut > duration) {
+      throw new Error('Invalid audio offset, gain, cue duration or fade range.');
+    }
+    return { path: file, offset, volume, duration, fadeIn, fadeOut, duckAgainstNarration: source.duckAgainstNarration === true, label: ['narration', 'music', 'sfx', 'ambience'].includes(source.kind) ? source.kind : 'audio' };
+  });
+  const args = ['-hide_banner', '-y'];
+  for (const source of normalized) args.push('-i', source.path);
+  const filters = [];
+  normalized.forEach((a, i) => {
+    const chain = ['volume=' + a.volume];
+    if (a.duration !== null) chain.push('atrim=duration=' + a.duration.toFixed(6), 'asetpts=PTS-STARTPTS');
+    if (a.fadeIn) chain.push('afade=t=in:st=0:d=' + a.fadeIn.toFixed(6));
+    if (a.fadeOut) chain.push('afade=t=out:st=' + (a.duration - a.fadeOut).toFixed(6) + ':d=' + a.fadeOut.toFixed(6));
+    const delay = Math.round(a.offset * 1000);
+    chain.push('adelay=' + delay + '|' + delay);
+    filters.push('[' + i + ':a]' + chain.join(',') + '[s' + i + ']');
+  });
+  // Preserve narration sidechain ducking only on the full mix; isolated stems
+  // and M&E mixdowns intentionally omit narration.
+  const applyDucking = kind === 'mix';
+  const narration = applyDucking ? normalized.findIndex(a => a.label === 'narration') : -1;
+  const duckedIndices = applyDucking && narration >= 0 ? normalized.map((a, i) => a.duckAgainstNarration && i !== narration ? i : -1).filter(i => i >= 0) : [];
+  const sidechainLabels = new Map();
+  if (duckedIndices.length) {
+    const labels = duckedIndices.map((_, index) => 'snarrduck' + index);
+    labels.push('snarrmix');
+    filters.push('[s' + narration + ']asplit=' + labels.length + labels.map(label => '[' + label + ']').join(''));
+    duckedIndices.forEach((index, duckIndex) => sidechainLabels.set(index, labels[duckIndex]));
+  }
+  const mixInputs = normalized.map((a, i) => {
+    if (!sidechainLabels.has(i)) return '[' + (i === narration && duckedIndices.length ? 'snarrmix' : 's' + i) + ']';
+    const out = 'sduck' + i;
+    filters.push('[s' + i + '][' + sidechainLabels.get(i) + ']sidechaincompress=threshold=0.035:ratio=8:attack=15:release=250:makeup=1[' + out + ']');
+    return '[' + out + ']';
+  });
+  filters.push(mixInputs.join('') + 'amix=inputs=' + mixInputs.length + ':duration=longest:normalize=0,apad=whole_dur=' + durationSeconds.toFixed(6) + '[aout]');
+  args.push('-filter_complex', filters.join(';'), '-map', '[aout]', '-vn', '-c:a', audioCodec, '-ar', String(safeSampleRate));
+  if (safeAudioBitrate && audioCodec !== 'pcm_s16le') args.push('-b:a', safeAudioBitrate);
+  else if (audioCodec === 'aac') args.push('-b:a', '192k');
+  args.push('-t', Number(durationSeconds).toFixed(6), target);
+  return { executable: 'ffmpeg', args, kind, inputs: normalized.map(item => item.path), inputCount: normalized.length, output: target, expected: { durationSeconds, audioCodec, audioSampleRate: safeSampleRate, audioBitrate: safeAudioBitrate || null } };
+}
+
+export async function exportAudioStems({ audioInputs = [], outputDir, durationSeconds, stemKinds, audioCodec = 'pcm_s16le', audioSampleRate = 48000, audioBitrate, signal } = {}) {
+  if (!Array.isArray(audioInputs) || !audioInputs.length) return { stems: [], verified: true };
+  const dir = assertSafePath(outputDir, 'outputDir');
+  await mkdir(dir, { recursive: true });
+  const ext = STEM_EXT_BY_CODEC[audioCodec];
+  if (!ext) throw new Error('Audio codec is not in the delivery allowlist.');
+  let kinds = Array.isArray(stemKinds) && stemKinds.length ? stemKinds : null;
+  if (!kinds) {
+    const present = new Set(audioInputs.map(entry => ['narration', 'music', 'sfx', 'ambience'].includes(entry?.kind) ? entry.kind : 'audio'));
+    kinds = ['narration', 'music', 'sfx', 'ambience'].filter(kind => present.has(kind));
+    if (present.has('narration') && [...present].some(kind => kind !== 'narration')) kinds.push('music-and-sfx');
+    if (audioInputs.length > 1) kinds.push('mix');
+    if (!kinds.length) kinds = ['mix'];
+  }
+  const stems = [];
+  for (const kind of kinds) {
+    const plan = buildAudioStemPlan({ audioInputs, output: path.join(dir, kind + '.' + ext), kind, durationSeconds, audioCodec, audioSampleRate, audioBitrate });
+    for (const input of plan.inputs) await access(input);
+    await runMediaCommand(plan.executable, plan.args, { signal });
+    const info = await stat(plan.output);
+    if (!info.isFile() || info.size === 0) throw new Error('FFmpeg produced an empty audio stem for ' + kind + '.');
+    const probe = await runMediaCommand('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', plan.output], { signal });
+    const parsed = JSON.parse(probe.stdout);
+    const audio = (parsed.streams || []).find(stream => stream.codec_type === 'audio');
+    const actualDuration = Number(parsed.format?.duration || audio?.duration || 0);
+    const actualSampleRate = Number.isFinite(Number(audio?.sample_rate)) ? Number(audio.sample_rate) : null;
+    const checks = {
+      hasAudio: Boolean(audio),
+      sampleRateMatch: actualSampleRate === plan.expected.audioSampleRate,
+      durationMatch: Math.abs(actualDuration - durationSeconds) <= 0.1,
+      nonEmpty: info.size > 0
+    };
+    const verified = Object.values(checks).every(Boolean);
+    if (!verified) throw Object.assign(new Error('Audio stem ' + kind + ' failed independent FFprobe verification.'), { checks, kind, output: plan.output });
+    stems.push({ kind, output: plan.output, bytes: info.size, inputCount: plan.inputCount, codec: audio.codec_name || audioCodec, sampleRate: actualSampleRate, channels: audio.channels ?? null, durationSeconds: actualDuration, verified, checks });
+  }
+  return { stems, verified: stems.every(stem => stem.verified) };
 }
 
 function timestamp(seconds, decimalSeparator) {

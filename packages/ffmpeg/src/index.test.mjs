@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { buildTranscodePlan, buildProbePlan, buildFinalizationPlan, parseProbeOutput, renderCaptions, runMediaCommand, finalizeMedia, buildSceneAssemblyPlan, normalizeAssemblyAudioInputs, assembleScenes, countVideoFrames, buildSolidBasePlan, renderSolidBase, buildLayerCompositePlan, compositeEngineLayers } from './index.mjs';
+import { buildTranscodePlan, buildProbePlan, buildFinalizationPlan, parseProbeOutput, renderCaptions, runMediaCommand, finalizeMedia, buildSceneAssemblyPlan, normalizeAssemblyAudioInputs, assembleScenes, countVideoFrames, buildSolidBasePlan, renderSolidBase, buildLayerCompositePlan, compositeEngineLayers, PLATFORM_EXPORT_PRESETS, resolvePlatformPreset, formatSubtitleForceStyle, validateSubtitleLanguage, buildAudioStemPlan, exportAudioStems } from './index.mjs';
 
 test('transcode plan uses an argument array and explicit paths', () => {
   const plan = buildTranscodePlan({ input: 'source.mp4', output: 'final.mp4', width: 1920, height: 1080, fps: 30 });
@@ -335,5 +335,129 @@ test('solid base and layer composite preserve RGBA transparency and reject unsaf
     const corner = await rawPixel(composited.output, 10, 10, 0.1);
     assert.ok(center[0] > 200 && center[2] < 60, 'center pixel shows red overlay: ' + [...center.subarray(0, 3)].join(','));
     assert.ok(corner[2] > 200 && corner[0] < 60, 'corner pixel preserves blue base through alpha: ' + [...corner.subarray(0, 3)].join(','));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('M1.3 platform presets, bitrate/sampleRate flags, and enhanced FFprobe metadata parsing', () => {
+  assert.ok(PLATFORM_EXPORT_PRESETS['youtube-1080p']);
+  assert.ok(PLATFORM_EXPORT_PRESETS['reels-9x16']);
+  assert.ok(PLATFORM_EXPORT_PRESETS['instagram-square']);
+  assert.ok(PLATFORM_EXPORT_PRESETS['web-webm']);
+  assert.ok(PLATFORM_EXPORT_PRESETS['prores-master']);
+  const custom = resolvePlatformPreset('reels-9x16', { width: 720, height: 900, audioBitrate: '256k' });
+  assert.equal(custom.width, 720);
+  assert.equal(custom.height, 900);
+  assert.equal(custom.videoBitrate, '10M');
+  assert.equal(custom.audioBitrate, '256k');
+  assert.throws(() => resolvePlatformPreset('myspace-240p'), /Unknown platform export preset/);
+  assert.throws(() => resolvePlatformPreset('youtube-1080p', { videoBitrate: '10Mbps' }), /videoBitrate must match/);
+  assert.throws(() => resolvePlatformPreset('youtube-1080p', { audioSampleRate: 22050 }), /audioSampleRate must be one of/);
+
+  const plan = buildFinalizationPlan({
+    input: 'source.mp4', output: 'out.mp4', width: 720, height: 900, fps: 30, durationSeconds: 2,
+    videoCodec: custom.videoCodec, audioCodec: custom.audioCodec,
+    maxrate: custom.maxrate, bufsize: custom.bufsize,
+    audioBitrate: custom.audioBitrate, audioSampleRate: custom.audioSampleRate
+  });
+  assert.ok(plan.args.includes('-maxrate') && plan.args.includes('14M'));
+  assert.ok(plan.args.includes('-bufsize') && plan.args.includes('20M'));
+  assert.ok(plan.args.includes('-b:a') && plan.args.includes('256k'));
+  assert.ok(plan.args.includes('-ar') && plan.args.includes('48000'));
+
+  const probed = parseProbeOutput(JSON.stringify({
+    format: { duration: '2.0' },
+    streams: [
+      { codec_type: 'video', width: 640, height: 360, avg_frame_rate: '30/1', codec_name: 'png', pix_fmt: 'rgba', color_space: 'bt709', bit_rate: '1200000' },
+      { codec_type: 'audio', codec_name: 'aac', sample_rate: '48000', channels: 2, bit_rate: '192000' }
+    ]
+  }));
+  assert.equal(probed.pixFmt, 'rgba');
+  assert.equal(probed.hasAlpha, true);
+  assert.equal(probed.colorSpace, 'bt709');
+  assert.equal(probed.audioSampleRate, 48000);
+  assert.equal(probed.audioChannels, 2);
+});
+
+test('M1.3 styled subtitle force_style rejects injection and validates language tags', async () => {
+  const style = formatSubtitleForceStyle({
+    fontName: 'Arial', fontSize: 28, primaryColor: '#FFFFFF', outlineColor: '#000000',
+    backColor: '#112233', backAlpha: 0.75, outline: 2, shadow: 1, bold: true, marginV: 40, alignment: 2
+  });
+  assert.match(style, /FontName=Arial/);
+  assert.match(style, /PrimaryColour=&H00FFFFFF/);
+  assert.match(style, /BorderStyle=3/);
+  assert.match(style, /Bold=1/);
+  assert.throws(() => formatSubtitleForceStyle({ fontName: "Arial',evil=1" }), /letters, digits/);
+  assert.throws(() => formatSubtitleForceStyle({ primaryColor: 'white' }), /#RRGGBB/);
+  assert.equal(validateSubtitleLanguage('en-US'), 'en-US');
+  assert.throws(() => validateSubtitleLanguage('en;rm -rf'), /BCP-47/);
+
+  const plan = buildFinalizationPlan({
+    input: 'src.mp4', output: 'out.mp4', width: 320, height: 180, fps: 30, durationSeconds: 2,
+    subtitlePath: 'captions.srt', burnSubtitles: true,
+    subtitleStyle: { fontName: 'Arial', fontSize: 24, primaryColor: '#FFFF00', outline: 2 }
+  });
+  const filter = plan.args[plan.args.indexOf('-filter_complex') + 1];
+  assert.match(filter, /force_style='FontName=Arial,FontSize=24,PrimaryColour=&H0000FFFF,Outline=2'/);
+
+  // Runtime-verify styled subtitle burn-in through libass on a solid blue clip.
+  const root = await mkdtemp(path.join(os.tmpdir(), 'motion-ffmpeg-subburn-'));
+  try {
+    const src = path.join(root, 'blue.mp4');
+    const srt = path.join(root, 'caps.srt');
+    const plainOut = path.join(root, 'plain.mp4');
+    const subOut = path.join(root, 'subbed.mp4');
+    await runMediaCommand('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x000080:s=320x180:r=30:d=1.5', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', src]);
+    await writeFile(srt, renderCaptions([{ startFrame: 0, endFrame: 45, text: 'HELLO WORLD' }], { numerator: 30, denominator: 1 }, 'srt'), 'utf8');
+    await finalizeMedia({ input: src, output: plainOut, width: 320, height: 180, fps: 30, durationSeconds: 1.5 });
+    const burned = await finalizeMedia({
+      input: src, output: subOut, width: 320, height: 180, fps: 30, durationSeconds: 1.5,
+      subtitlePath: srt, burnSubtitles: true,
+      subtitleStyle: { fontName: 'Arial', fontSize: 32, primaryColor: '#FFFF00', outline: 0, shadow: 0, marginV: 12, alignment: 2 }
+    });
+    assert.equal(burned.verified, true);
+    assert.match(burned.subtitleStyle, /PrimaryColour=&H0000FFFF/);
+    const countYellowPixels = file => new Promise((resolve, reject) => {
+      const child = spawn('ffmpeg', ['-v', 'error', '-ss', '0.5', '-i', file, '-vf', 'crop=320:80:0:100', '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      const chunks = [];
+      child.stdout.on('data', chunk => chunks.push(chunk));
+      child.once('error', reject);
+      child.once('close', code => {
+        if (code !== 0) return reject(new Error('FFmpeg crop failed for ' + file));
+        const buf = Buffer.concat(chunks);
+        let hits = 0;
+        for (let i = 0; i + 2 < buf.length; i += 3) if (buf[i] > 180 && buf[i + 1] > 180 && buf[i + 2] < 80) hits += 1;
+        resolve(hits);
+      });
+    });
+    const plainHits = await countYellowPixels(plainOut);
+    const subHits = await countYellowPixels(subOut);
+    assert.equal(plainHits, 0, 'plain blue frame contains no yellow pixels');
+    assert.ok(subHits > 50, 'burned yellow subtitle renders >50 yellow pixels in bottom band, got ' + subHits);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('M1.3 exports verified isolated audio stems and M&E alternate mixdown', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'motion-ffmpeg-stems-'));
+  try {
+    const narration = path.join(root, 'narration.wav');
+    const music = path.join(root, 'music.wav');
+    const sfx = path.join(root, 'sfx.wav');
+    await runMediaCommand('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.2', '-c:a', 'pcm_s16le', narration]);
+    await runMediaCommand('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=110:duration=1.5', '-c:a', 'pcm_s16le', music]);
+    await runMediaCommand('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=880:duration=0.4', '-c:a', 'pcm_s16le', sfx]);
+    const audioInputs = [
+      { path: narration, kind: 'narration', durationSeconds: 1.2 },
+      { path: music, kind: 'music', durationSeconds: 1.5, duckAgainstNarration: true },
+      { path: sfx, kind: 'sfx', offsetSeconds: 0.5, durationSeconds: 0.4 }
+    ];
+    assert.throws(() => buildAudioStemPlan({ audioInputs, output: path.join(root, 'bad.wav'), kind: 'ambience', durationSeconds: 1.5 }), /No audio inputs match/);
+    const exported = await exportAudioStems({
+      audioInputs, outputDir: path.join(root, 'stems'), durationSeconds: 1.5,
+      audioCodec: 'pcm_s16le', audioSampleRate: 48000
+    });
+    assert.equal(exported.verified, true);
+    assert.deepEqual(exported.stems.map(stem => stem.kind), ['narration', 'music', 'sfx', 'music-and-sfx', 'mix']);
+    assert.ok(exported.stems.every(stem => stem.verified && stem.sampleRate === 48000 && stem.bytes > 0));
   } finally { await rm(root, { recursive: true, force: true }); }
 });

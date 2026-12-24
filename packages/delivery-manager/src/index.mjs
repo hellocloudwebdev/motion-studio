@@ -2,8 +2,9 @@ import { access, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, r
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { finalizeMedia, parseProbeOutput, renderCaptions, runMediaCommand, validateCaptionTimeline } from '../../ffmpeg/src/index.mjs';
+import { exportAudioStems, finalizeMedia, parseProbeOutput, renderCaptions, resolvePlatformPreset, runMediaCommand, validateCaptionTimeline, validateSubtitleLanguage } from '../../ffmpeg/src/index.mjs';
 import { analyzeRenderedMedia } from '../../render-manager/src/media-analysis.mjs';
+import { checkFontAvailability, detectTextScripts } from '../../core/src/typography.mjs';
 
 function hashFile(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
 function safeFilename(value) { return String(value || 'asset').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 80) || 'asset'; }
@@ -113,13 +114,44 @@ async function resolveAssetFile(sourceProjectDir, uri) {
   return resolved;
 }
 
-export async function buildDeliveryPackage({ project, projectFile, sourceVideo, projectRoot, outputRoot, renderManifest, editorialAssembly = null, operationHistory = [], audioInputs = [], variantSources = {}, engineProjects = [], overlays = [], signal } = {}) {
+export async function buildDeliveryPackage({ project, projectFile, sourceVideo, projectRoot, outputRoot, renderManifest, editorialAssembly = null, operationHistory = [], audioInputs = [], variantSources = {}, engineProjects = [], overlays = [], subtitleOptions = {}, exportStems, requireCompleteLineage = false, signal } = {}) {
   if (!project?.project?.id || !project?.delivery?.targets?.length) throw new Error('A valid project and at least one output profile are required.');
   const source = path.resolve(sourceVideo), root = path.resolve(projectRoot);
   let packageRoot = path.resolve(outputRoot || path.join(root, 'deliverables'));
   await access(source); await mkdir(packageRoot, { recursive: true });
   packageRoot = await realpath(packageRoot);
   const primary = project.delivery.targets.find(x => x.id === project.delivery.primaryTargetId) || project.delivery.targets[0];
+  // M1.3 captions: write SRT/VTT upfront so styled subtitle burn-in can reuse
+  // the validated timeline and record script/font availability checks.
+  const captions = project.captions || project.script?.captions || [];
+  const captionFiles = [];
+  const baseCaptionValidation = validateCaptionTimeline(captions, project.project.frameRate, project.project.totalDurationFrames);
+  const mergedSubtitleOpts = { ...(project.delivery.subtitles || {}), ...(subtitleOptions || {}) };
+  const subtitleLanguage = validateSubtitleLanguage(mergedSubtitleOpts.language);
+  const burnSubtitles = mergedSubtitleOpts.burnSubtitles === true;
+  const subtitleStyle = mergedSubtitleOpts.style || null;
+  let captionScripts = [];
+  let captionFontCheck = null;
+  if (captions.length) {
+    for (const format of ['srt', 'vtt']) {
+      const file = await assertNoSymlinkPath(packageRoot, path.join(packageRoot, 'captions.' + format));
+      await writeFile(file, renderCaptions(captions, project.project.frameRate, format), 'utf8');
+      captionFiles.push(file);
+    }
+    const sampleText = captions.map(cue => cue.text).join(' ');
+    captionScripts = detectTextScripts(sampleText);
+    if (subtitleStyle?.fontName || captionScripts.some(script => script !== 'latin')) {
+      captionFontCheck = checkFontAvailability({ families: subtitleStyle?.fontName ? [subtitleStyle.fontName] : [], sampleText });
+    }
+  }
+  const subtitleLimitations = (captionFontCheck?.issues || []).map(item => ({ kind: 'caption-font-review', code: item.code, reason: item.message }));
+  const captionValidation = {
+    ...baseCaptionValidation,
+    language: subtitleLanguage,
+    burnSubtitles,
+    scripts: captionScripts,
+    ...(captionFontCheck ? { fontCheck: captionFontCheck } : {})
+  };
   // M1.3 overlays: a brand logo declared via brand.logoAssetId is burned into
   // every directly finalized variant as a governed watermark (the asset itself
   // still goes through the referenced-asset rights/hash pipeline below);
@@ -135,7 +167,8 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
     deliveryOverlays.unshift({ path: resolvedLogo, kind: 'logo', position: project.brand.overlayPosition ?? 'bottom-right', ...(project.brand.overlayOpacity !== undefined ? { opacity: Number(project.brand.overlayOpacity) } : {}) });
   }
   const variants = [];
-  for (const target of project.delivery.targets) {
+  for (const rawTarget of project.delivery.targets) {
+    const target = rawTarget.preset ? { ...rawTarget, ...resolvePlatformPreset(rawTarget.preset, rawTarget) } : rawTarget;
     const fps = target.frameRate.numerator / target.frameRate.denominator;
     const extension = target.format === 'mov' || target.format === 'prores' ? 'mov' : target.format === 'webm' ? 'webm' : 'mp4';
     const output = await assertNoSymlinkPath(packageRoot, path.join(packageRoot, project.project.id + '-' + target.id + '.' + extension));
@@ -156,10 +189,24 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
       const media = parseProbeOutput(probe.stdout);
       if (Number(media.width) !== target.width || Number(media.height) !== target.height) throw new Error('Reflowed variant for target ' + target.id + ' is ' + media.width + 'x' + media.height + ' but the target requires ' + target.width + 'x' + target.height + '.');
       const mediaAnalysis = await analyzeRenderedMedia({ input: output, media, options: { ocr: false }, signal });
-      variants.push({ target, fit: 'reflow', output, bytes: (await stat(output)).size, verified: variantSource.manifest?.verified === true, media, mediaAnalysis, reflowed: true, ...(variantSource.manifest?.projectIrSha256 ? { reflowedIrSha256: variantSource.manifest.projectIrSha256 } : {}) });
+      variants.push({ target, preset: target.preset || null, fit: 'reflow', output, bytes: (await stat(output)).size, verified: variantSource.manifest?.verified === true, media, mediaAnalysis, reflowed: true, ...(variantSource.manifest?.projectIrSha256 ? { reflowedIrSha256: variantSource.manifest.projectIrSha256 } : {}) });
       continue;
     }
-    const finalizeOptions = { output, width: target.width, height: target.height, fps, durationSeconds, videoCodec: target.videoCodec || defaultVideoCodec, audioCodec: target.audioCodec || defaultAudioCodec, crf: target.crf ?? 18, audioInputs, audioRequired: Boolean(target.audioRequired), overlays: deliveryOverlays, signal };
+    const targetBurnsSubtitles = burnSubtitles && captionFiles.length > 0 && target.burnSubtitles !== false;
+    const finalizeOptions = {
+      output, width: target.width, height: target.height, fps, durationSeconds,
+      videoCodec: target.videoCodec || defaultVideoCodec,
+      audioCodec: target.audioCodec || defaultAudioCodec,
+      crf: target.crf ?? 18,
+      ...(target.videoBitrate ? { videoBitrate: target.videoBitrate } : {}),
+      ...(target.maxrate ? { maxrate: target.maxrate } : {}),
+      ...(target.bufsize ? { bufsize: target.bufsize } : {}),
+      ...(target.audioBitrate ? { audioBitrate: target.audioBitrate } : {}),
+      ...(target.audioSampleRate ? { audioSampleRate: target.audioSampleRate } : {}),
+      ...(target.pixelFormat ? { pixelFormat: target.pixelFormat } : {}),
+      ...(targetBurnsSubtitles ? { subtitlePath: captionFiles[0], burnSubtitles: true, subtitleStyle } : {}),
+      audioInputs, audioRequired: Boolean(target.audioRequired), overlays: deliveryOverlays, signal
+    };
     let receipt;
     if (fit === 'contain') {
       receipt = await finalizeMedia({ input: source, ...finalizeOptions });
@@ -172,22 +219,29 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
       } finally { await rm(prepassRoot, { recursive: true, force: true }); }
     }
     const mediaAnalysis = await analyzeRenderedMedia({ input: output, media: receipt.media, options: { ocr: false }, signal });
-    variants.push({ target, fit, ...receipt, mediaAnalysis });
+    variants.push({ target, preset: target.preset || null, fit, ...receipt, mediaAnalysis });
   }
   const primaryVideo = variants.find(variant => variant.target.id === primary.id)?.output || variants[0].output;
   const thumbnail = await assertNoSymlinkPath(packageRoot, path.join(packageRoot, 'thumbnail.jpg'));
   await runMediaCommand('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-ss', '1', '-i', primaryVideo, '-frames:v', '1', '-q:v', '2', thumbnail], { signal });
   const thumbnailStat = await stat(thumbnail);
   if (thumbnailStat.size === 0) throw new Error('FFmpeg produced an empty delivery thumbnail.');
-  const captions = project.captions || project.script?.captions || [];
-  const captionFiles = [];
-  const captionValidation = validateCaptionTimeline(captions, project.project.frameRate, project.project.totalDurationFrames);
-  if (captions.length) {
-    for (const format of ['srt', 'vtt']) {
-      const file = await assertNoSymlinkPath(packageRoot, path.join(packageRoot, 'captions.' + format));
-      await writeFile(file, renderCaptions(captions, project.project.frameRate, format), 'utf8');
-      captionFiles.push(file);
-    }
+  // M1.3 audio stems / alternate mixdowns: exported conditionally when enabled.
+  const stemConfig = exportStems !== undefined ? exportStems : project.delivery.exportStems;
+  const stemsEnabled = stemConfig === true || (stemConfig && typeof stemConfig === 'object' && stemConfig.enabled === true);
+  let exportedStems = [];
+  if (stemsEnabled && audioInputs.length > 0) {
+    const stemDurationSeconds = project.project.totalDurationFrames * project.project.frameRate.denominator / project.project.frameRate.numerator;
+    const stemsDir = await assertNoSymlinkPath(packageRoot, path.join(packageRoot, 'stems'));
+    const stemResult = await exportAudioStems({
+      audioInputs, outputDir: stemsDir, durationSeconds: stemDurationSeconds,
+      ...(stemConfig && typeof stemConfig === 'object' && Array.isArray(stemConfig.kinds) ? { stemKinds: stemConfig.kinds } : {}),
+      ...(stemConfig && typeof stemConfig === 'object' && stemConfig.audioCodec ? { audioCodec: stemConfig.audioCodec } : {}),
+      ...(stemConfig && typeof stemConfig === 'object' && stemConfig.audioSampleRate ? { audioSampleRate: stemConfig.audioSampleRate } : {}),
+      ...(stemConfig && typeof stemConfig === 'object' && stemConfig.audioBitrate ? { audioBitrate: stemConfig.audioBitrate } : {}),
+      signal
+    });
+    exportedStems = stemResult.stems;
   }
   const assetRoot = assertInside(packageRoot, path.join(packageRoot, 'assets'));
   await mkdir(assetRoot, { recursive: true });
@@ -309,10 +363,27 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
   // approval flow must satisfy delivery acceptance the same as manual clearance.
   const rightsCleared = assetManifest.every(asset => ['cleared', 'user-owned', 'approved'].includes(asset.rightsStatus) || asset.kind === 'generated');
   const assetsPackaged = assetManifest.every(asset => asset.included);
+  const projectRevision = project.project.revision || 1;
   const canonicalIrSha256 = createHash('sha256').update(JSON.stringify(project)).digest('hex');
   const renderSourceMatches = renderManifest?.projectIrSha256 === canonicalIrSha256;
+  const revisionPresent = renderManifest?.projectRevision !== undefined;
+  const revisionMatches = requireCompleteLineage
+    ? renderManifest?.projectRevision === projectRevision
+    : (!revisionPresent || renderManifest.projectRevision === projectRevision);
   const mediaAnalysisPassed = variants.every(variant => variant.mediaAnalysis?.passed === true);
-  const productionAccepted = renderManifest?.productionReady === true && renderManifest?.verified === true && renderSourceMatches && rightsCleared && assetsPackaged && mediaAnalysisPassed;
+  const stemsVerified = exportedStems.every(stem => stem.verified === true);
+  const productionAccepted = renderManifest?.productionReady === true && renderManifest?.verified === true && renderSourceMatches && revisionMatches && rightsCleared && assetsPackaged && mediaAnalysisPassed && stemsVerified;
+  const artifactLineage = {
+    projectId: project.project.id,
+    projectRevision,
+    canonicalIrSha256,
+    renderManifestProjectId: renderManifest?.projectId ?? null,
+    renderManifestRevision: renderManifest?.projectRevision ?? null,
+    renderManifestIrSha256: renderManifest?.projectIrSha256 ?? null,
+    revisionMatches,
+    irHashMatches: renderSourceMatches,
+    verified: renderSourceMatches && revisionMatches
+  };
   // Roadmap P3.3: aspect-mismatched targets delivered without a reflowed
   // variant source (renderDeliveryVariants + CLI --reflow) still scale the
   // master to fit with black pad bars; record that honestly per variant.
@@ -326,15 +397,15 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
     schemaVersion: '1.0', projectId: project.project.id, projectRevision: project.project.revision || 1,
     createdAt: new Date().toISOString(),
     status: productionAccepted ? 'accepted' : 'packaged-awaiting-production-evidence',
-    acceptance: { passed: productionAccepted, reason: productionAccepted ? null : !renderManifest?.productionReady ? 'A verified production-ready render manifest is required for acceptance.' : !renderSourceMatches ? 'Render evidence does not match the packaged Canonical Video IR.' : !mediaAnalysisPassed ? 'A delivery variant failed final media analysis.' : !rightsCleared ? 'Asset rights must be cleared or user-owned before acceptance.' : !assetsPackaged ? 'Every project asset must be included in the package or generated locally.' : 'Render evidence is incomplete.' },
-    variants, thumbnail,
+    acceptance: { passed: productionAccepted, reason: productionAccepted ? null : !renderManifest?.productionReady ? 'A verified production-ready render manifest is required for acceptance.' : !renderSourceMatches ? 'Render evidence does not match the packaged Canonical Video IR.' : !revisionMatches ? 'Render manifest projectRevision does not match the packaged Canonical Video IR revision.' : !mediaAnalysisPassed ? 'A delivery variant failed final media analysis.' : !rightsCleared ? 'Asset rights must be cleared or user-owned before acceptance.' : !assetsPackaged ? 'Every project asset must be included in the package or generated locally.' : 'Render evidence is incomplete.' },
+    variants, thumbnail, stems: exportedStems, artifactLineage,
     captions: captionFiles, captionValidation, sourceProject: { path: projectCopy, sha256: hashFile(sourceProjectBytes), canonicalIrSha256 },
     portableProject: { path: portableProjectPath, sha256: hashFile(portableProjectBytes) },
     projectBundle: { editorialAssembly: editorialProjectPath ? path.relative(packageRoot, editorialProjectPath).split(path.sep).join('/') : null, engineProjects: packagedEngineProjects },
     assetManifest: manifestPath, provenance: project.provenance || { sources: [], software: [], decisions: [] },
     evidence: { renderManifest: renderEvidencePath, qaReport: qaEvidencePath, editorialAssembly: editorialEvidencePath, operationHistory: operationHistoryPath, softwareVersions: softwareEvidencePath, qaFrames: frameEvidence.length ? path.relative(packageRoot, qaFramesDirectory).split(path.sep).join('/') : null },
     renderManifest: renderManifest || null, qaReport: renderManifest?.qa || project.qa || null,
-    limitations: [...assetManifest.filter(asset => asset.included === false).map(asset => ({ assetId: asset.id, reason: asset.unresolvedReason || 'Referenced asset could not be packaged.' })), ...layoutLimitations]
+    limitations: [...assetManifest.filter(asset => asset.included === false).map(asset => ({ assetId: asset.id, reason: asset.unresolvedReason || 'Referenced asset could not be packaged.' })), ...layoutLimitations, ...subtitleLimitations]
   };
   const humanReport = [
     '# Delivery report', '',
@@ -343,6 +414,7 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
     `- Acceptance: ${receipt.acceptance.passed ? 'passed' : 'pending'}`,
     `- Canonical IR SHA-256: ${canonicalIrSha256}`,
     `- Variants: ${variants.length}`,
+    `- Audio stems: ${exportedStems.length ? exportedStems.map(stem => stem.kind + ':' + path.basename(stem.output)).join(', ') : 'none exported'}`,
     `- Referenced assets packaged: ${assetManifest.filter(asset => asset.included).length}/${assetManifest.length}`,
     `- Engine project references: ${packagedEngineProjects.length ? packagedEngineProjects.map(engineProject => engineProject.engine + ':' + engineProject.packagePath).join(', ') : 'none created'}`,
     `- Captions: ${captionFiles.length ? captionFiles.map(file => path.basename(file)).join(', ') : 'none'}`,
@@ -351,7 +423,7 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
   ].join('\n') + '\n';
   const reportPath = await assertNoSymlinkPath(packageRoot, path.join(packageRoot, 'DELIVERY-REPORT.md'));
   await writeFile(reportPath, humanReport);
-  const integrityFiles = [...variants.map(variant => variant.output), thumbnail, ...captionFiles, ...assetManifest.filter(asset => asset.included && asset.packagePath).map(asset => path.join(packageRoot, asset.packagePath)), projectCopy, portableProjectPath, manifestPath, ...(editorialProjectPath ? [editorialProjectPath] : []), ...packagedEngineProjects.map(engineProject => path.join(packageRoot, engineProject.packagePath)), ...evidenceFiles, reportPath];
+  const integrityFiles = [...variants.map(variant => variant.output), thumbnail, ...exportedStems.map(stem => stem.output), ...captionFiles, ...assetManifest.filter(asset => asset.included && asset.packagePath).map(asset => path.join(packageRoot, asset.packagePath)), projectCopy, portableProjectPath, manifestPath, ...(editorialProjectPath ? [editorialProjectPath] : []), ...packagedEngineProjects.map(engineProject => path.join(packageRoot, engineProject.packagePath)), ...evidenceFiles, reportPath];
   const integrity = { schemaVersion: '1.0', projectId: project.project.id, files: [] };
   for (const file of integrityFiles) {
     const bytes = await readFile(file);

@@ -336,7 +336,7 @@ if (command === 'assets') {
     // M1.8: engine projects created during the production (EffectCraft/FilmCraft/
     // Blender) are conditionally packaged from the workspace; --no-engine-projects
     // opts out when a producer wants a media-only bundle.
-    const delivery = await buildDeliveryPackage({ project, projectFile: file, sourceVideo, projectRoot: target.projectRoot, outputRoot: option('--output', path.join(target.projectRoot, 'deliverables')), renderManifest, editorialAssembly: assembly, operationHistory: project.qa?.repairHistory || [], audioInputs: await audioInputsFromProject(project, file), variantSources, engineProjects: flags().has('--no-engine-projects') ? [] : await discoverEngineProjects({ projectRoot: target.projectRoot }) });
+    const delivery = await buildDeliveryPackage({ project, projectFile: file, sourceVideo, projectRoot: target.projectRoot, outputRoot: option('--output', path.join(target.projectRoot, 'deliverables')), renderManifest, editorialAssembly: assembly, operationHistory: project.qa?.repairHistory || [], audioInputs: await audioInputsFromProject(project, file), variantSources, exportStems: flags().has('--stems') ? true : undefined, engineProjects: flags().has('--no-engine-projects') ? [] : await discoverEngineProjects({ projectRoot: target.projectRoot }) });
     print(delivery);
     if (!delivery.acceptance.passed) process.exitCode = 2;
   } else if (command === 'compile' || command === 'render') {

@@ -38,3 +38,26 @@ test('caps chart data size and sanitizes invalid color tokens', () => {
   assert.doesNotMatch(svg, /javascript:/);
   assert.match(svg, /#6ea8fe/);
 });
+
+test('renders area and donut charts safely and thins dense x-axis labels', () => {
+  const area = renderChartSvg({
+    chartType: 'area', title: 'Growth',
+    data: Array.from({ length: 24 }, (_, i) => ({ label: 'M' + i, value: i + 1 }))
+  }, { color: '#22c55e' });
+  assert.match(area, /<polygon/);
+  assert.match(area, /<polyline/);
+  assert.match(area, /fill-opacity="0\.22"/);
+  const renderedLabels = area.match(/<text [^>]*y="512"[^>]*>/g) || [];
+  assert.ok(renderedLabels.length <= 13, 'dense x-axis labels thinned from 24, got ' + renderedLabels.length);
+
+  const donut = renderChartSvg({
+    chartType: 'donut', title: 'Mix', centerLabel: '100%',
+    data: [{ label: '2D', value: 60 }, { label: '3D', value: 40 }]
+  });
+  assert.match(donut, /stroke-dasharray=/);
+  assert.match(donut, /2D \(60\.0%\)/);
+  assert.match(donut, /3D \(40\.0%\)/);
+  assert.match(donut, />100%<\/text>/);
+  assert.throws(() => renderChartSvg({ chartType: 'donut', data: [{ label: 'Bad', value: -5 }] }), /non-negative/);
+  assert.throws(() => renderChartSvg({ chartType: 'donut', data: [{ label: 'Zero', value: 0 }] }), /positive sum/);
+});

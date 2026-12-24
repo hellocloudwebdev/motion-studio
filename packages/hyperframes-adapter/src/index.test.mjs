@@ -84,7 +84,7 @@ test('compiles bounded float motion across a scene duration for visible slow mov
     assert.match(html, /motion==="float"/);
     assert.match(html, /ease:"sine\.inOut",yoyo:true,repeat:driftIterations-1/);
     assert.match(html, /if\(driftIterations>0\)/);
-    assert.match(html, /clipDuration=Math\.max\(duration,Number\(el\.dataset\.duration\|\|duration\)\)/);
+    assert.match(html, /effDuration=Math\.max\(mDuration,clipDuration\)/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -230,4 +230,65 @@ test('envelopes beyond the chart point cap are downsampled with an explicit warn
     const html = await readFile(path.join(dir, 'scenes', 'scene-1.html'), 'utf8');
     assert.equal((html.match(/<rect /g) || []).length, 100);
   } finally { await rm(source, { recursive: true, force: true }); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('M1.2: compiles composite groups, stagger, keyframes, exits, 2D camera, masks/filters, roles, auto-fit and fingerprints', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'motion-hf-m12-'));
+  try {
+    const input = structuredClone(project);
+    input.scenes[0].camera = { movement: 'push-in', framing: 'medium' };
+    input.scenes[0].layers = [
+      {
+        id: 'bg-grad', kind: 'shape', engineHint: 'hyperframes',
+        transform: { x: 0, y: 0, width: 1920, height: 1080 },
+        style: { gradient: { type: 'radial', colors: ['#0f172a', '#1e293b'] }, clipPath: 'inset(0px 0px 0px 0px)', filter: 'brightness(1.1) blur(2px)' }
+      },
+      {
+        id: 'evil-mask', kind: 'shape', engineHint: 'hyperframes',
+        transform: { x: 0, y: 0, width: 100, height: 100 },
+        style: { clipPath: 'url(javascript:alert(1))', filter: 'url(#evil)' }
+      },
+      {
+        id: 'card-group', kind: 'composite', engineHint: 'hyperframes',
+        transform: { x: 120, y: 120, width: 1200, height: 420 },
+        motion: { staggerFrames: 6 },
+        children: [
+          {
+            id: 'headline', kind: 'text', role: 'lower-third',
+            content: { text: 'A deliberately long headline that should shrink to fit nicely inside the box' },
+            typography: { family: 'CustomMissingFontABC', sizePx: 96, maxLines: 1, fitToBox: true, minSizePx: 18 },
+            transform: { x: 0, y: 0, width: 900, height: 120 },
+            motion: { exit: 'fade-down', keyframes: [{ frame: 0, opacity: 0, y: 20 }, { frame: 30, opacity: 1, y: 0 }] }
+          },
+          {
+            id: 'badge', kind: 'text', role: 'subtitle',
+            content: { text: 'Live subtitle' },
+            typography: { family: 'Arial', sizePx: 32 },
+            transform: { x: 0, y: 150, width: 400, height: 60 }
+          }
+        ]
+      }
+    ];
+    const first = await compileHyperFramesProject(input, { outputDir: dir, sourceRoot: process.cwd(), checkFonts: true });
+    const second = await compileHyperFramesProject(input, { outputDir: dir, sourceRoot: process.cwd(), checkFonts: true });
+    assert.match(first.manifest.projectIrSha256, /^[a-f0-9]{64}$/);
+    assert.match(first.manifest.compileFingerprint, /^[a-f0-9]{64}$/);
+    assert.equal(first.manifest.compileFingerprint, second.manifest.compileFingerprint);
+    assert.ok(first.warnings.some(w => w.code === 'TEXT_AUTO_FIT_APPLIED' && w.fittedSizePx < 96 && w.fittedSizePx >= 18));
+    assert.ok(first.warnings.some(w => w.code === 'FONT_UNAVAILABLE' && w.family === 'CustomMissingFontABC'));
+    const html = await readFile(path.join(dir, 'scenes', 'scene-1.html'), 'utf8');
+    assert.match(html, /class="ms-camera" data-camera-move="push-in"/);
+    assert.match(html, /radial-gradient\(circle,#0f172a,#1e293b\)/);
+    assert.match(html, /clip-path:inset\(0px 0px 0px 0px\)/);
+    assert.match(html, /filter:brightness\(1\.1\) blur\(2px\)/);
+    assert.doesNotMatch(html, /javascript:/);
+    assert.doesNotMatch(html, /url\(#evil\)/);
+    assert.match(html, /ms-composite/);
+    assert.match(html, /data-motion-delay="0\.2"/);
+    assert.match(html, /data-motion-exit="fade-down"/);
+    assert.match(html, /data-keyframes=/);
+    assert.match(html, /ms-role-lower-third/);
+    assert.match(html, /ms-role-subtitle/);
+    assert.match(html, /&quot;CustomMissingFontABC&quot;, &quot;Segoe UI&quot;, Arial, sans-serif/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

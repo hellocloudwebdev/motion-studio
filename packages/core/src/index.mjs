@@ -8,6 +8,7 @@ export { persistQaRecord } from './qa-record.mjs';
 export { runVisualCritic } from './visual-critic.mjs';
 export { runCreativeCritique, heuristicCreativeCritique, CREATIVE_DIMENSIONS, REPAIRABLE_CREATIVE_CODES } from './creative-critic.mjs';
 export { reflowProjectForTarget, auditReflowedLayout } from './layout-reflow.mjs';
+export { verifyEngineOutputMetadata, verifyArtifactLineage } from './artifact-contract.mjs';
 export {
   PatchError, projectIrSha256, MOTION_PRESETS, MOTION_EASINGS, OP_TYPES,
   GAIN_BUDGET_DB, DEFECT_REPAIR_REGISTRY, registryEntryFor, classifyDefects,

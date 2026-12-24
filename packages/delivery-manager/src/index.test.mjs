@@ -410,3 +410,60 @@ test('M1.3: the brand logo asset is burned into finalized variants as a watermar
     );
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('M1.3/M1.0: platform presets, audio stems, caption script/font checks and revision enforcement', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'motion-delivery-m13-'));
+  try {
+    const projectDir = path.join(root, 'project');
+    await mkdir(projectDir);
+    const narration = path.join(projectDir, 'narration.wav');
+    const music = path.join(projectDir, 'music.wav');
+    await runMediaCommand('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-c:a', 'pcm_s16le', narration]);
+    await runMediaCommand('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=110:duration=2', '-c:a', 'pcm_s16le', music]);
+    const input = project([
+      { id: 'narr', kind: 'audio', uri: 'narration.wav', rightsStatus: 'user-owned' },
+      { id: 'mus', kind: 'audio', uri: 'music.wav', rightsStatus: 'user-owned' }
+    ]);
+    input.captions = [{ startFrame: 0, endFrame: 30, text: 'Hello नमस्ते' }];
+    input.delivery.subtitles = { language: 'hi-IN', burnSubtitles: false, style: { fontName: 'DefinitelyMissingFontXYZ' } };
+    input.delivery.exportStems = true;
+    input.delivery.targets = [
+      { id: 'master', preset: 'reels-9x16', format: 'mp4', width: 180, height: 320, frameRate: { numerator: 30, denominator: 1 }, audioRequired: true }
+    ];
+    const projectFile = path.join(projectDir, 'project.json'), sourceVideo = path.join(root, 'source.mp4');
+    await writeFile(projectFile, JSON.stringify(input, null, 2) + '\n');
+    await makeVideo(sourceVideo);
+    const canonicalSha = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+
+    const ok = await buildDeliveryPackage({
+      project: input, projectFile, sourceVideo, projectRoot: root, outputRoot: path.join(root, 'delivery-ok'),
+      renderManifest: { projectId: input.project.id, projectRevision: 3, productionReady: true, verified: true, projectIrSha256: canonicalSha },
+      audioInputs: [
+        { path: narration, kind: 'narration', durationSeconds: 2 },
+        { path: music, kind: 'music', durationSeconds: 2, duckAgainstNarration: true }
+      ],
+      requireCompleteLineage: true
+    });
+    assert.equal(ok.acceptance.passed, true);
+    assert.equal(ok.artifactLineage.verified, true);
+    assert.equal(ok.variants[0].preset, 'reels-9x16');
+    assert.equal(ok.variants[0].media.audioSampleRate, 48000);
+    assert.deepEqual(ok.stems.map(stem => stem.kind), ['narration', 'music', 'music-and-sfx', 'mix']);
+    assert.equal(ok.captionValidation.language, 'hi-IN');
+    assert.ok(ok.captionValidation.scripts.includes('devanagari'));
+    assert.ok(ok.limitations.some(item => item.code === 'FONT_UNAVAILABLE'));
+    assert.ok(ok.limitations.some(item => item.code === 'GLYPH_COVERAGE_REVIEW'));
+    assert.match(await readFile(path.join(root, 'delivery-ok', 'DELIVERY-REPORT.md'), 'utf8'), /Audio stems: narration:narration\.wav, music:music\.wav, music-and-sfx:music-and-sfx\.wav, mix:mix\.wav/);
+    assert.equal((await verifyDeliveryPackage(path.join(root, 'delivery-ok'))).passed, true);
+
+    const badRev = await buildDeliveryPackage({
+      project: input, projectFile, sourceVideo, projectRoot: root, outputRoot: path.join(root, 'delivery-badrev'),
+      renderManifest: { projectId: input.project.id, projectRevision: 2, productionReady: true, verified: true, projectIrSha256: canonicalSha },
+      audioInputs: [{ path: narration, kind: 'narration', durationSeconds: 2 }],
+      requireCompleteLineage: true
+    });
+    assert.equal(badRev.acceptance.passed, false);
+    assert.equal(badRev.artifactLineage.revisionMatches, false);
+    assert.match(badRev.acceptance.reason, /projectRevision does not match/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

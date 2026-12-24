@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateProject, estimateTextFit } from '../../core/src/index.mjs';
+import { validateProject, estimateTextFit, checkFontAvailability, projectIrSha256 } from '../../core/src/index.mjs';
 import { downsampleEnvelope, envelopeToChartData, validateAudioEnvelope } from '../../ffmpeg/src/audio-reactive.mjs';
 import { renderChartSvg } from './charts.mjs';
 
@@ -109,12 +110,34 @@ function cssFor(layer, fontFamily) {
   if (typeof style.boxShadow === 'string' && /^-?[\d.]+px\s+-?[\d.]+px\s+[\d.]+px\s+#[0-9a-f]{3,8}$/i.test(style.boxShadow.trim())) styles.push('box-shadow:' + style.boxShadow.trim());
   if (style.gradient && Array.isArray(style.gradient.colors) && style.gradient.colors.length >= 2) {
     const colors = style.gradient.colors.slice(0, 4).map(color => safeCssColor(color, '#000000'));
-    const angle = Number.isFinite(Number(style.gradient.angle)) ? Number(style.gradient.angle) : 135;
-    styles.push('background:linear-gradient(' + angle + 'deg,' + colors.join(',') + ')');
+    if (style.gradient.type === 'radial') {
+      styles.push('background:radial-gradient(circle,' + colors.join(',') + ')');
+    } else {
+      const angle = Number.isFinite(Number(style.gradient.angle)) ? Number(style.gradient.angle) : 135;
+      styles.push('background:linear-gradient(' + angle + 'deg,' + colors.join(',') + ')');
+    }
+  }
+  if (typeof style.clipPath === 'string') {
+    const clip = style.clipPath.trim();
+    if (/^(inset|circle|ellipse)\([0-9.%px ,a-z-]+\)$/i.test(clip)) styles.push('clip-path:' + clip);
+  }
+  if (typeof style.filter === 'string') {
+    const tokens = style.filter.trim().match(/(?:blur\(\d+(?:\.\d+)?px\)|(?:brightness|contrast|saturate|grayscale)\(\d+(?:\.\d+)?%?\))/gi);
+    if (tokens && tokens.join(' ') === style.filter.trim().replace(/\s+/g, ' ')) styles.push('filter:' + tokens.join(' '));
+  }
+  if (layer.role === 'subtitle') {
+    styles.push('background:' + safeCssColor(style.backgroundColor, 'rgba(0,0,0,0.72)'));
+    styles.push('padding:' + Math.max(10, Number(style.padding ?? 14)) + 'px');
+    styles.push('border-radius:' + Math.max(0, Number(style.borderRadius ?? 8)) + 'px');
+  } else if (layer.role === 'lower-third') {
+    styles.push('background:' + safeCssColor(style.backgroundColor, 'rgba(15,23,42,0.88)'));
+    styles.push('padding:' + Math.max(12, Number(style.padding ?? 18)) + 'px');
+    styles.push('border-left:6px solid ' + safeCssColor(style.accentColor, '#38bdf8'));
   }
   if (layer.kind === 'text') {
     const typo = layer.typography || {};
-    styles.push('font-family:"' + cssString(typo.family || fontFamily || 'Arial') + '"');
+    const primaryFont = cssString(typo.family || fontFamily || 'Arial');
+    styles.push('font-family:"' + primaryFont + '", "Segoe UI", Arial, sans-serif');
     styles.push('font-size:' + Number(typo.sizePx || 48) + 'px');
     styles.push('font-weight:' + (typo.weight || 700));
     styles.push('line-height:' + Number(typo.lineHeight || 1.08));
@@ -126,22 +149,51 @@ function cssFor(layer, fontFamily) {
   return styles.join(';');
 }
 
-function layerMarkup(layer, scene, index, localStartFrame, globalStartFrame, frameRate, assetUri, placeholder, fontFamily) {
+function sanitizeKeyframes(keyframes, frameRate, durationFrames) {
+  if (!Array.isArray(keyframes) || !keyframes.length) return null;
+  const normalized = [];
+  for (const kf of keyframes) {
+    if (!kf || typeof kf !== 'object' || !Number.isInteger(kf.frame) || kf.frame < 0 || kf.frame > durationFrames) continue;
+    const entry = { t: seconds(kf.frame, frameRate) };
+    for (const prop of ['x', 'y', 'scale', 'rotation', 'opacity']) {
+      if (kf[prop] !== undefined && Number.isFinite(Number(kf[prop]))) entry[prop] = Number(kf[prop]);
+    }
+    if (typeof kf.easing === 'string') entry.ease = kf.easing;
+    normalized.push(entry);
+  }
+  return normalized.length ? normalized.sort((a, b) => a.t - b.t) : null;
+}
+
+function cameraPresetFor(camera) {
+  const movement = String(camera?.movement || 'static').toLowerCase();
+  if (!['push-in', 'pull-out', 'pan-left', 'pan-right', 'zoom'].includes(movement)) return null;
+  return movement;
+}
+
+function layerMarkup(layer, scene, index, localStartFrame, globalStartFrame, frameRate, assetUri, placeholder, fontFamily, extraDelayFrames = 0, childrenMarkup = null) {
   const layerId = safeId(scene.id + '-' + layer.id);
   const durationFrames = Number(layer.durationFrames ?? Math.max(1, scene.durationFrames - localStartFrame));
-  const motion = layer.motion?.preset || 'fade';
-  const buildAttrs = startFrame => ' id="' + layerId + '" class="clip ms-layer ms-' + esc(layer.kind) + '"' +
+  const motion = layer.motion?.preset || (layer.kind === 'composite' ? 'none' : 'fade');
+  const motionExit = ['fade', 'fade-down', 'slide-left', 'slide-right', 'zoom'].includes(layer.motion?.exit) ? layer.motion.exit : '';
+  const keyframes = sanitizeKeyframes(layer.motion?.keyframes, frameRate, durationFrames);
+  const buildAttrs = startFrame => ' id="' + layerId + '" class="clip ms-layer ms-' + esc(layer.kind) + (layer.role ? ' ms-role-' + esc(safeId(layer.role)) : '') + '"' +
     ' data-start="' + seconds(startFrame, frameRate) + '"' +
     ' data-duration="' + seconds(durationFrames, frameRate) + '"' +
     ' data-track-index="' + Number(layer.trackIndex ?? index) + '"' +
     ' data-motion="' + esc(motion) + '"' +
+    (motionExit ? ' data-motion-exit="' + esc(motionExit) + '"' : '') +
+    (keyframes ? ' data-keyframes="' + esc(JSON.stringify(keyframes)) + '"' : '') +
     ' data-motion-duration="' + seconds(Number(layer.motion?.durationFrames ?? 20), frameRate) + '"' +
-    ' data-motion-delay="' + seconds(Number(layer.motion?.delayFrames ?? 0), frameRate) + '"' +
+    ' data-motion-delay="' + seconds(Number(layer.motion?.delayFrames ?? 0) + extraDelayFrames, frameRate) + '"' +
     ' data-motion-ease="' + esc(layer.motion?.easing || 'power3.out') + '"';
   const style = ' style="' + esc(cssFor(layer, fontFamily)) + '"';
   const content = layer.content?.text ?? layer.content ?? layer.text ?? '';
   let local = '', global = '';
-  if (layer.kind === 'text') {
+  if (layer.kind === 'composite' && childrenMarkup) {
+    const groupStyle = ' style="' + esc(cssFor(layer, fontFamily) + ';display:block;overflow:hidden') + '"';
+    local = '<div' + buildAttrs(localStartFrame) + groupStyle + '>' + childrenMarkup.local.join('\n') + '</div>';
+    global = '<div' + buildAttrs(globalStartFrame + localStartFrame) + groupStyle + '>' + childrenMarkup.global.join('\n') + '</div>';
+  } else if (layer.kind === 'text') {
     local = '<div' + buildAttrs(localStartFrame) + style + '>' + esc(content) + '</div>';
     global = '<div' + buildAttrs(globalStartFrame + localStartFrame) + style + '>' + esc(content) + '</div>';
   } else if (layer.kind === 'shape') {
@@ -172,42 +224,78 @@ function layerMarkup(layer, scene, index, localStartFrame, globalStartFrame, fra
   return { local, global };
 }
 
-function documentHtml({ compositionId, title, width, height, duration, elements, background = '#101010', assetPrefix = './assets' }) {
+function documentHtml({ compositionId, title, width, height, duration, elements, background = '#101010', assetPrefix = './assets', camera = null }) {
+  const cameraMove = cameraPresetFor(camera);
   const script = '<script src="' + esc(assetPrefix) + '/gsap.min.js"></script>\n<script>\n(function(){\n' +
     ' const compositionId=' + JSON.stringify(compositionId) + ';\n' +
     ' const duration=' + Number(duration) + ';\n' +
     ' const tl=gsap.timeline({paused:true});\n' +
+    ' const allowed=["none","power1.out","power2.out","power3.out","power4.out","back.out(1.7)","sine.out","sine.inOut","circ.out"];\n' +
     ' document.querySelectorAll(".ms-layer").forEach(function(el){\n' +
     '   const start=Number(el.dataset.start||0)+Number(el.dataset.motionDelay||0);\n' +
     '   const motion=el.dataset.motion||"fade";\n' +
-    '   const duration=Math.max(0.001,Number(el.dataset.motionDuration||0.667));\n' +
-    '   const allowed=["none","power1.out","power2.out","power3.out","power4.out","back.out(1.7)","sine.out","circ.out"];\n' +
+    '   const exit=el.dataset.motionExit||"";\n' +
+    '   const clipDuration=Math.max(0.001,Number(el.dataset.duration||duration));\n' +
+    '   const mDuration=Math.max(0.001,Number(el.dataset.motionDuration||0.667));\n' +
     '   const requested=el.dataset.motionEase||"power3.out";\n' +
     '   const ease=allowed.includes(requested)?requested:"power3.out";\n' +
-    '   if(motion==="none"){tl.set(el,{opacity:1},start);}\n' +
-    '   else if(motion==="fade-up"||motion==="slide-up"){tl.fromTo(el,{opacity:0,y:40},{opacity:1,y:0,duration,ease},start);}\n' +
+    '   if(el.dataset.keyframes){\n' +
+    '     const kfs=JSON.parse(el.dataset.keyframes);\n' +
+    '     if(kfs.length){\n' +
+    '       const first=kfs[0],init={};\n' +
+    '       ["x","y","scale","rotation","opacity"].forEach(function(p){if(first[p]!==undefined)init[p]=first[p];});\n' +
+    '       tl.set(el,init,start+first.t);\n' +
+    '       for(let i=1;i<kfs.length;i++){\n' +
+    '         const prev=kfs[i-1],cur=kfs[i],vars={duration:Math.max(0.001,cur.t-prev.t),ease:allowed.includes(cur.ease)?cur.ease:ease};\n' +
+    '         ["x","y","scale","rotation","opacity"].forEach(function(p){if(cur[p]!==undefined)vars[p]=cur[p];});\n' +
+    '         tl.to(el,vars,start+prev.t);\n' +
+    '       }\n' +
+    '     }\n' +
+    '   } else if(motion==="none"){tl.set(el,{opacity:1},start);}\n' +
+    '   else if(motion==="fade-up"||motion==="slide-up"){tl.fromTo(el,{opacity:0,y:40},{opacity:1,y:0,duration:mDuration,ease},start);}\n' +
     '   else if(motion==="float"){\n' +
-    '     const clipDuration=Math.max(duration,Number(el.dataset.duration||duration));\n' +
-    '     const remainingDuration=Math.max(0,clipDuration-duration);\n' +
+    '     const effDuration=Math.max(mDuration,clipDuration);\n' +
+    '     const remainingDuration=Math.max(0,effDuration-mDuration);\n' +
     '     const driftDuration=remainingDuration>0?Math.min(1.2,Math.max(0.05,remainingDuration/4)):0;\n' +
     '     const driftIterations=driftDuration>0?Math.max(1,Math.floor(remainingDuration/driftDuration)):0;\n' +
-    '     tl.fromTo(el,{opacity:0,y:4},{opacity:1,y:0,duration,ease},start);\n' +
-    '     if(driftIterations>0){tl.to(el,{y:-18,duration:driftDuration,ease:"sine.inOut",yoyo:true,repeat:driftIterations-1},start+duration);}\n' +
+    '     tl.fromTo(el,{opacity:0,y:4},{opacity:1,y:0,duration:mDuration,ease},start);\n' +
+    '     if(driftIterations>0){tl.to(el,{y:-18,duration:driftDuration,ease:"sine.inOut",yoyo:true,repeat:driftIterations-1},start+mDuration);}\n' +
     '   }\n' +
-    '   else if(motion==="slide-left"){tl.fromTo(el,{opacity:0,x:48},{opacity:1,x:0,duration,ease},start);}\n' +
-    '   else if(motion==="slide-right"){tl.fromTo(el,{opacity:0,x:-48},{opacity:1,x:0,duration,ease},start);}\n' +
-    '   else if(motion==="zoom"){tl.fromTo(el,{opacity:0,scale:0.85},{opacity:1,scale:1,duration,ease},start);}\n' +
-    '   else if(motion==="rotate"){tl.fromTo(el,{opacity:0,rotation:-8},{opacity:1,rotation:0,duration,ease},start);}\n' +
-    '   else {tl.fromTo(el,{opacity:0},{opacity:1,duration,ease},start);}\n' +
-    ' });\n' +    ' const endMarker={value:0};\n' +
+    '   else if(motion==="slide-left"){tl.fromTo(el,{opacity:0,x:48},{opacity:1,x:0,duration:mDuration,ease},start);}\n' +
+    '   else if(motion==="slide-right"){tl.fromTo(el,{opacity:0,x:-48},{opacity:1,x:0,duration:mDuration,ease},start);}\n' +
+    '   else if(motion==="zoom"){tl.fromTo(el,{opacity:0,scale:0.85},{opacity:1,scale:1,duration:mDuration,ease},start);}\n' +
+    '   else if(motion==="rotate"){tl.fromTo(el,{opacity:0,rotation:-8},{opacity:1,rotation:0,duration:mDuration,ease},start);}\n' +
+    '   else {tl.fromTo(el,{opacity:0},{opacity:1,duration:mDuration,ease},start);}\n' +
+    '   if(exit){\n' +
+    '     const exitDur=Math.min(mDuration,Math.max(0.05,clipDuration/3));\n' +
+    '     const exitStart=Math.max(start,Number(el.dataset.start||0)+clipDuration-exitDur);\n' +
+    '     if(exit==="fade-down")tl.to(el,{opacity:0,y:36,duration:exitDur,ease:"power2.in"},exitStart);\n' +
+    '     else if(exit==="slide-left")tl.to(el,{opacity:0,x:-48,duration:exitDur,ease:"power2.in"},exitStart);\n' +
+    '     else if(exit==="slide-right")tl.to(el,{opacity:0,x:48,duration:exitDur,ease:"power2.in"},exitStart);\n' +
+    '     else if(exit==="zoom")tl.to(el,{opacity:0,scale:0.88,duration:exitDur,ease:"power2.in"},exitStart);\n' +
+    '     else tl.to(el,{opacity:0,duration:exitDur,ease:"power2.in"},exitStart);\n' +
+    '   }\n' +
+    ' });\n' +
+    ' const cam=document.querySelector(".ms-camera");\n' +
+    ' if(cam){\n' +
+    '   const mode=cam.dataset.cameraMove||"";\n' +
+    '   if(mode==="push-in"||mode==="zoom")tl.fromTo(cam,{scale:1},{scale:1.08,duration:duration,ease:"none"},0);\n' +
+    '   else if(mode==="pull-out")tl.fromTo(cam,{scale:1.08},{scale:1,duration:duration,ease:"none"},0);\n' +
+    '   else if(mode==="pan-left")tl.fromTo(cam,{x:24,scale:1.04},{x:-24,scale:1.04,duration:duration,ease:"none"},0);\n' +
+    '   else if(mode==="pan-right")tl.fromTo(cam,{x:-24,scale:1.04},{x:24,scale:1.04,duration:duration,ease:"none"},0);\n' +
+    ' }\n' +
+    ' const endMarker={value:0};\n' +
     ' tl.to(endMarker,{value:1,duration:duration,ease:"none"},0);\n' +
     ' window.__timelines=window.__timelines||{};\n' +
     ' window.__timelines[compositionId]=tl;\n' +
     '})();\n</script>';
+  const bodyInner = cameraMove
+    ? '<div class="ms-camera" data-camera-move="' + esc(cameraMove) + '" style="position:relative;width:100%;height:100%;transform-origin:center center">\n' + elements.join('\n') + '\n</div>'
+    : elements.join('\n');
   return '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>' + esc(title) + '</title>\n' +
     '<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:' + esc(background) + '} [data-composition-id]{position:relative;overflow:hidden;width:' + Number(width) + 'px;height:' + Number(height) + 'px;background:' + esc(background) + '} .ms-layer{will-change:transform,opacity} img,video{display:block}</style>\n</head>\n<body>\n' +
     '<div id="' + esc(compositionId) + '" data-composition-id="' + esc(compositionId) + '" data-start="0" data-duration="' + Number(duration) + '" data-width="' + Number(width) + '" data-height="' + Number(height) + '">\n' +
-    elements.join('\n') + '\n</div>\n' + script + '\n</body>\n</html>\n';
+    bodyInner + '\n</div>\n' + script + '\n</body>\n</html>\n';
 }
 
 export async function compileHyperFramesProject(project, options = {}) {
@@ -268,64 +356,93 @@ export async function compileHyperFramesProject(project, options = {}) {
   let cumulativeFrame = 0;
   const frameRate = project.project.frameRate;
   const displayFont = project.brand?.fonts?.display || project.brand?.fonts?.body || 'Arial';
+  async function compileLayer(layer, scene, index, globalStartFrame, extraDelayFrames = 0) {
+    const hintedEngine = layer.engineHint;
+    if (hintedEngine && !['auto', 'hyperframes'].includes(hintedEngine)) {
+      warnings.push({ code: 'NON_HYPERFRAMES_LAYER', sceneId: scene.id, layerId: layer.id, engine: hintedEngine, message: 'Layer is routed to another engine and is excluded from this HTML renderer.' });
+      return null;
+    }
+    if (!['text', 'shape', 'image', 'video', 'audio', 'chart', 'composite'].includes(layer.kind)) {
+      warnings.push({ code: 'UNSUPPORTED_LAYER_KIND', sceneId: scene.id, layerId: layer.id, kind: layer.kind, message: 'This layer kind is not yet emitted by the HyperFrames adapter.' });
+      return null;
+    }
+    const localStartFrame = Number(layer.startFrame ?? 0);
+    if (layer.kind === 'composite') {
+      const children = Array.isArray(layer.children) ? layer.children : [];
+      const stagger = Number.isInteger(layer.motion?.staggerFrames) && layer.motion.staggerFrames > 0 ? layer.motion.staggerFrames : 0;
+      const childrenMarkup = { local: [], global: [] };
+      for (let ci = 0; ci < children.length; ci += 1) {
+        const childOut = await compileLayer(children[ci], scene, ci, globalStartFrame, extraDelayFrames + ci * stagger);
+        if (childOut) { childrenMarkup.local.push(childOut.local); childrenMarkup.global.push(childOut.global); }
+      }
+      return layerMarkup(layer, scene, index, localStartFrame, globalStartFrame, frameRate, null, false, displayFont, extraDelayFrames, childrenMarkup);
+    }
+    let effectiveLayer = layer;
+    if (layer.kind === 'text') {
+      const textValue = String(layer.content?.text ?? layer.content ?? layer.text ?? '');
+      const typo = layer.typography || {};
+      const boxWidth = Number(layer.transform?.width ?? layer.layout?.width ?? 800);
+      const boxHeight = Number(layer.transform?.height ?? layer.layout?.height ?? 180);
+      let fontSize = Number(typo.sizePx || 48);
+      let fit = estimateTextFit({
+        text: textValue,
+        fontSizePx: fontSize,
+        boxWidthPx: boxWidth,
+        boxHeightPx: boxHeight,
+        lineHeight: Number(typo.lineHeight || 1.08),
+        maxLines: Number(typo.maxLines || Infinity)
+      });
+      if (!fit.fits && typo.fitToBox === true) {
+        const minSizePx = Math.max(12, Number(typo.minSizePx || 18));
+        while (!fit.fits && fontSize > minSizePx) {
+          fontSize = Math.max(minSizePx, fontSize - 2);
+          fit = estimateTextFit({
+            text: textValue, fontSizePx: fontSize, boxWidthPx: boxWidth, boxHeightPx: boxHeight,
+            lineHeight: Number(typo.lineHeight || 1.08), maxLines: Number(typo.maxLines || Infinity)
+          });
+        }
+        effectiveLayer = { ...layer, typography: { ...typo, sizePx: fontSize } };
+        warnings.push({ code: 'TEXT_AUTO_FIT_APPLIED', sceneId: scene.id, layerId: layer.id, originalSizePx: Number(typo.sizePx || 48), fittedSizePx: fontSize, fits: fit.fits });
+      }
+      if (!fit.fits) {
+        const warning = { code: 'TEXT_OVERFLOW_ESTIMATED', sceneId: scene.id, layerId: layer.id, fontFamily: typo.family || displayFont, ...fit };
+        warnings.push(warning);
+        if (options.strictTypography === true) throw new Error('Text overflow estimated for layer ' + layer.id + ' in scene ' + scene.id + '.');
+      }
+      if (options.checkFonts === true) {
+        const fontCheck = checkFontAvailability({ families: [typo.family || displayFont], sampleText: textValue });
+        for (const issue of fontCheck.issues) warnings.push({ sceneId: scene.id, layerId: layer.id, ...issue });
+      }
+      const safePercent = Number(project.project.canvas.safeAreaPercent ?? 5);
+      const marginX = project.project.canvas.width * safePercent / 100;
+      const marginY = project.project.canvas.height * safePercent / 100;
+      const x = Number(layer.transform?.x ?? layer.layout?.x ?? 0);
+      const y = Number(layer.transform?.y ?? layer.layout?.y ?? 0);
+      if (x < marginX || y < marginY || x + boxWidth > project.project.canvas.width - marginX || y + boxHeight > project.project.canvas.height - marginY) {
+        warnings.push({ code: 'TEXT_OUTSIDE_SAFE_AREA', sceneId: scene.id, layerId: layer.id, safeAreaPercent: safePercent, bounds: { x, y, width: boxWidth, height: boxHeight } });
+      }
+    }
+    if (effectiveLayer.content?.audioEnvelope !== undefined) {
+      if (effectiveLayer.kind !== 'chart') {
+        warnings.push({ code: 'AUDIO_ENVELOPE_UNSUPPORTED_LAYER', sceneId: scene.id, layerId: effectiveLayer.id, kind: effectiveLayer.kind, message: 'content.audioEnvelope is only supported on chart layers; declaration ignored.' });
+      } else {
+        const binding = await resolveAudioEnvelopeChartData(effectiveLayer.content.audioEnvelope, effectiveLayer, { assets, sourceRoot, frameRate });
+        warnings.push(...binding.warnings.map(warning => ({ sceneId: scene.id, layerId: effectiveLayer.id, ...warning })));
+        if (binding.skip) return null;
+        effectiveLayer = { ...effectiveLayer, content: binding.content };
+      }
+    }
+    const assetUri = ['image', 'video', 'audio'].includes(effectiveLayer.kind) ? await resolveAsset(effectiveLayer.assetId) : null;
+    const needsAsset = ['image', 'video', 'audio'].includes(effectiveLayer.kind) && !assetUri;
+    if (needsAsset && options.allowMissingAssetsAsPlaceholders === false) throw new Error('Required media asset is unavailable for layer ' + effectiveLayer.id + ' in scene ' + scene.id + '.');
+    return layerMarkup(effectiveLayer, scene, index, localStartFrame, globalStartFrame, frameRate, assetUri, needsAsset, displayFont, extraDelayFrames);
+  }
+
   for (const scene of selectedScenes) {
     const sceneMarkup = [];
     for (let index = 0; index < (scene.layers || []).length; index += 1) {
-      const layer = scene.layers[index];
-      const hintedEngine = layer.engineHint;
-      if (hintedEngine && !['auto', 'hyperframes'].includes(hintedEngine)) {
-        warnings.push({ code: 'NON_HYPERFRAMES_LAYER', sceneId: scene.id, layerId: layer.id, engine: hintedEngine, message: 'Layer is routed to another engine and is excluded from this HTML renderer.' });
-        continue;
-      }
-      if (!['text', 'shape', 'image', 'video', 'audio', 'chart'].includes(layer.kind)) {
-        warnings.push({ code: 'UNSUPPORTED_LAYER_KIND', sceneId: scene.id, layerId: layer.id, kind: layer.kind, message: 'This layer kind is not yet emitted by the HyperFrames adapter.' });
-        continue;
-      }
-      const localStartFrame = Number(layer.startFrame ?? 0);
-      const globalStartFrame = cumulativeFrame;
-      if (layer.kind === 'text') {
-        const textValue = String(layer.content?.text ?? layer.content ?? layer.text ?? '');
-        const typo = layer.typography || {};
-        const boxWidth = Number(layer.transform?.width ?? layer.layout?.width ?? 800);
-        const boxHeight = Number(layer.transform?.height ?? layer.layout?.height ?? 180);
-        const fontSize = Number(typo.sizePx || 48);
-        const fit = estimateTextFit({
-          text: textValue,
-          fontSizePx: fontSize,
-          boxWidthPx: boxWidth,
-          boxHeightPx: boxHeight,
-          lineHeight: Number(typo.lineHeight || 1.08),
-          maxLines: Number(typo.maxLines || Infinity)
-        });
-        if (!fit.fits) {
-          const warning = { code: 'TEXT_OVERFLOW_ESTIMATED', sceneId: scene.id, layerId: layer.id, fontFamily: typo.family || displayFont, ...fit };
-          warnings.push(warning);
-          if (options.strictTypography === true) throw new Error('Text overflow estimated for layer ' + layer.id + ' in scene ' + scene.id + '.');
-        }
-        const safePercent = Number(project.project.canvas.safeAreaPercent ?? 5);
-        const marginX = project.project.canvas.width * safePercent / 100;
-        const marginY = project.project.canvas.height * safePercent / 100;
-        const x = Number(layer.transform?.x ?? layer.layout?.x ?? 0);
-        const y = Number(layer.transform?.y ?? layer.layout?.y ?? 0);
-        if (x < marginX || y < marginY || x + boxWidth > project.project.canvas.width - marginX || y + boxHeight > project.project.canvas.height - marginY) {
-          warnings.push({ code: 'TEXT_OUTSIDE_SAFE_AREA', sceneId: scene.id, layerId: layer.id, safeAreaPercent: safePercent, bounds: { x, y, width: boxWidth, height: boxHeight } });
-        }
-      }
-      let effectiveLayer = layer;
-      if (layer.content?.audioEnvelope !== undefined) {
-        if (layer.kind !== 'chart') {
-          warnings.push({ code: 'AUDIO_ENVELOPE_UNSUPPORTED_LAYER', sceneId: scene.id, layerId: layer.id, kind: layer.kind, message: 'content.audioEnvelope is only supported on chart layers; declaration ignored.' });
-        } else {
-          const binding = await resolveAudioEnvelopeChartData(layer.content.audioEnvelope, layer, { assets, sourceRoot, frameRate });
-          warnings.push(...binding.warnings.map(warning => ({ sceneId: scene.id, layerId: layer.id, ...warning })));
-          if (binding.skip) continue;
-          effectiveLayer = { ...layer, content: binding.content };
-        }
-      }
-      const assetUri = ['image', 'video', 'audio'].includes(layer.kind) ? await resolveAsset(layer.assetId) : null;
-      const needsAsset = ['image', 'video', 'audio'].includes(layer.kind) && !assetUri;
-      if (needsAsset && options.allowMissingAssetsAsPlaceholders === false) throw new Error('Required media asset is unavailable for layer ' + layer.id + ' in scene ' + scene.id + '.');
-      const markup = layerMarkup(effectiveLayer, scene, index, localStartFrame, globalStartFrame, frameRate, assetUri, needsAsset, displayFont);
+      const markup = await compileLayer(scene.layers[index], scene, index, cumulativeFrame);
+      if (!markup) continue;
       sceneMarkup.push(markup.local);
       rootMarkup.push(markup.global);
     }
@@ -334,7 +451,7 @@ export async function compileHyperFramesProject(project, options = {}) {
     const compositionId = 'scene-' + sceneId;
     const sceneDoc = documentHtml({
       compositionId, title: scene.name, width: project.project.canvas.width, height: project.project.canvas.height,
-      duration: sceneDuration, elements: sceneMarkup.map(markup => markup.replaceAll('./assets/', '../assets/')), background: project.brand?.colors?.background || '#101010', assetPrefix: '../assets'
+      duration: sceneDuration, elements: sceneMarkup.map(markup => markup.replaceAll('./assets/', '../assets/')), background: project.brand?.colors?.background || '#101010', assetPrefix: '../assets', camera: scene.camera || null
     });
     await writeFile(path.join(outputDir, 'scenes', sceneId + '.html'), sceneDoc, 'utf8');
     sceneEntries.push({ id: scene.id, name: scene.name, compositionId, durationFrames: scene.durationFrames, startFrame: cumulativeFrame, html: 'scenes/' + sceneId + '.html' });
@@ -344,16 +461,26 @@ export async function compileHyperFramesProject(project, options = {}) {
   await cp(DEFAULT_GSAP, path.join(outputDir, 'assets', 'gsap.min.js'));
   const rootDuration = seconds(cumulativeFrame, frameRate);
   const rootCompositionId = 'motion-studio-root';
+  const rootCamera = selectedScenes.length === 1 ? (selectedScenes[0].camera || null) : null;
   const rootDoc = documentHtml({
     compositionId: rootCompositionId, title: project.project.name, width: project.project.canvas.width, height: project.project.canvas.height,
-    duration: rootDuration, elements: rootMarkup, background: project.brand?.colors?.background || '#101010'
+    duration: rootDuration, elements: rootMarkup, background: project.brand?.colors?.background || '#101010', camera: rootCamera
   });
   await writeFile(path.join(outputDir, 'index.html'), rootDoc, 'utf8');
+  const irHash = projectIrSha256(project);
+  const compileFingerprint = createHash('sha256').update(JSON.stringify({
+    irHash,
+    sceneIds: selectedScenes.map(scene => scene.id),
+    strictTypography: options.strictTypography === true,
+    allowMissingAssetsAsPlaceholders: options.allowMissingAssetsAsPlaceholders !== false
+  })).digest('hex');
   const manifest = {
     schemaVersion: '1.0.0',
     compiler: 'motion-studio-hyperframes-adapter',
     projectId: project.project.id,
     projectRevision: project.project.revision || 1,
+    projectIrSha256: irHash,
+    compileFingerprint,
     rootCompositionId,
     frameRate,
     canvas: project.project.canvas,
