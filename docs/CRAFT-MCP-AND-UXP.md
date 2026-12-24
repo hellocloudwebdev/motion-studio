@@ -1,6 +1,8 @@
-# Craft MCP servers and UXP panels
+# Craft MCP servers
 
-Motion Studio ships **two first-party MCP servers** — one per craft engine — plus **Adobe UXP operator panels** that drive them from inside After Effects and Premiere Pro. They wrap the same free craft CLIs the pass-through servers expose (`effectcraft-cli mcp`, `filmcraft-cli mcp`), but add Motion Studio conventions: zod-validated schemas, the producer-approval gate on mutations, and independent FFprobe/sha256 verification receipts (`isError` on every unverified artifact).
+> **2026-12-21 update:** the Adobe UXP panels (`uxp/`) were removed when Motion Studio switched to a craft-only stack. The two first-party craft MCP servers and their optional loopback `--http` transport remain intact.
+
+Motion Studio ships **two first-party MCP servers** — one per craft engine. They wrap the same free craft CLIs the pass-through servers expose (`effectcraft-cli mcp`, `filmcraft-cli mcp`), but add Motion Studio conventions: zod-validated schemas, the producer-approval gate on mutations, and independent FFprobe/sha256 verification receipts (`isError` on every unverified artifact).
 
 ## The two layers
 

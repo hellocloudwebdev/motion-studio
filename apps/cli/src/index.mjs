@@ -95,11 +95,9 @@ if (command === 'assets') {
   const result = validateEditorialAssembly(await load(assemblyFile));
   print(result);
   if (!result.valid) process.exitCode = 2;
-} else if ((command === 'interchange' || command === 'premiere') && file === 'export') {
-  // `premiere export` is kept as a back-compat alias: the FCPXML output is
-  // importable by Premiere Pro (licensed stack) and FilmCraft (free stack) alike.
+} else if (command === 'interchange' && file === 'export') {
   const assemblyFile = args.find(x => !x.startsWith('--'));
-  if (!assemblyFile) throw new Error('Usage: motion-studio interchange export <assembly.json> --output <sequence.fcpxml> [--asset-root <directory>] [--manifest <handoff.json>] [--allow-unsupported] (alias: premiere export; subcommand filmcraft builds a live .fcproj)');
+  if (!assemblyFile) throw new Error('Usage: motion-studio interchange export <assembly.json> --output <sequence.fcpxml> [--asset-root <directory>] [--manifest <handoff.json>] [--allow-unsupported] (subcommand filmcraft builds a live .fcproj)');
   const assembly = await load(assemblyFile);
   const result = await exportEditorialInterchange(assembly, {
     assetRoot: option('--asset-root', undefined),
@@ -336,7 +334,7 @@ if (command === 'assets') {
         })
       : {};
     // M1.8: engine projects created during the production (EffectCraft/FilmCraft/
-    // Blender/Adobe) are conditionally packaged from the workspace; --no-engine-projects
+    // Blender) are conditionally packaged from the workspace; --no-engine-projects
     // opts out when a producer wants a media-only bundle.
     const delivery = await buildDeliveryPackage({ project, projectFile: file, sourceVideo, projectRoot: target.projectRoot, outputRoot: option('--output', path.join(target.projectRoot, 'deliverables')), renderManifest, editorialAssembly: assembly, operationHistory: project.qa?.repairHistory || [], audioInputs: await audioInputsFromProject(project, file), variantSources, engineProjects: flags().has('--no-engine-projects') ? [] : await discoverEngineProjects({ projectRoot: target.projectRoot }) });
     print(delivery);
@@ -447,7 +445,7 @@ if (command === 'assets') {
   print(calculateTypeScale({ width, height }));
 } else if (command === 'doctor') {
   const { spawnSync } = await import('node:child_process');
-  const checks = [['Node.js', process.execPath, ['--version']], ['npm', 'npm', ['--version']], ['FFmpeg', 'ffmpeg', ['-version']], ['FFprobe', 'ffprobe', ['-version']], ['Tesseract OCR (optional)', 'tesseract', ['--version']], ['HyperFrames', process.execPath, [path.resolve('node_modules/hyperframes/dist/index.js'), '--version']], ['Blender', 'blender', ['--version']]];
+  const checks = [['Node.js', process.execPath, ['--version']], ['npm', 'npm', ['--version']], ['FFmpeg', 'ffmpeg', ['-version']], ['FFprobe', 'ffprobe', ['-version']], ['Tesseract OCR (optional)', 'tesseract', ['--version']], ['HyperFrames', process.execPath, [path.resolve('node_modules/hyperframes/bin/hyperframes.mjs'), '--version']], ['Blender', 'blender', ['--version']]];
   const results = checks.map(([name, executable, cmdArgs]) => {
     const result = spawnSync(executable, cmdArgs, { encoding: 'utf8', stdio: 'pipe', shell: false });
     return { name, available: result.status === 0, version: (result.stdout || result.stderr || '').trim().split(/\r?\n/)[0] || null };
@@ -455,5 +453,5 @@ if (command === 'assets') {
   print({ nodeMajor: Number(process.versions.node.split('.')[0]), minimumNodeMajor: 24, checks: results, craftMcpClient: '@motion-studio/craft-mcp-client', note: 'Run scripts/doctor.mjs for installed craft-tool (FilmCraft/EffectCraft) state.' });
   if (Number(process.versions.node.split('.')[0]) < 24) process.exitCode = 1;
 } else {
-  console.log('Motion Studio CLI 1.0.0-alpha.1\nCommands: plan "<video idea>" [--model openrouter/free] [--allow-web-search], narration-generate <project.json> [--speech-provider local|fish-audio] [--speech-model <fish-audio-model-id>] [--speech-voice <id>] [--speech-speed <0.5-2>] [--locale en-US] [--pronunciation "Term=Phonetic"]…, render-threejs <project.json> <scene-id> [--project-root <directory>], render-effectcraft <project.json> <scene-id> [--project-root <directory>], assets scan|verify|probe|approve-rights|attach, media derive, editorial plan|validate, interchange export (alias: premiere export), interchange filmcraft <sequence.fcpxml> --project <out.fcproj>, report [--out failure-report.json], doctor, validate <project.json>, route <project.json>, qa <project.json>, graph <project.json>, preflight <project.json> --host-checks <host-checks.json>, compile <project.json>, render <project.json> [--quality draft|standard|high], render-mixed <project.json> [--quality draft] [--threads 2] [--project-root <dir>], repair <project.json> [--max-cycles N] [--no-targeted] [--quality draft] [--dry-run] [--project-root <dir>], deliver <project.json> <rendered.mp4> [--reflow] [--quality draft|standard|high], qa-approve <project-with-qa.json> --actor <name>, type-scale --width 1920 --height 1080');
+  console.log('Motion Studio CLI 1.0.0-alpha.1\nCommands: plan "<video idea>" [--model openrouter/free] [--allow-web-search], narration-generate <project.json> [--speech-provider local|fish-audio] [--speech-model <fish-audio-model-id>] [--speech-voice <id>] [--speech-speed <0.5-2>] [--locale en-US] [--pronunciation "Term=Phonetic"]…, render-threejs <project.json> <scene-id> [--project-root <directory>], render-effectcraft <project.json> <scene-id> [--project-root <directory>], assets scan|verify|probe|approve-rights|attach, media derive, editorial plan|validate, interchange export, interchange filmcraft <sequence.fcpxml> --project <out.fcproj>, report [--out failure-report.json], doctor, validate <project.json>, route <project.json>, qa <project.json>, graph <project.json>, preflight <project.json> --host-checks <host-checks.json>, compile <project.json>, render <project.json> [--quality draft|standard|high], render-mixed <project.json> [--quality draft] [--threads 2] [--project-root <dir>], repair <project.json> [--max-cycles N] [--no-targeted] [--quality draft] [--dry-run] [--project-root <dir>], deliver <project.json> <rendered.mp4> [--reflow] [--quality draft|standard|high], qa-approve <project-with-qa.json> --actor <name>, type-scale --width 1920 --height 1080');
 }

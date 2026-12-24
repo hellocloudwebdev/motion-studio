@@ -62,3 +62,32 @@ test('a missing projects root and empty workspaces produce a clean empty report'
     assert.equal(stats.note, undefined);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('reconciles delivery receipts when run-state or explicit qa gates are absent and distinguishes duplicate projectIds', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'motion-failure-receipt-'));
+  try {
+    const dirA = path.join(root, 'demo-accepted');
+    const dirB = path.join(root, 'demo-accepted-backup');
+    await mkdir(path.join(dirA, 'deliverables'), { recursive: true });
+    await mkdir(dirB, { recursive: true });
+    const ir = { schemaVersion: '1.0.0', project: { id: 'shared-id', name: 'Shared', frameRate: { numerator: 30, denominator: 1 } }, qa: { gates: [], repairHistory: [] } };
+    await writeFile(path.join(dirA, 'project.json'), JSON.stringify(ir, null, 2));
+    await writeFile(path.join(dirA, 'deliverables', 'delivery-receipt.json'), JSON.stringify({
+      projectId: 'shared-id', status: 'accepted', createdAt: '2026-11-13T16:10:09.543Z',
+      renderManifest: { verified: true, productionReady: true }
+    }, null, 2));
+    await writeFile(path.join(dirB, 'project.json'), JSON.stringify(ir, null, 2));
+    const stats = await aggregateProductionStats(root);
+    assert.equal(stats.totals.projects, 2);
+    assert.equal(stats.totals.withVerifiedMaster, 1);
+    assert.equal(stats.totals.productionReady, 1);
+    const primary = stats.projects.find(item => item.workspaceDir === 'demo-accepted');
+    const backup = stats.projects.find(item => item.workspaceDir === 'demo-accepted-backup');
+    assert.equal(primary.deliveryStatus, 'accepted');
+    assert.equal(primary.verifiedMaster, true);
+    assert.equal(primary.productionReady, true);
+    assert.equal(backup.deliveryStatus, null);
+    assert.equal(backup.verifiedMaster, false);
+    assert.equal(backup.productionReady, null);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

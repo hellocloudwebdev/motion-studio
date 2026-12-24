@@ -5,13 +5,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // M1.9 security invariants, verified by scanning every shipped .mjs under
-// packages/, apps/, servers/, scripts/ and uxp/:
+// packages/, apps/, servers/, and scripts/:
 //   1. no child_process.exec / execSync (shell command strings are banned;
 //      all child processes go through spawn/spawnSync with fixed argv)
 //   2. no `shell: true` spawn option anywhere
 //   3. no PowerShell/cmd invocation except through the documented fixed-argv
-//      launchers (install.ps1 runs the documented installer; the two SAPI /
-//      Premiere launchers spawn cmd with quoted, controlled command lines)
+//      launchers (install.ps1 runs the documented installer; SAPI and craft
+//      launchers spawn fixed, controlled command lines)
 //
 // These are the mechanical halves of the "allowlisted process execution" and
 // "workspace path restrictions" rows; the semantic halves (containment
@@ -19,17 +19,14 @@ import { fileURLToPath } from 'node:url';
 // suites.
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SCAN_ROOTS = ['packages', 'apps', 'servers', 'scripts', 'uxp'];
+const SCAN_ROOTS = ['packages', 'apps', 'servers', 'scripts'];
 const SELF = path.resolve(fileURLToPath(import.meta.url));
 const ALLOWED_SHELL_LAUNCHERS = new Set([
   'scripts/install.mjs',
   'scripts/install.ps1',
-  'scripts/adobe-mcp-launcher.mjs',
   'scripts/craft-mcp-launcher.mjs',
-  'scripts/premiere-pro-mcp-launcher.mjs',
   'scripts/windows-sapi-speech.ps1',
-  'packages/speech-adapter/src/index.mjs',
-  'scripts/software-detect.mjs'
+  'packages/speech-adapter/src/index.mjs'
 ]);
 
 function* walk(dir) {

@@ -1,7 +1,7 @@
 // Roadmap M1.9 — configuration-preserving uninstall. Motion Studio installs
 // its app copy, staged skills/agents, per-host adapter configs, Cursor MCP
 // keys and host-CLI registrations; everything else on the machine (user
-// skills, user MCP keys, craft/Adobe software, generated tokens, system
+// skills, user MCP keys, craft software, generated secrets, system
 // media/3D tools, user productions) must survive an uninstall untouched.
 // The plan is computed purely from the installer's own record (install.json)
 // plus the current filesystem — no shared manifest is assumed; a missing or
@@ -11,7 +11,7 @@ import os from 'node:os';
 import { readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
-const SERVER_NAMES = ['motion-studio', 'effectcraft', 'filmcraft', 'aftereffects', 'premiere-pro'];
+const SERVER_NAMES = ['motion-studio', 'effectcraft', 'effectcraft-studio', 'filmcraft', 'filmcraft-studio'];
 const SKILL_ROOTS = { claude: '.claude/skills', codex: '.agents/skills', codexLegacy: '.codex/skills', cursor: '.cursor/skills' };
 const AGENT_ROOT = '.claude/agents';
 
@@ -64,8 +64,8 @@ export function computeUninstallPlan(record, { home, configRoot, removeSecrets =
   }
 
   const secretsDir = path.join(configRoot, 'motion-studio', 'secrets');
-  if (removeSecrets) plan.remove.push({ kind: 'directory', path: secretsDir, reason: 'generated Premiere UXP token (--remove-secrets)' });
-  else plan.preserve.push({ kind: 'directory', path: secretsDir, reason: 'generated token kept — deleting it breaks the Premiere panel until re-issued; pass --remove-secrets to delete' });
+  if (removeSecrets) plan.remove.push({ kind: 'directory', path: secretsDir, reason: 'local Motion Studio secrets directory (--remove-secrets)' });
+  else plan.preserve.push({ kind: 'directory', path: secretsDir, reason: 'local secrets directory kept by default; pass --remove-secrets to delete' });
 
   for (const entry of record.installed || []) {
     const text = String(entry);

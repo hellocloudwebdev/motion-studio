@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { access, readFile, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { detectAdobeApplications, detectCraftApplications } from './software-detect.mjs';
+import { detectCraftApplications, resolveBlenderCommand } from './software-detect.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nodeMajor = Number(process.versions.node.split('.')[0]);
@@ -24,18 +25,39 @@ async function packageVersion(name) {
     return { installed: true, version: json.version };
   } catch { return { installed: false, version: null }; }
 }
+function detectNpmCheck() {
+  const execDir = path.dirname(process.execPath);
+  const cliCandidates = [
+    path.join(execDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.resolve(execDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  ];
+  const cli = cliCandidates.find(candidate => existsSync(candidate));
+  if (cli) {
+    const result = spawnSync(process.execPath, [cli, '--version'], { encoding: 'utf8', stdio: 'pipe', shell: false });
+    const version = (result.stdout || result.stderr || '').trim().split(/\r?\n/)[0] || null;
+    if (result.status === 0) return { name: 'npm', available: true, version };
+  }
+  return { name: 'npm', available: commandExists('npm'), version: null };
+}
 commandVersion('Node.js', process.execPath, ['--version']);
-checks.push({ name: 'npm', available: commandExists('npm'), version: null });
+checks.push(detectNpmCheck());
 commandVersion('FFmpeg', 'ffmpeg', ['-version']);
 commandVersion('FFprobe', 'ffprobe', ['-version']);
-commandVersion('Blender', 'blender', ['--version']);
+{
+  const onPath = spawnSync('blender', ['--version'], { encoding: 'utf8', stdio: 'pipe', shell: false });
+  if (onPath.status === 0) {
+    const output = (onPath.stdout || onPath.stderr || '').trim().split(/\r?\n/)[0] || null;
+    checks.push({ name: 'Blender', available: true, version: output });
+  } else {
+    const installed = resolveBlenderCommand();
+    if (installed) commandVersion('Blender', installed, ['--version']);
+    else checks.push({ name: 'Blender', available: false, version: null });
+  }
+}
 
 const hyperframes = await packageVersion('hyperframes');
 const craftClient = await packageVersion('@motion-studio/craft-mcp-client');
-const afterEffectsMcp = await packageVersion('@kumoproductions/mcp-aftereffects');
-const premiereMcp = await packageVersion('premiere-pro-mcp');
 const software = detectCraftApplications();
-const adobeSoftware = detectAdobeApplications();
 
 // P4.3 additive checks. Credential checks report PRESENCE ONLY — key values
 // are never read into or printed by this output.
@@ -90,7 +112,7 @@ const result = {
   architecture: process.arch,
   runtime: { node: process.version, minimum: '24.0.0', compatible: nodeMajor >= 24 },
   checks,
-  npmPackages: { hyperframes, craftClient, afterEffectsMcp, premiereMcp },
+  npmPackages: { hyperframes, craftClient },
   envLocal: { present: envLocalText !== null, path: '.env.local' },
   credentials: {
     openRouterApiKey: credentialPresence('OPENROUTER_API_KEY'),
@@ -99,7 +121,6 @@ const result = {
   hyperframesBrowser,
   benchmarkResults: { present: benchmarkResultsPresent, path: 'work/benchmark-results.json' },
   craft: software,
-  adobe: adobeSoftware,
   policies: {
     craftMutationsRequireApproval: true,
     maxRenderWorkersDefault: 1

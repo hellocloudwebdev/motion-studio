@@ -15,9 +15,7 @@ function safeFilename(value) { return String(value || 'asset').replace(/[^a-zA-Z
 const ENGINE_IDS_BY_EXTENSION = new Map([
   ['.ecproj', 'effectcraft'],
   ['.fcproj', 'filmcraft'],
-  ['.blend', 'blender'],
-  ['.aep', 'after-effects'],
-  ['.prproj', 'premiere-pro']
+  ['.blend', 'blender']
 ]);
 
 export async function discoverEngineProjects({ projectRoot, subdirs = ['engines', 'work'], maxDepth = 4 } = {}) {

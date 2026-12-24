@@ -2,10 +2,7 @@
 
 Workflow: `.github/workflows/ci.yml` (GitHub Actions). Branch: `main`.
 
-> Status: the workflow has not been exercised on GitHub runners yet — it was
-> authored and statically reviewed locally. The first `push` to `main`, any pull
-> request, or a manual `workflow_dispatch` run is the real verification. Runner
-> environment facts below were checked against the official
+> Status: **active and green** on `main` across `ubuntu-latest`, `windows-latest`, and `macos-latest` (Node 24; verified through `7e2daf3`, run `44771180069`). Runner environment facts below were checked against the official
 > [actions/runner-images](https://github.com/actions/runner-images) installed-software
 > lists on **2026-11-13**.
 

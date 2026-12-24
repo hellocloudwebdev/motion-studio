@@ -10,9 +10,9 @@ const record = {
   installPath: path.resolve('DATA-ROOT', 'motion-studio', 'app'),
   installed: ['ffmpeg:already-present', 'blender'],
   detected: {},
-  stagedSkills: { claude: ['motion-studio-after-effects', 'motion-studio-premiere-pro'], codex: ['motion-studio-kinetic-type'], cursor: ['not-ours'], unknownHost: ['motion-studio-x'] },
+  stagedSkills: { claude: ['motion-studio-effectcraft', 'motion-studio-filmcraft'], codex: ['motion-studio-kinetic-type'], cursor: ['not-ours'], unknownHost: ['motion-studio-x'] },
   hostIntegrations: ['claude-agent-files', 'cursor-mcp:motion-studio,effectcraft,filmcraft,motion-studio-managed-1', 'claude-mcp-config', 'zcode-mcp-config', 'codex-mcp-config', 'deepseek-mcp-config'],
-  craftMcp: {}, adobeMcp: {}, needsUserAction: [], warnings: []
+  craftMcp: {}, needsUserAction: [], warnings: []
 };
 
 test('the uninstall plan removes only Motion Studio-owned state and preserves everything else', () => {
@@ -21,7 +21,7 @@ test('the uninstall plan removes only Motion Studio-owned state and preserves ev
   const kinds = kind => plan.remove.filter(item => item.kind === kind);
   assert.equal(kinds('directory').length, 4, 'app copy + three prefixed skill dirs');
   assert.ok(plan.remove.some(item => item.path === record.installPath));
-  assert.ok(plan.remove.some(item => item.path === path.join(home, '.claude', 'skills', 'motion-studio-after-effects')));
+  assert.ok(plan.remove.some(item => item.path === path.join(home, '.claude', 'skills', 'motion-studio-effectcraft')));
   assert.ok(plan.remove.some(item => item.path === path.join(home, '.agents', 'skills', 'motion-studio-kinetic-type')));
   assert.ok(!plan.remove.some(item => item.path && item.path.includes('not-ours')), 'skills without the motion-studio- prefix are never removed');
   assert.ok(plan.warnings.some(item => item.includes('not-ours')));
@@ -62,8 +62,8 @@ test('execution removes exactly the plan, preserves user state, and dry-run touc
     // Fake the installed state.
     await mkdir(path.join(appRoot, 'scripts'), { recursive: true });
     await writeFile(path.join(appRoot, 'scripts', 'mcp-launcher.mjs'), 'export {}');
-    for (const dir of [path.join(home, '.claude', 'skills', 'motion-studio-after-effects'), path.join(home, '.claude', 'skills', 'user-own-skill'), path.join(home, '.claude', 'agents')]) await mkdir(dir, { recursive: true });
-    await writeFile(path.join(home, '.claude', 'agents', 'motion-studio-premiere-editor.md'), 'agent');
+    for (const dir of [path.join(home, '.claude', 'skills', 'motion-studio-effectcraft'), path.join(home, '.claude', 'skills', 'user-own-skill'), path.join(home, '.claude', 'agents')]) await mkdir(dir, { recursive: true });
+    await writeFile(path.join(home, '.claude', 'agents', 'motion-studio-filmcraft-editor.md'), 'agent');
     await writeFile(path.join(home, '.claude', 'agents', 'user-own-agent.md'), 'agent');
     const cursorFile = path.join(home, '.cursor', 'mcp.json');
     await mkdir(path.dirname(cursorFile), { recursive: true });
@@ -76,7 +76,7 @@ test('execution removes exactly the plan, preserves user state, and dry-run touc
     await mkdir(path.join(configRoot, 'motion-studio', 'adapters'), { recursive: true });
     for (const host of ['claude', 'zcode', 'codex', 'deepseek']) await writeFile(path.join(configRoot, 'motion-studio', 'adapters', host + '.mcp.json'), '{"mcpServers":{}}');
     await mkdir(path.join(configRoot, 'motion-studio', 'secrets'), { recursive: true });
-    await writeFile(path.join(configRoot, 'motion-studio', 'secrets', 'premiere-uxp-token'), 'token');
+    await writeFile(path.join(configRoot, 'motion-studio', 'secrets', 'local-token'), 'token');
     const localRecord = { ...record, installPath: appRoot };
     const plan = computeUninstallPlan(localRecord, { home, configRoot });
     const cliCalls = [];
@@ -90,18 +90,18 @@ test('execution removes exactly the plan, preserves user state, and dry-run touc
     cliCalls.length = 0; // the dry run above already recorded its calls
     const results = await executeUninstallPlan(plan, { home, configRoot, runHostCli });
     assert.equal(await statDir(path.join(appRoot, 'scripts', 'mcp-launcher.mjs')), false, 'app copy removed');
-    assert.equal(await statDir(path.join(home, '.claude', 'skills', 'motion-studio-after-effects')), false, 'staged skill removed');
+    assert.equal(await statDir(path.join(home, '.claude', 'skills', 'motion-studio-effectcraft')), false, 'staged skill removed');
     assert.equal(await statDir(path.join(home, '.claude', 'skills', 'user-own-skill')), true, 'user skill preserved');
     assert.equal(await statDir(path.join(home, '.claude', 'agents', 'user-own-agent.md')), true, 'user agent preserved');
-    assert.equal(await statDir(path.join(home, '.claude', 'agents', 'motion-studio-premiere-editor.md')), false, 'staged agent removed');
+    assert.equal(await statDir(path.join(home, '.claude', 'agents', 'motion-studio-filmcraft-editor.md')), false, 'staged agent removed');
     for (const host of ['claude', 'zcode', 'codex', 'deepseek']) assert.equal(await statDir(path.join(configRoot, 'motion-studio', 'adapters', host + '.mcp.json')), false, host + ' adapter removed');
-    assert.equal(await statDir(path.join(configRoot, 'motion-studio', 'secrets', 'premiere-uxp-token')), true, 'token preserved');
+    assert.equal(await statDir(path.join(configRoot, 'motion-studio', 'secrets', 'local-token')), true, 'secrets preserved');
     const cursor = JSON.parse(await readFile(cursorFile, 'utf8'));
     assert.equal(cursor.mcpServers['motion-studio'], undefined, 'our cursor key removed');
     assert.equal(cursor.mcpServers['effectcraft'], undefined, 'our cursor key removed (2)');
     assert.equal(cursor.mcpServers['motion-studio-managed-1'], undefined, 'managed cursor key removed');
     assert.deepEqual(cursor.mcpServers['user-own-server'], { command: 'node', args: ['user-server.mjs'] }, 'user cursor key untouched');
-    assert.deepEqual(cliCalls.sort(), ['claude:aftereffects', 'claude:effectcraft', 'claude:filmcraft', 'claude:motion-studio', 'claude:premiere-pro', 'codex:aftereffects', 'codex:effectcraft', 'codex:filmcraft', 'codex:motion-studio', 'codex:premiere-pro']);
+    assert.deepEqual(cliCalls.sort(), ['claude:effectcraft', 'claude:effectcraft-studio', 'claude:filmcraft', 'claude:filmcraft-studio', 'claude:motion-studio', 'codex:effectcraft', 'codex:effectcraft-studio', 'codex:filmcraft', 'codex:filmcraft-studio', 'codex:motion-studio']);
     assert.equal(results.warnings.length, 2, 'exactly the record-shape warnings: ' + results.warnings.join('; '));
     // install.json removed last: it is in the plan but the fake config never had one — removal is force-safe.
   } finally { await rm(root, { recursive: true, force: true }); }

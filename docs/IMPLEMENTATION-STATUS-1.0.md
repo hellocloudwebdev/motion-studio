@@ -1,5 +1,7 @@
 # Implementation status against the remaining roadmap
 
+> **Historical snapshot (2026-11-11):** this table predates the 2026-11-14 dual-stack pivot (EffectCraft + FilmCraft default, Adobe retained optional), Blender 5.3.0 runtime verification, the 5/5 accepted deliveries, first-party studio MCP servers (23 + 27 tools), UXP panels, and green 3-OS CI. For the current tracker and evidence log, see [MASTER-REMAINING-IMPLEMENTATION-ROADMAP.md](MASTER-REMAINING-IMPLEMENTATION-ROADMAP.md), [COMPATIBILITY-MATRIX.md](COMPATIBILITY-MATRIX.md), and [CHANGELOG.md](../CHANGELOG.md).
+
 This status describes code in this checkout and evidence available on the current Windows host. A checked-in adapter or passing unit test does not satisfy a live workstation exit gate.
 
 | Milestone | Status | Remaining exit criteria |

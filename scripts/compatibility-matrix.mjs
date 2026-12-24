@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { detectAdobeApplications, detectCraftApplications } from './software-detect.mjs';
+import { detectCraftApplications, resolveBlenderCommand } from './software-detect.mjs';
 
 // P4.2 host portability: emit the machine-readable compatibility matrix for
 // the CURRENT host — which engines, craft tools and Adobe integrations are
@@ -22,22 +22,11 @@ function probe(command, args = ['--version']) {
   return { available: true, version: line };
 }
 
-function craftEntry(app) {
-  const candidates = [];
-  const override = app === 'filmcraft' ? process.env.FILMCRAFT_CLI : process.env.EFFECTCRAFT_CLI;
-  if (override?.trim()) candidates.push(override.trim());
-  candidates.push(app + '-cli.exe');
-  let found = candidates.find(candidate => existsSync(candidate)) || null;
-  if (!found) {
-    try {
-      for (const entry of readdirSync('C:\\Users', { withFileTypes: true })) {
-        if (!entry.isDirectory() || entry.name.startsWith('$') || entry.name === 'Public' || entry.name === 'Default') continue;
-        const candidate = path.join('C:\\Users', entry.name, app, app + '-cli.exe');
-        if (existsSync(candidate)) { found = candidate; break; }
-      }
-    } catch { /* users root unreadable */ }
-  }
-  return { id: app, available: Boolean(found), path: found, version: found ? probe(found).version : null, mcp: found ? app + '-cli mcp' : null };
+function probeBlender() {
+  const onPath = probe('blender', ['--version']);
+  if (onPath.available) return onPath;
+  const installed = resolveBlenderCommand();
+  return installed ? probe(installed, ['--version']) : onPath;
 }
 
 const craft = detectCraftApplications();
@@ -47,20 +36,15 @@ const matrix = {
   host: { platform: process.platform, arch: process.arch, release: os.release(), node: process.version },
   motionStudio: { version: VERSION ?? null },
   engines: {
-    hyperframes: probe('node', [path.join(ROOT, 'node_modules', 'hyperframes', 'dist', 'index.js'), '--version']),
-    ffmpeg: probe('ffmpeg'), ffprobe: probe('ffprobe'), blender: probe('blender'),
+    hyperframes: probe(process.execPath, [path.join(ROOT, 'node_modules', 'hyperframes', 'bin', 'hyperframes.mjs'), '--version']),
+    ffmpeg: probe('ffmpeg', ['-version']),
+    ffprobe: probe('ffprobe', ['-version']),
+    blender: probeBlender(),
     effectcraft: { id: 'effectcraft', available: craft.effectcraft.installed, path: craft.effectcraft.path, version: craft.effectcraft.version, mcp: craft.effectcraft.mcpArgs?.join(' ') ?? null },
     filmcraft: { id: 'filmcraft', available: craft.filmcraft.installed, path: craft.filmcraft.path, version: craft.filmcraft.version, mcp: craft.filmcraft.mcpArgs?.join(' ') ?? null }
   },
-  licensedAdobe: {
-    supported: detectAdobeApplications().supported,
-    afterEffects: detectAdobeApplications().afterEffects,
-    premierePro: detectAdobeApplications().premierePro,
-    note: 'Licensed optional stack; Motion Studio never installs or activates Adobe products.'
-  },
   npmWorkspaces: {
     craftMcpClient: existsSync(path.join(ROOT, 'packages', 'craft-mcp-client')),
-    adobeMcpClient: existsSync(path.join(ROOT, 'packages', 'adobe-mcp-client')),
     effectcraftAdapter: existsSync(path.join(ROOT, 'packages', 'effectcraft-adapter')),
     editorialInterchange: existsSync(path.join(ROOT, 'packages', 'editorial-interchange'))
   }

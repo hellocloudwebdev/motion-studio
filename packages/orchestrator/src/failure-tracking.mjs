@@ -17,26 +17,36 @@ export async function aggregateProductionStats(projectsRoot, { clock = () => new
     const projectDir = path.join(projectsRoot, entry.name);
     const state = await readJson(path.join(projectDir, 'run-state.json'));
     const project = await readJson(path.join(projectDir, 'project.json'));
-    if (!state && !project) continue;
+    const receipt = await readJson(path.join(projectDir, 'deliverables', 'delivery-receipt.json'));
+    if (!state && !project && !receipt) continue;
     const repairHistory = Array.isArray(project?.qa?.repairHistory) ? project.qa.repairHistory : [];
     const executedCycles = repairHistory.filter(item => item?.status === 'repair-required').length;
     const escalations = repairHistory.filter(item => item?.status === 'escalated').length;
-    const verifiedMaster = (Array.isArray(state?.artifacts) ? state.artifacts : []).some(artifact => artifact?.kind === 'master-render' && artifact.verified === true);
+    const stateVerifiedMaster = (Array.isArray(state?.artifacts) ? state.artifacts : []).some(artifact => artifact?.kind === 'master-render' && artifact.verified === true);
+    const verifiedMaster = stateVerifiedMaster || receipt?.renderManifest?.verified === true || receipt?.status === 'accepted';
+    const explicitGate = Array.isArray(project?.qa?.gates) ? project.qa.gates.find(gate => gate.id === 'production-ready') : undefined;
+    const productionReady = explicitGate
+      ? explicitGate.status === 'passed'
+      : (typeof receipt?.renderManifest?.productionReady === 'boolean'
+        ? receipt.renderManifest.productionReady
+        : (receipt?.status === 'accepted' ? true : null));
     projects.push({
-      projectId: state?.projectId ?? project?.project?.id ?? entry.name,
+      projectId: state?.projectId ?? project?.project?.id ?? receipt?.projectId ?? entry.name,
+      workspaceDir: entry.name,
       runId: state?.runId ?? null,
       runStatus: state?.status ?? null,
+      deliveryStatus: receipt?.status ?? null,
       repairCycles: state?.repairCycles ?? executedCycles,
       executedRepairCycles: executedCycles,
       escalations,
       retestOutcomes: state?.repair?.retestOutcomes ?? null,
       verifiedMaster,
-      productionReady: project?.qa?.gates?.some(gate => gate.id === 'production-ready' && gate.status === 'passed') ?? null,
-      lastActivityAt: state?.updatedAt ?? null,
+      productionReady,
+      lastActivityAt: state?.updatedAt ?? receipt?.createdAt ?? null,
       renderSeconds: renderSecondsFromState(state)
     });
   }
-  projects.sort((a, b) => String(a.projectId).localeCompare(String(b.projectId)));
+  projects.sort((a, b) => String(a.projectId).localeCompare(String(b.projectId)) || String(a.workspaceDir).localeCompare(String(b.workspaceDir)));
   const totals = {
     projects: projects.length,
     runs: projects.filter(item => item.runId).length,

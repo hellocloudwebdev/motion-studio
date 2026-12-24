@@ -3,7 +3,7 @@
   "version": "0.1.0-alpha.1",
   "private": true,
   "type": "module",
-  "description": "Motion Studio's first-party MCP server for the EffectCraft engine: validated tools, approval-gated mutations, FFprobe-verified renders, plus an optional HTTP transport for the Adobe UXP panel.",
+  "description": "Motion Studio's first-party MCP server for the EffectCraft engine: validated tools, approval-gated mutations, FFprobe-verified renders, plus an optional loopback HTTP transport.",
   "exports": {
     ".": "./src/index.mjs"
   },

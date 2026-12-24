@@ -1,5 +1,7 @@
 # Motion Studio 0.3.0-alpha.1 — Build report
 
+> **Historical snapshot (0.3.0-alpha.1):** the current package version is `1.0.0-alpha.1`. See [CHANGELOG.md](CHANGELOG.md), [docs/MASTER-REMAINING-IMPLEMENTATION-ROADMAP.md](docs/MASTER-REMAINING-IMPLEMENTATION-ROADMAP.md), and [docs/COMPATIBILITY-MATRIX.md](docs/COMPATIBILITY-MATRIX.md) for current implementation, runtime, and CI status.
+
 ## Current implementation
 
 - Canonical Video IR validation, integer-frame timing, engine routing and structured deterministic QA.

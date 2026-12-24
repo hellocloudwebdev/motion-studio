@@ -3,7 +3,7 @@ name: Motion Studio CI
 # Cross-platform CI for the Motion Studio monorepo.
 # Scope and evidence rules: docs/CI.md
 # - Verifies: npm install from lockfile, `node --test` suite, dependency audit (non-blocking).
-# - Does NOT verify: Blender / Adobe / HyperFrames-browser rendering. Those are
+# - Does NOT verify: Blender / EffectCraft / FilmCraft / HyperFrames-browser rendering. Those are
 #   runtime-gated on developer hosts, not CI-gated. See docs/CI.md.
 
 on:

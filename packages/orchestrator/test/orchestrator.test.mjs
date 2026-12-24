@@ -17,7 +17,7 @@ test('run transitions enforce repair limits', () => {
   run = transitionRun(run, 'repair'); run = transitionRun(run, 'rendering'); run = transitionRun(run, 'qa');
   assert.throws(() => transitionRun(run, 'repair'), /Repair limit/);
 });
-test('Premiere assembly and final export require verified host evidence and scoped approvals', () => {
+test('FilmCraft assembly and final export require verified host evidence and scoped approvals', () => {
   let run = createProductionRun({ id: 'r2', projectId: 'p2' });
   run = transitionRun(run, 'planned'); run = transitionRun(run, 'rendering'); run = transitionRun(run, 'qa');
   assert.throws(() => transitionRun(run, 'assembling'), /host-readiness report/);

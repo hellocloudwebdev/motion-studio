@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { detectCraftApplications, detectAdobeApplications } from './software-detect.mjs';
+import { blenderCommandCandidates, detectCraftApplications, resolveBlenderCommand } from './software-detect.mjs';
 
 test('reports craft tools missing and preserves install guidance', () => {
   const result = detectCraftApplications({ platform: 'win32', env: {}, exists: () => false });
@@ -10,7 +10,7 @@ test('reports craft tools missing and preserves install guidance', () => {
   assert.equal(result.userActionsRequired.length, 2);
   assert.ok(result.userActionsRequired.some(item => item.includes('effectcraft')));
   assert.ok(result.userActionsRequired.some(item => item.includes('filmcraft')));
-  assert.match(result.note, /free default engines/);
+  assert.match(result.note, /free open-source engines/);
 });
 
 test('honors env overrides for portable installs on every platform', () => {
@@ -56,51 +56,35 @@ test('reads versions through the CLI probe when present', () => {
   assert.equal(result.filmcraft.version, '0.4.0');
 });
 
-// Retained licensed-Adobe detection (dual stack): both detectors coexist.
-
-test('reports Adobe products missing and preserves user action guidance', () => {
-  const result = detectAdobeApplications({
+test('resolves newest Windows Blender install root when not on PATH', () => {
+  const listDir = (dir) => {
+    if (dir === 'C:\\Program Files\\Blender Foundation') {
+      return [
+        { name: 'Blender 4.2', isDirectory: () => true },
+        { name: 'Blender 5.3', isDirectory: () => true },
+        { name: 'notes.txt', isDirectory: () => false }
+      ];
+    }
+    throw new Error('ENOENT');
+  };
+  const candidates = blenderCommandCandidates({
     platform: 'win32',
     env: { ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)' },
-    exists: () => false
+    listDir
   });
-  assert.equal(result.creativeCloud.installed, false);
-  assert.equal(result.afterEffects.installed, false);
-  assert.equal(result.premierePro.installed, false);
-  assert.equal(result.userActionsRequired.length, 3);
-});
-
-test('detects macOS Adobe app paths correctly even when tests execute elsewhere', () => {
-  const installed = new Set([
-    '/Applications/Adobe After Effects 2026/Adobe After Effects 2026.app',
-    '/Applications/Adobe Premiere Pro 2025/Adobe Premiere Pro 2025.app',
-    '/Applications/Utilities/Adobe Creative Cloud/ACC/Creative Cloud.app'
+  assert.deepEqual(candidates, [
+    'C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe',
+    'C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe'
   ]);
-  const result = detectAdobeApplications({
-    platform: 'darwin',
-    exists: value => installed.has(value),
-    versionOf: value => value.includes('Premiere') ? '25.6.0' : '26.0.0'
+  const resolved = resolveBlenderCommand({
+    platform: 'win32',
+    env: { ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)' },
+    listDir,
+    exists: value => value === 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe'
   });
-  assert.equal(result.afterEffects.productYear, 2026);
-  assert.equal(result.premierePro.productYear, 2025);
-  assert.equal(result.premierePro.version, '25.6.0');
-  assert.equal(result.premierePro.uxpCompatible, true);
-  assert.equal(result.creativeCloud.installed, true);
+  assert.equal(resolved, 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe');
 });
 
-test('does not mark Premiere 25.5 as UXP-compatible', () => {
-  const installed = new Set(['/Applications/Adobe Premiere Pro 2025/Adobe Premiere Pro 2025.app']);
-  const result = detectAdobeApplications({
-    platform: 'darwin',
-    exists: value => installed.has(value),
-    versionOf: () => '25.5.0'
-  });
-  assert.equal(result.premierePro.uxpCompatible, false);
-});
-
-test('does not claim Adobe desktop apps on Linux', () => {
-  const result = detectAdobeApplications({ platform: 'linux' });
-  assert.equal(result.supported, false);
-  assert.equal(result.afterEffects.installed, false);
-  assert.equal(result.premierePro.uxpCompatible, false);
+test('resolves macOS Blender bundle path', () => {
+  assert.deepEqual(blenderCommandCandidates({ platform: 'darwin' }), ['/Applications/Blender.app/Contents/MacOS/Blender']);
 });

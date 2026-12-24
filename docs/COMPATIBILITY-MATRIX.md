@@ -23,11 +23,7 @@ The matrix JSON contains one `engines.*` entry per engine with `available`, `pat
 
 - npm install from lockfile, full test suite, dependency audit (non-blocking).
 - Per-OS FFmpeg installs keep the media-fixture tests in the signal.
-- Deliberately NOT in CI (runtime-gated on developer hosts): Blender rendering, EffectCraft/FilmCraft CLI rendering, HyperFrames headless browser, licensed Adobe integrations. See [CI scope](CI.md).
-
-## Licensed Adobe stack (optional, retained)
-
-After Effects 2024–2026 and Premiere Pro 2020–2026 remain supported through their upstream MCP packages on Windows/macOS with a Creative Cloud subscription. No live Adobe workstation round-trip has been recorded yet — that acceptance gate stays open until one is.
+- Deliberately NOT in CI (runtime-gated on developer hosts): Blender rendering, EffectCraft/FilmCraft CLI rendering, HyperFrames headless browser. See [CI scope](CI.md).
 
 ## Craft tool notes
 

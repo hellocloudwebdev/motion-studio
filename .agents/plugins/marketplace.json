@@ -1,5 +1,5 @@
 {
   "name": "motion-studio-local",
   "owner": { "name": "Motion Studio contributors" },
-  "plugins": [{ "name": "motion-studio", "source": "../../", "version": "0.2.0" }]
+  "plugins": [{ "name": "motion-studio", "source": "../../", "version": "1.0.0-alpha.1" }]
 }

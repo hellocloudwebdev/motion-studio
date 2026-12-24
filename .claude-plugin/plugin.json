@@ -1,6 +1,6 @@
 {
   "name": "motion-studio",
-  "version": "0.2.0",
+  "version": "1.0.0-alpha.1",
   "description": "AI video production agents, skills and local MCP tools.",
   "author": { "name": "Motion Studio contributors" },
   "skills": "../skills",

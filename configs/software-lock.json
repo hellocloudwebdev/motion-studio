@@ -1,6 +1,6 @@
 {
-  "schemaVersion": 2,
-  "motionStudioVersion": "0.3.0-alpha.1",
+  "schemaVersion": 3,
+  "motionStudioVersion": "1.0.0-alpha.1",
   "runtime": {
     "node": {
       "minimum": "24.0.0",
@@ -13,9 +13,7 @@
     "gsap": "3.14.2",
     "three": "0.181.2",
     "@modelcontextprotocol/sdk": "1.32.1",
-    "zod": "4.6.7",
-    "@kumoproductions/mcp-aftereffects": "0.3.2",
-    "premiere-pro-mcp": "1.30.0"
+    "zod": "4.6.7"
   },
   "craft": {
     "effectcraft": {
@@ -30,34 +28,12 @@
     "filmcraft": {
       "supported": ["alpha"],
       "platforms": ["win32", "darwin", "linux"],
-      "mcpCommand": "filmcraft-cli -- mcp",
+      "mcpCommand": "filmcraft-cli mcp",
       "envOverride": "FILMCRAFT_CLI",
       "source": "https://github.com/storytold/filmcraft",
       "license": "MIT OR Apache-2.0",
       "status": "alpha"
     }
-  },
-  "adobe": {
-    "afterEffects": {
-      "supported": ["2024", "2025", "2026"],
-      "platforms": ["win32", "darwin"],
-      "mcpPackage": "@kumoproductions/mcp-aftereffects",
-      "readonlyOnFirstRun": true,
-      "evalEnabled": false
-    },
-    "premierePro": {
-      "supported": ["2020", "2021", "2022", "2023", "2024", "2025", "2026"],
-      "platforms": ["win32", "darwin"],
-      "mcpPackage": "premiere-pro-mcp",
-      "npmVersion": "1.30.0",
-      "uxpMinimum": "25.6",
-      "uxpReleaseTag": "v1.30.0",
-      "uxpAsset": "premiere-pro-mcp-uxp-1.30.0-direct.ccx",
-      "cepAsset": "MCPBridgeCEP.zxp",
-      "cepAllowed": true,
-      "unsafeScript": false
-    },
-    "note": "Licensed optional stack retained alongside the free craft tools; a scene's engineHint or MOTION_STUDIO_EDITORIAL_ENGINE selects which specialist/editorial engine a production uses."
   },
   "externalBinaries": {
     "ffmpeg": {
@@ -69,10 +45,9 @@
     }
   },
   "notes": [
-    "Dual stacks: the free craft tools (FilmCraft + EffectCraft) are the default engines; the licensed Adobe stack stays fully supported for subscribed hosts.",
-    "FilmCraft and EffectCraft are open source (MIT / Apache-2.0); install from GitHub releases or getartcraft.com. They expose headless MCP servers over stdio via their CLIs (scripts/craft-mcp-launcher.mjs).",
-    "Both craft tools are alpha: Motion Studio gates every mutation behind explicit producer approval.",
-    "Adobe applications are licensed products; installers must use the user's Creative Cloud account and UI. Adobe MCPs run locally over stdio with read-only/inspect-only onboarding.",
-    "No public network listener is enabled; all MCP traffic is local stdio."
+    "Craft-only stack: the free open-source craft tools (FilmCraft + EffectCraft) are the sole specialist and editorial engines.",
+    "FilmCraft and EffectCraft are open source (MIT / Apache-2.0); install from GitHub releases or getartcraft.com. They expose headless MCP servers over stdio via their CLIs (scripts/craft-mcp-launcher.mjs) and first-party studio wrappers (scripts/craft-studio-mcp-launcher.mjs).",
+    "Both craft tools are alpha: Motion Studio gates every mutation behind explicit producer approval and independently verifies every render with FFprobe.",
+    "No public network listener is enabled by default; all MCP registrations run over local stdio."
   ]
 }

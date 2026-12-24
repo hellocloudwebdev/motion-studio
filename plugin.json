@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "motion-studio",
-  "version": "0.2.0",
+  "version": "1.0.0-alpha.1",
   "description": "Cross-platform AI motion-graphics and video-production system with specialist skills and local MCP tools.",
   "extensions": {
     "com.openai": {

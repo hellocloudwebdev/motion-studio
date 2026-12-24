@@ -7,7 +7,7 @@
 // studio servers wrap the same CLIs with Motion Studio conventions:
 // zod-validated tool schemas, approval-gated mutations, independent FFprobe
 // verification receipts, engine scene planning/rendering and an optional
-// `--http` mode for the Adobe UXP panels (see uxp/README.md).
+// loopback `--http` mode.
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 const app = process.argv[2];

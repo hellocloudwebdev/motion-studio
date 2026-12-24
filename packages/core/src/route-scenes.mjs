@@ -1,11 +1,7 @@
 const DEFAULT_CAPABILITIES = {
   'hyperframes': ['2d-motion', 'kinetic-typography', 'charts', 'shapes', 'web-layout', 'image', 'video-clip', 'audio-clip'],
-  // Dual specialist stacks (2026-11-14): EffectCraft is the FREE default;
-  // After Effects remains fully supported for licensed Adobe hosts. An
-  // explicit engineHint picks one; inferred compositing work defaults to the
-  // free engine so open-source setups never require a paid product.
+  // Specialist compositing and VFX are handled by EffectCraft (free craft stack).
   'effectcraft': ['compositing', 'vfx', 'tracking', 'roto', 'advanced-typography', 'motion-graphics'],
-  'after-effects': ['compositing', 'vfx', 'tracking', 'roto', 'advanced-typography', 'motion-graphics'],
   'blender': ['3d', 'simulation', 'product-visualization', 'camera-animation', 'lighting'],
   'threejs': ['webgl', 'shader', 'procedural-3d', 'interactive-3d'],
   'ffmpeg': ['transcode', 'trim', 'scale', 'audio-mix', 'image-sequence', 'media-probe']
@@ -26,10 +22,8 @@ function inferEngine(layer) {
 export function routeScenes(project, options = {}) {
   const availableEngines = new Set(options.availableEngines || Object.keys(DEFAULT_CAPABILITIES));
   const resourcePolicy = { maxWorkers: 1, draftPreview: true, ...options.resourcePolicy };
-  // Editorial assembly defaults to the free FilmCraft engine; licensed Adobe
-  // hosts set MOTION_STUDIO_EDITORIAL_ENGINE=premiere-pro (or pass the option)
-  // to route assembly through Premiere Pro instead.
-  const editorialEngine = options.editorialEngine || (process.env.MOTION_STUDIO_EDITORIAL_ENGINE === 'premiere-pro' ? 'premiere-pro' : 'filmcraft');
+  // Editorial assembly is owned by FilmCraft (free craft stack).
+  const editorialEngine = options.editorialEngine || 'filmcraft';
   const plans = [];
   const issues = [];
   for (const scene of project.scenes || []) {

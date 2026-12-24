@@ -1,12 +1,7 @@
 const ENGINE_HOST = {
   hyperframes: 'hyperframes',
-  // Dual specialist/editorial stacks: free craft tools (default) and licensed Adobe.
   effectcraft: 'effectcraft',
-  'after-effects': 'afterEffects',
-  afterEffects: 'afterEffects',
   filmcraft: 'filmcraft',
-  'premiere-pro': 'premiere',
-  premiere: 'premiere',
   blender: 'blender',
   threejs: 'threejs',
   ffmpeg: 'ffmpeg'
@@ -14,10 +9,8 @@ const ENGINE_HOST = {
 
 function isHostReady(engine, check = {}) {
   // The craft CLIs are verified through their MCP surface (a connected server
-  // advertising tools); the Adobe engines keep their original evidence shapes.
+  // advertising tools).
   if (engine === 'effectcraft' || engine === 'filmcraft') return check.serverConnected === true && (check.toolCount ?? 0) > 0;
-  if (engine === 'after-effects') return check.serverConnected === true && check.contextAvailable === true;
-  if (engine === 'premiere-pro' || engine === 'premiere') return check.serverConnected === true && check.hostVerified === true;
   return check.available === true;
 }
 
@@ -50,17 +43,12 @@ export function evaluateHostReadiness(routePlan, hostChecks = {}) {
 }
 
 const APPROVAL_STAGES = new Set([
-  // Craft stack (default, free).
   'effectcraft-comp', 'filmcraft-assembly',
-  // Licensed Adobe stack (fully supported alongside).
-  'after-effects-comp', 'premiere-assembly',
   'final-export'
 ]);
 const STAGE_ENGINES = {
   'effectcraft-comp': ['effectcraft'],
   'filmcraft-assembly': ['filmcraft'],
-  'after-effects-comp': ['after-effects'],
-  'premiere-assembly': ['premiere-pro'],
   'final-export': ['filmcraft', 'ffmpeg']
 };
 
