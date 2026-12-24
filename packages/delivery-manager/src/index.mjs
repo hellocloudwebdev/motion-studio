@@ -459,3 +459,101 @@ export async function verifyDeliveryPackage(packageRoot) {
   }
   return { passed: failures.length === 0 && Array.isArray(manifest.files), checked: manifest.files?.length || 0, failures, manifestPath };
 }
+
+// Roadmap M1.8: formal reproducible rebuild comparison between two delivery
+// packages. Both packages must pass SHA-256 integrity verification first; then
+// deterministic artifacts (captions, portable/source IR, manifests, editorial
+// assembly, operation history, engine projects) are compared byte-for-byte,
+// while encoded media variants are compared by metadata (encoder thread
+// scheduling can vary raw MP4 bytes).
+const DETERMINISTIC_DELIVERY_ARTIFACTS = [
+  'captions.srt',
+  'captions.vtt',
+  'project-source.json',
+  'project-portable.json',
+  'asset-manifest.json',
+  'project/editorial-assembly.json',
+  'evidence/editorial-assembly.json',
+  'evidence/operation-history.json'
+];
+
+export async function compareDeliveryPackages(packageDirA, packageDirB) {
+  const rootA = await realpath(path.resolve(packageDirA));
+  const rootB = await realpath(path.resolve(packageDirB));
+  const integrityA = await verifyDeliveryPackage(rootA);
+  const integrityB = await verifyDeliveryPackage(rootB);
+  const manifestA = JSON.parse(await readFile(path.join(rootA, 'integrity-manifest.json'), 'utf8'));
+  const manifestB = JSON.parse(await readFile(path.join(rootB, 'integrity-manifest.json'), 'utf8'));
+  const mapA = new Map((manifestA.files || []).map(entry => [entry.path, entry]));
+  const mapB = new Map((manifestB.files || []).map(entry => [entry.path, entry]));
+  const receiptA = JSON.parse(await readFile(path.join(rootA, 'delivery-receipt.json'), 'utf8'));
+  const receiptB = JSON.parse(await readFile(path.join(rootB, 'delivery-receipt.json'), 'utf8'));
+
+  const engineProjectPaths = [...new Set([...mapA.keys(), ...mapB.keys()].filter(p => p.startsWith('project/engine-projects/')))].sort();
+  const candidates = [...DETERMINISTIC_DELIVERY_ARTIFACTS, ...engineProjectPaths];
+
+  const deterministicMatches = [];
+  const deterministicMismatches = [];
+  const missingArtifacts = [];
+  for (const relPath of candidates) {
+    const a = mapA.get(relPath), b = mapB.get(relPath);
+    if (!a && !b) continue;
+    if (!a || !b) {
+      missingArtifacts.push({ path: relPath, presentInA: Boolean(a), presentInB: Boolean(b) });
+      continue;
+    }
+    if (a.sha256 === b.sha256 && a.byteSize === b.byteSize) deterministicMatches.push(relPath);
+    else deterministicMismatches.push({ path: relPath, sha256A: a.sha256, sha256B: b.sha256, bytesA: a.byteSize, bytesB: b.byteSize });
+  }
+
+  const variantsA = new Map((receiptA.variants || []).map(v => [v.target?.id, v]));
+  const variantsB = new Map((receiptB.variants || []).map(v => [v.target?.id, v]));
+  const targetIds = [...new Set([...variantsA.keys(), ...variantsB.keys()])].sort();
+  const variantMetadataMatches = [];
+  const variantMetadataMismatches = [];
+  const mediaByteVariance = [];
+  for (const id of targetIds) {
+    const a = variantsA.get(id), b = variantsB.get(id);
+    if (!a || !b) {
+      variantMetadataMismatches.push({ targetId: id, reason: 'target-missing', presentInA: Boolean(a), presentInB: Boolean(b) });
+      continue;
+    }
+    const diffs = [];
+    for (const [label, va, vb] of [
+      ['width', a.media?.width, b.media?.width],
+      ['height', a.media?.height, b.media?.height],
+      ['frameRate', a.media?.frameRate, b.media?.frameRate],
+      ['videoCodec', a.media?.videoCodec, b.media?.videoCodec],
+      ['audioCodec', a.media?.audioCodec, b.media?.audioCodec],
+      ['hasAudio', a.media?.hasAudio, b.media?.hasAudio],
+      ['audioSampleRate', a.media?.audioSampleRate ?? null, b.media?.audioSampleRate ?? null],
+      ['preset', a.preset ?? null, b.preset ?? null],
+      ['fit', a.fit ?? null, b.fit ?? null]
+    ]) {
+      if (va !== vb) diffs.push({ field: label, a: va, b: vb });
+    }
+    const durA = Number(a.media?.durationSeconds), durB = Number(b.media?.durationSeconds);
+    if (!Number.isFinite(durA) || !Number.isFinite(durB) || Math.abs(durA - durB) > 0.05) {
+      diffs.push({ field: 'durationSeconds', a: durA, b: durB });
+    }
+    if (diffs.length) variantMetadataMismatches.push({ targetId: id, diffs });
+    else variantMetadataMatches.push(id);
+    if (a.bytes !== b.bytes) mediaByteVariance.push({ targetId: id, bytesA: a.bytes, bytesB: b.bytes, note: 'Encoder thread scheduling can vary container bytes without changing decoded metadata.' });
+  }
+
+  const reproducible = integrityA.passed && integrityB.passed &&
+    deterministicMismatches.length === 0 &&
+    missingArtifacts.length === 0 &&
+    variantMetadataMismatches.length === 0;
+  return {
+    reproducible,
+    deterministicMatches,
+    deterministicMismatches,
+    missingArtifacts,
+    variantMetadataMatches,
+    variantMetadataMismatches,
+    mediaByteVariance,
+    integrityA: { passed: integrityA.passed, checked: integrityA.checked },
+    integrityB: { passed: integrityB.passed, checked: integrityB.checked }
+  };
+}

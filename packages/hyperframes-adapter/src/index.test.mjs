@@ -290,5 +290,6 @@ test('M1.2: compiles composite groups, stagger, keyframes, exits, 2D camera, mas
     assert.match(html, /ms-role-lower-third/);
     assert.match(html, /ms-role-subtitle/);
     assert.match(html, /&quot;CustomMissingFontABC&quot;, &quot;Segoe UI&quot;, Arial, sans-serif/);
+    assert.equal(first.warnings.some(w => w.code === 'TEXT_OUTSIDE_SAFE_AREA' && w.layerId === 'headline'), false, 'composite child at group-local (0,0) inside (120,120) must be checked against canvas coords');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

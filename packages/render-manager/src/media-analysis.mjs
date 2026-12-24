@@ -96,6 +96,18 @@ async function extractPerceptualFrames(input, signal, sampleFps = 1) {
   return run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-i", input, "-vf", "fps=" + sampleFps + ",scale=32:18:flags=area,format=gray", "-f", "rawvideo", "-pix_fmt", "gray", "-"], { signal });
 }
 
+export function detectFlickerEvents(yavgs, { maxFlashDelta = 0.35, minFlashEvents = 3 } = {}) {
+  const events = [];
+  if (!Array.isArray(yavgs) || yavgs.length < 2) return { detected: false, events };
+  for (let i = 1; i < yavgs.length; i += 1) {
+    const prev = Number(yavgs[i - 1]), cur = Number(yavgs[i]);
+    if (!Number.isFinite(prev) || !Number.isFinite(cur)) continue;
+    const delta = Math.abs(cur - prev) / 255;
+    if (delta >= maxFlashDelta) events.push({ fromFrame: i - 1, toFrame: i, lumaDelta: Math.round(delta * 1000) / 1000 });
+  }
+  return { detected: events.length >= minFlashEvents, events };
+}
+
 export async function analyzeRenderedMedia({ input, media, frameEvidence = [], options = {}, signal } = {}) {
   if (!input || typeof input !== "string") throw new Error("Media analysis requires an input file path.");
   const thresholds = {
@@ -167,6 +179,11 @@ export async function analyzeRenderedMedia({ input, media, frameEvidence = [], o
         const skew = Math.abs(firstHalf - secondHalf) / 255;
         const skewThreshold = Number(options.maxLumaSkew ?? 0.5);
         if (skew > skewThreshold) signalFindings.push({ code: "BALANCE_SKEWED", severity: "low", value: Math.round(skew * 1000) / 1000, threshold: skewThreshold, message: "Program brightness shifts strongly between the first and second half; verify the balance is intentional." });
+        const flicker = detectFlickerEvents(yavgs, {
+          maxFlashDelta: Number(options.maxFlashDelta ?? 0.35),
+          minFlashEvents: Number(options.minFlashEvents ?? 3)
+        });
+        if (flicker.detected) signalFindings.push({ code: "FLICKER_FLASH_DETECTED", severity: "medium", value: flicker.events.length, threshold: Number(options.minFlashEvents ?? 3), event: { flashes: flicker.events.slice(0, 10) }, message: "Repeated sharp luma flashes/flicker detected across consecutive frames; review for strobing or continuity errors." });
       }
     }
   }

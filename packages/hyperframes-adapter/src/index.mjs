@@ -356,7 +356,7 @@ export async function compileHyperFramesProject(project, options = {}) {
   let cumulativeFrame = 0;
   const frameRate = project.project.frameRate;
   const displayFont = project.brand?.fonts?.display || project.brand?.fonts?.body || 'Arial';
-  async function compileLayer(layer, scene, index, globalStartFrame, extraDelayFrames = 0) {
+  async function compileLayer(layer, scene, index, globalStartFrame, extraDelayFrames = 0, offsetX = 0, offsetY = 0) {
     const hintedEngine = layer.engineHint;
     if (hintedEngine && !['auto', 'hyperframes'].includes(hintedEngine)) {
       warnings.push({ code: 'NON_HYPERFRAMES_LAYER', sceneId: scene.id, layerId: layer.id, engine: hintedEngine, message: 'Layer is routed to another engine and is excluded from this HTML renderer.' });
@@ -370,9 +370,11 @@ export async function compileHyperFramesProject(project, options = {}) {
     if (layer.kind === 'composite') {
       const children = Array.isArray(layer.children) ? layer.children : [];
       const stagger = Number.isInteger(layer.motion?.staggerFrames) && layer.motion.staggerFrames > 0 ? layer.motion.staggerFrames : 0;
+      const groupX = offsetX + Number(layer.transform?.x ?? layer.layout?.x ?? 0);
+      const groupY = offsetY + Number(layer.transform?.y ?? layer.layout?.y ?? 0);
       const childrenMarkup = { local: [], global: [] };
       for (let ci = 0; ci < children.length; ci += 1) {
-        const childOut = await compileLayer(children[ci], scene, ci, globalStartFrame, extraDelayFrames + ci * stagger);
+        const childOut = await compileLayer(children[ci], scene, ci, globalStartFrame, extraDelayFrames + ci * stagger, groupX, groupY);
         if (childOut) { childrenMarkup.local.push(childOut.local); childrenMarkup.global.push(childOut.global); }
       }
       return layerMarkup(layer, scene, index, localStartFrame, globalStartFrame, frameRate, null, false, displayFont, extraDelayFrames, childrenMarkup);
@@ -416,8 +418,8 @@ export async function compileHyperFramesProject(project, options = {}) {
       const safePercent = Number(project.project.canvas.safeAreaPercent ?? 5);
       const marginX = project.project.canvas.width * safePercent / 100;
       const marginY = project.project.canvas.height * safePercent / 100;
-      const x = Number(layer.transform?.x ?? layer.layout?.x ?? 0);
-      const y = Number(layer.transform?.y ?? layer.layout?.y ?? 0);
+      const x = offsetX + Number(layer.transform?.x ?? layer.layout?.x ?? 0);
+      const y = offsetY + Number(layer.transform?.y ?? layer.layout?.y ?? 0);
       if (x < marginX || y < marginY || x + boxWidth > project.project.canvas.width - marginX || y + boxHeight > project.project.canvas.height - marginY) {
         warnings.push({ code: 'TEXT_OUTSIDE_SAFE_AREA', sceneId: scene.id, layerId: layer.id, safeAreaPercent: safePercent, bounds: { x, y, width: boxWidth, height: boxHeight } });
       }

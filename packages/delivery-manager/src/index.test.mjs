@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { buildDeliveryPackage, discoverEngineProjects, verifyDeliveryPackage } from './index.mjs';
+import { buildDeliveryPackage, compareDeliveryPackages, discoverEngineProjects, verifyDeliveryPackage } from './index.mjs';
 import { runMediaCommand } from '../../ffmpeg/src/index.mjs';
 
 async function makeVideo(file, durationSeconds = 2) {
@@ -465,5 +465,35 @@ test('M1.3/M1.0: platform presets, audio stems, caption script/font checks and r
     assert.equal(badRev.acceptance.passed, false);
     assert.equal(badRev.artifactLineage.revisionMatches, false);
     assert.match(badRev.acceptance.reason, /projectRevision does not match/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('M1.8: compareDeliveryPackages confirms reproducible rebuilds and detects deterministic drift', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'motion-delivery-repro-'));
+  try {
+    const projectDir = path.join(root, 'project');
+    await mkdir(projectDir);
+    const input = project();
+    const projectFile = path.join(projectDir, 'project.json'), sourceVideo = path.join(root, 'source.mp4');
+    await writeFile(projectFile, JSON.stringify(input, null, 2) + '\n');
+    await makeVideo(sourceVideo);
+    const canonicalSha = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+    const manifest = { projectId: input.project.id, projectRevision: 3, productionReady: true, verified: true, projectIrSha256: canonicalSha };
+    const dirA = path.join(root, 'del-a'), dirB = path.join(root, 'del-b'), dirC = path.join(root, 'del-c');
+    await buildDeliveryPackage({ project: input, projectFile, sourceVideo, projectRoot: root, outputRoot: dirA, renderManifest: manifest });
+    await buildDeliveryPackage({ project: input, projectFile, sourceVideo, projectRoot: root, outputRoot: dirB, renderManifest: manifest });
+    const match = await compareDeliveryPackages(dirA, dirB);
+    assert.equal(match.reproducible, true);
+    assert.deepEqual(match.deterministicMismatches, []);
+    assert.deepEqual(match.variantMetadataMismatches, []);
+    assert.ok(match.deterministicMatches.includes('captions.srt'));
+    assert.ok(match.deterministicMatches.includes('project-portable.json'));
+
+    const altered = structuredClone(input);
+    altered.captions = [{ startFrame: 0, endFrame: 30, text: 'Changed caption text' }];
+    await buildDeliveryPackage({ project: altered, projectFile, sourceVideo, projectRoot: root, outputRoot: dirC, renderManifest: manifest });
+    const drift = await compareDeliveryPackages(dirA, dirC);
+    assert.equal(drift.reproducible, false);
+    assert.ok(drift.deterministicMismatches.some(item => item.path === 'captions.srt'));
   } finally { await rm(root, { recursive: true, force: true }); }
 });

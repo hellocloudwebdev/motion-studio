@@ -230,8 +230,11 @@ async function main() {
 
   if (!dryRun) {
     runNpm(['install', '--no-audit', '--no-fund'], 'Installing pinned Motion Studio and HyperFrames packages', appRoot);
-    const appRequire = createRequire(path.join(appRoot, 'package.json'));
-    const hyperframesEntry = appRequire.resolve('hyperframes');
+    const hyperframesPkgDir = path.join(appRoot, 'node_modules', 'hyperframes');
+    const hyperframesPkg = JSON.parse(await readFile(path.join(hyperframesPkgDir, 'package.json'), 'utf8'));
+    const hyperframesBin = typeof hyperframesPkg.bin === 'string' ? hyperframesPkg.bin : hyperframesPkg.bin?.hyperframes;
+    if (!hyperframesBin) throw new Error('Installed HyperFrames package does not declare a CLI bin.');
+    const hyperframesEntry = path.resolve(hyperframesPkgDir, hyperframesBin);
     run(process.execPath, [hyperframesEntry, 'browser', 'ensure'], 'Preparing HyperFrames headless browser', true, appRoot);
   }
 

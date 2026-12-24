@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { parseMediaAnalysisLogs, parseLoudnessLog, parseTesseractTsv, comparePerceptualFrames, analyzeRenderedMedia } from "./media-analysis.mjs";
+import { parseMediaAnalysisLogs, parseLoudnessLog, parseTesseractTsv, comparePerceptualFrames, detectFlickerEvents, analyzeRenderedMedia } from "./media-analysis.mjs";
 
 test("parses FFmpeg black, freeze and silence events", () => {
   const result = parseMediaAnalysisLogs({
@@ -37,6 +37,16 @@ test("perceptual comparison detects repeated normalized frames", () => {
   assert.equal(result.sampleCount, 4);
   assert.equal(result.nearDuplicateRunDetected, true);
   assert.equal(result.maxNearDuplicateRunFrames, 2);
+});
+
+test("detectFlickerEvents ignores isolated cuts and flags repeated sharp luma flashes", () => {
+  const oneCut = detectFlickerEvents([20, 20, 220, 220, 220]);
+  assert.equal(oneCut.detected, false);
+  assert.equal(oneCut.events.length, 1);
+
+  const strobe = detectFlickerEvents([20, 220, 20, 220, 20]);
+  assert.equal(strobe.detected, true);
+  assert.equal(strobe.events.length, 4);
 });
 
 test("real MP4 fixture detects an interior black segment and audio silence when FFmpeg is available", async t => {

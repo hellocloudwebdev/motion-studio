@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
+import os from 'node:os';
 import { spawn } from 'node:child_process';
-import { mkdir, access, stat, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdir, access, copyFile, stat, writeFile, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileHyperFramesProject } from '../../hyperframes-adapter/src/index.mjs';
@@ -106,11 +108,52 @@ export function compilerBlockerWarnings(warnings) {
   return (Array.isArray(warnings) ? warnings : []).filter(x => ['ASSET_REFERENCE_MISSING', 'ASSET_FILE_MISSING', 'EXTERNAL_ASSET', 'NON_HYPERFRAMES_LAYER', 'UNSUPPORTED_LAYER_KIND'].includes(x.code));
 }
 
+// M1.2 performance helpers: deterministic scene cache fingerprinting and
+// memory-aware local worker clamping (defaults to 1 worker on low-RAM hosts).
+export function maxSafeWorkers({ requestedWorkers = 1, freeBytes = os.freemem(), minFreeMemoryBytes = 2 * 1024 * 1024 * 1024 } = {}) {
+  const requested = Math.max(1, Math.min(4, Number(requestedWorkers) || 1));
+  if (Number.isFinite(freeBytes) && freeBytes < minFreeMemoryBytes) return 1;
+  return requested;
+}
+
+export function computeSceneRenderFingerprint({ project, scene, quality = 'draft', fps, allowMissingAssets = true } = {}) {
+  const assetIds = new Set();
+  const collectAssets = layer => {
+    if (!layer || typeof layer !== 'object') return;
+    if (typeof layer.assetId === 'string') assetIds.add(layer.assetId);
+    if (typeof layer.content?.audioEnvelope === 'string') assetIds.add(layer.content.audioEnvelope);
+    for (const child of Array.isArray(layer.children) ? layer.children : []) collectAssets(child);
+  };
+  for (const layer of Array.isArray(scene?.layers) ? scene.layers : []) collectAssets(layer);
+  const assets = (Array.isArray(project?.assets) ? project.assets : [])
+    .filter(asset => assetIds.has(asset?.id))
+    .map(asset => ({ id: asset.id, uri: asset.uri ?? null, sha256: asset.sha256 ?? null }))
+    .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const payload = {
+    schema: 1,
+    quality,
+    allowMissingAssets: Boolean(allowMissingAssets),
+    canvas: project?.project?.canvas ?? null,
+    fps: fps ?? project?.project?.frameRate ?? null,
+    brand: project?.brand ?? null,
+    scene,
+    assets
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
 export async function renderHyperFramesProject(project, options = {}) {
   const projectRoot = path.resolve(options.projectRoot || process.cwd());
   const engineRoot = path.resolve(options.engineRoot || path.join(projectRoot, 'engines', 'hyperframes'));
   const outputRoot = path.resolve(options.outputRoot || path.join(projectRoot, 'renders'));
-  const workerCount = Math.max(1, Math.min(4, Number(options.workers || 1)));
+  const freeBytes = os.freemem();
+  const requestedWorkers = Math.max(1, Math.min(4, Number(options.workers || 1)));
+  const workerCount = maxSafeWorkers({ requestedWorkers, freeBytes });
+  const memoryPolicy = { freeBytes, requestedWorkers, effectiveWorkers: workerCount, memoryConstrained: workerCount < requestedWorkers };
+  const useCache = options.useCache === true;
+  const cacheDir = path.resolve(options.cacheDir || path.join(outputRoot, 'cache', 'scenes'));
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+  const cacheStats = { enabled: useCache, hits: 0, misses: 0 };
   const quality = options.quality || 'draft';
   if (!['draft', 'looks', 'standard', 'high', 'delivery'].includes(quality)) throw new Error('Unsupported HyperFrames render quality: ' + quality);
   const fps = rationalFps(project.project.frameRate);
@@ -206,12 +249,48 @@ export async function renderHyperFramesProject(project, options = {}) {
       const sceneId = safeSceneId(scene.id);
       const compositionPath = 'scenes/' + sceneId + '.html';
       const segmentPath = path.join(segmentsDir, sceneId + '.mp4');
+      const fingerprint = computeSceneRenderFingerprint({ project, scene, quality, fps: project.project.frameRate, allowMissingAssets });
+      const cachedVideoPath = path.join(cacheDir, sceneId + '-' + fingerprint.slice(0, 16) + '.mp4');
+      const cachedMetaPath = path.join(cacheDir, sceneId + '-' + fingerprint.slice(0, 16) + '.json');
       await rm(segmentPath, { force: true });
-      await execute('render-scene:' + scene.id, ['render', '--composition', compositionPath, '--output', segmentPath, '--fps', fps.argument, '--quality', quality, '--workers', String(workerCount), '--low-memory-mode']);
+      let cacheHit = false;
+      if (useCache) {
+        try {
+          const meta = JSON.parse(await readFile(cachedMetaPath, 'utf8'));
+          const cachedStat = await stat(cachedVideoPath);
+          if (meta?.fingerprint === fingerprint && cachedStat.isFile() && cachedStat.size > 0) {
+            const cProbe = await run('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', cachedVideoPath], { cwd: outputRoot, signal });
+            const cMedia = parseProbeOutput(cProbe.stdout);
+            const expectedDur = scene.durationFrames * project.project.frameRate.denominator / project.project.frameRate.numerator;
+            const [fn, fd = '1'] = String(cMedia.frameRate).split('/');
+            if (cMedia.width === expectedWidth && cMedia.height === expectedHeight && Math.abs(Number(fn) / Number(fd) - fps.value) < 0.001 && Math.abs(cMedia.durationSeconds - expectedDur) <= 1 / fps.value + 0.02) {
+              await copyFile(cachedVideoPath, segmentPath);
+              cacheHit = true;
+              cacheStats.hits += 1;
+            }
+          }
+        } catch { /* cache miss or stale/corrupt entry: re-render cleanly */ }
+      }
+      if (!cacheHit) {
+        cacheStats.misses += 1;
+        onProgress({ stage: 'render-scene', sceneId: scene.id, completed: segments.length, total: scopedScenes.length, cacheHit: false });
+        await execute('render-scene:' + scene.id, ['render', '--composition', compositionPath, '--output', segmentPath, '--fps', fps.argument, '--quality', quality, '--workers', String(workerCount), '--low-memory-mode']);
+      } else {
+        onProgress({ stage: 'render-scene', sceneId: scene.id, completed: segments.length, total: scopedScenes.length, cacheHit: true });
+      }
       const segmentStat = await stat(segmentPath);
       if (!segmentStat.isFile() || segmentStat.size === 0) throw new Error('HyperFrames did not produce a non-empty MP4 segment for scene ' + scene.id + ' at ' + segmentPath);
       const probe = await run('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', segmentPath], { cwd: outputRoot, signal });
       const segmentMedia = parseProbeOutput(probe.stdout);
+      if (useCache && !cacheHit && segmentMedia.width === expectedWidth && segmentMedia.height === expectedHeight) {
+        await mkdir(cacheDir, { recursive: true });
+        const tmpVideo = cachedVideoPath + '.tmp-' + process.pid;
+        const tmpMeta = cachedMetaPath + '.tmp-' + process.pid;
+        await copyFile(segmentPath, tmpVideo);
+        await writeFile(tmpMeta, JSON.stringify({ fingerprint, sceneId: scene.id, quality, media: segmentMedia, cachedAt: new Date().toISOString() }, null, 2) + '\n');
+        await rename(tmpVideo, cachedVideoPath);
+        await rename(tmpMeta, cachedMetaPath);
+      }
       const timelineEntry = sceneTimeline.find(item => item.sceneId === scene.id) || { startFrame: 0, durationFrames: scene.durationFrames };
       const sceneDurationSeconds = timelineEntry.durationFrames * project.project.frameRate.denominator / project.project.frameRate.numerator;
       const midpoint = Math.max(0, Math.min(sceneDurationSeconds / 2, sceneDurationSeconds - 1 / fps.value));
@@ -231,7 +310,8 @@ export async function renderHyperFramesProject(project, options = {}) {
         if (Number.isFinite(Number(finding.atSeconds))) shifted.atSeconds = Number(finding.atSeconds) + startSeconds;
         mergedFindings.push(shifted);
       }
-      segments.push({ sceneId: scene.id, composition: compositionPath, output: segmentPath, bytes: segmentStat.size, durationSeconds: segmentMedia.durationSeconds, sceneDurationSeconds, media: segmentMedia, passed: analysis.passed, findings: analysis.findings, detectors: analysis.detectors });
+      segments.push({ sceneId: scene.id, composition: compositionPath, output: segmentPath, bytes: segmentStat.size, durationSeconds: segmentMedia.durationSeconds, sceneDurationSeconds, media: segmentMedia, passed: analysis.passed, findings: analysis.findings, detectors: analysis.detectors, cacheHit, fingerprint });
+      onProgress({ stage: 'scene-verified', sceneId: scene.id, completed: segments.length, total: scopedScenes.length, cacheHit });
     }
     const frameRateMatches = item => { const [n, d = '1'] = String(item.media.frameRate).split('/'); return Math.abs(Number(n) / Number(d) - fps.value) < 0.001; };
     checks = {
@@ -307,6 +387,9 @@ export async function renderHyperFramesProject(project, options = {}) {
     fps: fps.value,
     fpsRational: fps.argument,
     workers: workerCount,
+    memoryPolicy,
+    cacheStats,
+    compileFingerprint: compile.manifest.compileFingerprint ?? null,
     sceneTimeline,
     ...(renderLabel ? { renderLabel } : {}),
     ...(segments ? { scopedSceneIds: scopedScenes.map(scene => scene.id), segments } : {}),

@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { resolveHyperFramesCli, createMediaQaContext, computeSceneTimeline, assertScopedSceneSegmentIdsUnique, renderManifestPathFor } from './index.mjs';
+import { resolveHyperFramesCli, createMediaQaContext, computeSceneTimeline, assertScopedSceneSegmentIdsUnique, renderManifestPathFor, maxSafeWorkers, computeSceneRenderFingerprint } from './index.mjs';
 import { evaluateRenderEvidence } from '../../core/src/index.mjs';
 
 test('render manager process execution never uses shell interpolation', async () => {
@@ -155,4 +155,22 @@ test('media findings enter QA as localized render-media defects that keep frame 
   assert.equal(defect.retestRequired, true);
   assert.equal(defect.evidence.path, '/renders/startup-ad-draft.mp4.render.json');
   assert.equal(qa.defects.some(item => item.code === 'BLOCKING_AUDIO_SILENCE_SEGMENT'), false);
+});
+
+test('M1.2: maxSafeWorkers clamps on low RAM and computeSceneRenderFingerprint invalidates on scene/asset/quality changes', () => {
+  assert.equal(maxSafeWorkers({ requestedWorkers: 4, freeBytes: 1024 * 1024 * 1024 }), 1);
+  assert.equal(maxSafeWorkers({ requestedWorkers: 3, freeBytes: 8 * 1024 * 1024 * 1024 }), 3);
+  const baseProject = {
+    project: { canvas: { width: 1280, height: 720 }, frameRate: { numerator: 30, denominator: 1 } },
+    brand: { colors: { background: '#000000' } },
+    assets: [{ id: 'logo', uri: 'assets/logo.png', sha256: 'a'.repeat(64) }]
+  };
+  const scene = { id: 's1', durationFrames: 60, layers: [{ id: 'l1', kind: 'image', assetId: 'logo' }] };
+  const fp1 = computeSceneRenderFingerprint({ project: baseProject, scene, quality: 'draft' });
+  const fp2 = computeSceneRenderFingerprint({ project: baseProject, scene, quality: 'draft' });
+  const fpQuality = computeSceneRenderFingerprint({ project: baseProject, scene, quality: 'high' });
+  const fpAsset = computeSceneRenderFingerprint({ project: { ...baseProject, assets: [{ id: 'logo', uri: 'assets/logo.png', sha256: 'b'.repeat(64) }] }, scene, quality: 'draft' });
+  assert.equal(fp1, fp2);
+  assert.notEqual(fp1, fpQuality);
+  assert.notEqual(fp1, fpAsset);
 });
