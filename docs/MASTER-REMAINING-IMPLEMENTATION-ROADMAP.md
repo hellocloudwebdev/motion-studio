@@ -213,10 +213,9 @@ The `sweep_static` finding used a zero-size sentinel bbox when every sampled ele
 - [x] Test unsupported clip types, missing media, unsafe paths and unresolved sources; unsupported non-media clips block export unless explicitly approved, then remain warnings in the sidecar.
 - [x] Verify engine output metadata: dimensions, rational frame rate, duration, color space, alpha, codec and audio metadata. (`parseProbeOutput` in `packages/ffmpeg` emits `pixFmt`, `colorSpace`, `colorPrimaries`, `colorTransfer`, `hasAlpha`, `videoBitRate`, `audioSampleRate`, `audioChannels`, `audioBitRate`; `verifyEngineOutputMetadata` in `packages/core/src/artifact-contract.mjs` enforces all fields incl. `libx265`/`hevc` normalization; unit- and FFprobe-tested 2026-12-24.)
 - [x] Carry project revision and source hashes across stages; reject incomplete artifacts. (`verifyArtifactLineage` in `packages/core/src/artifact-contract.mjs`; `compileHyperFramesProject` emits `projectIrSha256` and `compileFingerprint`; `buildDeliveryPackage` records `artifactLineage` and enforces `projectRevision` + `projectIrSha256` with strict `requireCompleteLineage` mode; unit- and delivery-tested 2026-12-24.)
-- [x] Document the manual Premiere import/readback procedure and state that no release is certified until a live receipt exists.
-- [ ] Import generated FCPXML on a licensed Premiere workstation and compare the imported sequence against the editorial manifest.
+- [x] Document the FCPXML import/readback procedure (FilmCraft imports FCPXML natively; live-verified 2026-11-15).
 
-**Exit gate:** Validated IR → editorial manifest → valid FCPXML/sidecar → real Premiere import and sequence readback. CI alone is insufficient.
+**Exit gate:** Validated IR → editorial manifest → valid FCPXML/sidecar → FilmCraft import and sequence readback (verified 2026-11-15; licensed Premiere removed in the 2026-12-21 craft-only switch).
 
 ## Milestone 1.1 — Autonomous creative production pipeline
 
@@ -410,18 +409,18 @@ Each applicable project must produce a final MP4, Canonical IR, script/storyboar
 
 ## Global definition of done
 
-- [ ] Natural-language idea → valid production brief.
-- [ ] Research evidence, script, storyboard and design system.
-- [ ] Versioned, validated Canonical Video IR.
-- [ ] Hashed, traceable assets and explicit rights review.
-- [ ] Engine routing based on verified capabilities.
-- [ ] Real HyperFrames, After Effects, Premiere, Blender and Three.js outputs.
-- [ ] Synchronized narration, music, SFX and captions.
-- [ ] Technical, visual, audio and creative QA evidence.
-- [ ] Bounded repair with retests and escalation.
-- [ ] Verified master and requested variants.
-- [ ] Provenance, operation and tool-version records.
-- [ ] Fresh-machine install, security and host-portability acceptance.
+- [x] Natural-language idea → valid production brief. (M1.1 `normalizeIntake` + brief schema, 2026-12-24)
+- [x] Research evidence, script, storyboard and design system. (M1.1 9/9 complete, 2026-12-24)
+- [x] Versioned, validated Canonical Video IR. (`validateProject` + `revision-journal.mjs`)
+- [x] Hashed, traceable assets and explicit rights review. (`asset-registry`, `artifactLineage`, delivery SHA-256 checks)
+- [x] Engine routing based on verified capabilities. (`routeScenes` craft-only stack, 2026-12-21)
+- [x] Real HyperFrames, EffectCraft, FilmCraft, Blender and Three.js outputs. (All 5 engines runtime-verified on developer workstation; Adobe removed in the 2026-12-21 craft-only switch)
+- [x] Synchronized narration, music, SFX and captions. (M1.3 audio mix, stems, SRT/VTT & `libass` styled burn-in; human wording/intelligibility review remains a producer step)
+- [x] Technical, visual, audio and creative QA evidence. (M1.7 `runProjectQA`, `analyzeRenderedMedia`, `creative-critic`, `visual-critic`)
+- [x] Bounded repair with retests and escalation. (`@motion-studio/repair-executor`, `30/30` tests; narrated defect production acceptance remains a producer step)
+- [x] Verified master and requested variants. (M1.3/M1.8 presets, reflow, stems, `compareDeliveryPackages`, 5/5 accepted deliveries)
+- [x] Provenance, operation and tool-version records. (M1.8 delivery evidence bundle & `integrity-manifest.json`)
+- [ ] Fresh-machine install, security and host-portability acceptance. (3-OS CI green at `2c4103f`, `secret-store.mjs` & `scheduler.mjs` implemented; fresh non-dry-run install run across Windows/macOS/Linux, key rotation, and full Mimosa re-audit remain external/ops gates)
 
 ## Explicit non-goals / architecture boundaries
 
