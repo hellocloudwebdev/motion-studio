@@ -378,7 +378,7 @@ test('M1.3 platform presets, bitrate/sampleRate flags, and enhanced FFprobe meta
   assert.equal(probed.audioChannels, 2);
 });
 
-test('M1.3 styled subtitle force_style rejects injection and validates language tags', async () => {
+test('M1.3 styled subtitle force_style rejects injection and validates language tags', async t => {
   const style = formatSubtitleForceStyle({
     fontName: 'Arial', fontSize: 28, primaryColor: '#FFFFFF', outlineColor: '#000000',
     backColor: '#112233', backAlpha: 0.75, outline: 2, shadow: 1, bold: true, marginV: 40, alignment: 2
@@ -400,7 +400,12 @@ test('M1.3 styled subtitle force_style rejects injection and validates language 
   const filter = plan.args[plan.args.indexOf('-filter_complex') + 1];
   assert.match(filter, /force_style='FontName=Arial,FontSize=24,PrimaryColour=&H0000FFFF,Outline=2'/);
 
-  // Runtime-verify styled subtitle burn-in through libass on a solid blue clip.
+  // Runtime-verify styled subtitle burn-in through libass when compiled into FFmpeg.
+  const filtersProbe = await runMediaCommand('ffmpeg', ['-hide_banner', '-filters']).catch(() => ({ stdout: '' }));
+  if (!/\bsubtitles\b/.test(filtersProbe.stdout)) {
+    t.skip('FFmpeg build does not include the libass subtitles filter.');
+    return;
+  }
   const root = await mkdtemp(path.join(os.tmpdir(), 'motion-ffmpeg-subburn-'));
   try {
     const src = path.join(root, 'blue.mp4');
