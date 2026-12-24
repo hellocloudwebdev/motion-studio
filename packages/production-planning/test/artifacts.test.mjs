@@ -121,3 +121,23 @@ test('compiler rejects unsupported frame rates and malformed scene layers', () =
   planning.brief.frameRate = { numerator: 29, denominator: 1 };
   assert.throws(() => compilePlanningArtifacts(planning), /Unsupported or invalid frameRate/);
 });
+
+test('validates storyboard camera cues, audioCueHints and reports font/glyph warnings', () => {
+  const validPlanning = fixture({ availableFonts: ['inter'] });
+  validPlanning.storyboard.scenes[0].camera = { movement: 'push-in', framing: 'wide', notes: 'Slow zoom.' };
+  validPlanning.storyboard.scenes[0].audioCueHints = [{ kind: 'music', description: 'Warm synth bed', offsetFrames: 0 }];
+  const compiled = compilePlanningArtifacts(validPlanning);
+  assert.deepEqual(compiled.project.scenes[0].camera, validPlanning.storyboard.scenes[0].camera);
+  assert.equal(compiled.project.scenes[0].production.audioCueHints[0].kind, 'music');
+
+  const badPlanning = fixture({ availableFonts: ['roboto'] });
+  badPlanning.storyboard.scenes[0].camera = { movement: 'spin' };
+  badPlanning.storyboard.scenes[0].audioCueHints = [{ kind: 'sfx', description: 'Chime', offsetFrames: 950 }];
+  badPlanning.script.onScreenCopy = ['Launch 🚀'];
+  const result = validatePlanningArtifacts(badPlanning);
+  assert.equal(result.valid, false);
+  assert.ok(result.issues.some(x => x.code === 'STORYBOARD_CAMERA_INVALID'));
+  assert.ok(result.issues.some(x => x.code === 'STORYBOARD_AUDIO_CUE_OFFSET'));
+  assert.ok(result.issues.some(x => x.code === 'FONT_UNAVAILABLE' && x.severity === 'warning'));
+  assert.ok(result.issues.some(x => x.code === 'GLYPH_COVERAGE_REVIEW' && x.severity === 'warning'));
+});

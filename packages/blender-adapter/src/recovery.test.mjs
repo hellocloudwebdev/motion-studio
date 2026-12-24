@@ -92,3 +92,40 @@ test('frames that keep failing after the single retry pass reject with the faili
     if (previousMode === undefined) delete process.env.MOTION_STUDIO_SKIP_MODE; else process.env.MOTION_STUDIO_SKIP_MODE = previousMode;
   }
 });
+
+test('resume renders only missing frames, skips cached complete sequences, and invalidates on spec change', async t => {
+  if (!(await blenderToolchainAvailable())) return t.skip('Blender toolchain is required.');
+  await withTempRoot(async root => {
+    const initial = await renderBlenderScene(faultProject, faultScene, { projectRoot: root, threads: 2, resume: true });
+    assert.equal(initial.verified, true);
+    assert.equal(initial.resume.enabled, true);
+    assert.equal(initial.resume.resumed, false);
+    assert.equal(initial.resume.invalidatedReason, 'no-prior-spec');
+
+    const cached = await renderBlenderScene(faultProject, faultScene, { projectRoot: root, threads: 2, resume: true });
+    assert.equal(cached.verified, true);
+    assert.equal(cached.resume.resumed, true);
+    assert.equal(cached.resume.skippedFrames, 3);
+    assert.deepEqual(cached.resume.renderedFrames, []);
+
+    const frame0Path = path.join(initial.framesDirectory, 'frame_0000.png');
+    const beforeMtime = (await stat(frame0Path)).mtimeMs;
+    await rm(path.join(initial.framesDirectory, 'frame_0001.png'));
+    const partial = await renderBlenderScene(faultProject, faultScene, { projectRoot: root, threads: 2, resume: true });
+    assert.equal(partial.verified, true);
+    assert.equal(partial.resume.resumed, true);
+    assert.equal(partial.resume.skippedFrames, 2);
+    assert.deepEqual(partial.resume.renderedFrames, [1]);
+    assert.equal((await stat(frame0Path)).mtimeMs, beforeMtime, 'cached sibling frame must remain untouched');
+
+    const changedScene = {
+      ...faultScene,
+      layers: [{ ...faultScene.layers[0], content: { ...faultScene.layers[0].content, color: '#EF4444' } }]
+    };
+    const invalidated = await renderBlenderScene(faultProject, changedScene, { projectRoot: root, threads: 2, resume: true });
+    assert.equal(invalidated.verified, true);
+    assert.equal(invalidated.resume.resumed, false);
+    assert.equal(invalidated.resume.invalidatedReason, 'spec-changed');
+    assert.equal(invalidated.resume.renderedFrames.length, 3);
+  });
+});

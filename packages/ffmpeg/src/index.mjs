@@ -447,6 +447,141 @@ export async function assembleScenes(options = {}) {
   } finally { if (timer) clearTimeout(timer); }
 }
 
+// Phase 2 (P2.3) deterministic solid-color slate segment: fills explicit
+// timeline gaps and serves as a background base for standalone alpha-sequence
+// scenes (e.g. transparent Three.js scenes). Exact integer frame count and
+// rational fps matching the assembly segment contract.
+export function buildSolidBasePlan({ output, width, height, fps, durationFrames, color = '#000000', videoCodec = 'libx264', crf = 18 } = {}) {
+  const target = assertSafePath(output, 'output');
+  const w = Number(width), h = Number(height);
+  const numerator = Number(fps?.numerator), denominator = Number(fps?.denominator);
+  if (!Number.isInteger(w) || w <= 0 || !Number.isInteger(h) || h <= 0) throw new Error('Solid base dimensions must be positive integers.');
+  if (!Number.isInteger(numerator) || numerator <= 0 || !Number.isInteger(denominator) || denominator <= 0) throw new Error('Solid base requires a positive integer rational fps.');
+  if (!Number.isInteger(durationFrames) || durationFrames <= 0) throw new Error('Solid base durationFrames must be a positive integer.');
+  if (!SAFE_VIDEO_CODECS.has(videoCodec)) throw new Error('Video codec is not in the delivery allowlist.');
+  if (!Number.isFinite(crf) || crf < 0 || crf > 51) throw new Error('Invalid crf.');
+  const hex = String(color || '#000000').trim();
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) throw new Error('Solid base color must be a #RRGGBB hex value.');
+  const fpsArgument = denominator === 1 ? String(numerator) : numerator + '/' + denominator;
+  const durationSeconds = durationFrames * denominator / numerator;
+  const args = [
+    '-hide_banner', '-y',
+    '-f', 'lavfi', '-i', `color=c=0x${hex.slice(1)}:s=${w}x${h}:r=${fpsArgument}`,
+    '-frames:v', String(durationFrames),
+    '-c:v', videoCodec,
+    ...(videoCodec === 'prores_ks' ? ['-profile:v', '3', '-pix_fmt', 'yuv422p10le'] : videoCodec === 'libvpx-vp9' ? ['-crf', String(Math.round(crf)), '-b:v', '0', '-pix_fmt', 'yuv420p'] : ['-crf', String(Math.round(crf)), '-pix_fmt', 'yuv420p']),
+    '-r', fpsArgument, '-an',
+    ...(!target.toLowerCase().endsWith('.webm') ? ['-movflags', '+faststart'] : []),
+    target
+  ];
+  return { executable: 'ffmpeg', args, output: target, expected: { width: w, height: h, fps: numerator / denominator, fpsArgument, durationFrames, durationSeconds, color: hex, videoCodec } };
+}
+
+export async function renderSolidBase(options = {}) {
+  const plan = buildSolidBasePlan(options);
+  await mkdir(path.dirname(plan.output), { recursive: true });
+  await runMediaCommand(plan.executable, plan.args, { signal: options.signal, onProgress: options.onLine });
+  const outputStat = await stat(plan.output);
+  if (!outputStat.isFile() || outputStat.size === 0) throw new Error('FFmpeg did not produce a non-empty solid base segment at ' + plan.output);
+  const media = await probeMedia(plan.output, { signal: options.signal });
+  const frameCount = await countVideoFrames(plan.output, { signal: options.signal });
+  const checks = {
+    widthMatches: media.width === plan.expected.width,
+    heightMatches: media.height === plan.expected.height,
+    frameRateMatch: Math.abs(rationalFrameRateValue(media.frameRate) - plan.expected.fps) < 0.001,
+    frameCountMatches: frameCount === plan.expected.durationFrames,
+    nonEmpty: outputStat.size > 0
+  };
+  const receipt = { output: plan.output, bytes: outputStat.size, verified: Object.values(checks).every(Boolean), checks, media, frameCount, expected: plan.expected, createdAt: new Date().toISOString() };
+  if (!receipt.verified) throw Object.assign(new Error('Solid base segment failed FFprobe verification.'), { receipt });
+  return receipt;
+}
+
+// Phase 2 (P2.3) single-scene multi-engine compositing: overlays one or more
+// RGBA PNG sequences (Blender/Three.js alpha outputs) or video clips onto a
+// verified opaque base video segment in declared layer order.
+export function buildLayerCompositePlan({ baseVideo, overlays, output, width, height, fps, durationFrames, videoCodec = 'libx264', crf = 18 } = {}) {
+  const base = assertSafePath(baseVideo, 'baseVideo');
+  const target = assertSafePath(output, 'output');
+  if (!Array.isArray(overlays) || !overlays.length) throw new Error('Layer compositing requires at least one overlay.');
+  const w = Number(width), h = Number(height);
+  const numerator = Number(fps?.numerator), denominator = Number(fps?.denominator);
+  if (!Number.isInteger(w) || w <= 0 || !Number.isInteger(h) || h <= 0) throw new Error('Composite dimensions must be positive integers.');
+  if (!Number.isInteger(numerator) || numerator <= 0 || !Number.isInteger(denominator) || denominator <= 0) throw new Error('Composite requires a positive integer rational fps.');
+  if (!Number.isInteger(durationFrames) || durationFrames <= 0) throw new Error('Composite durationFrames must be a positive integer.');
+  if (!SAFE_VIDEO_CODECS.has(videoCodec)) throw new Error('Video codec is not in the delivery allowlist.');
+  if (!Number.isFinite(crf) || crf < 0 || crf > 51) throw new Error('Invalid crf.');
+  const fpsArgument = denominator === 1 ? String(numerator) : numerator + '/' + denominator;
+  const fpsValue = numerator / denominator;
+  const args = ['-hide_banner', '-y', '-i', base];
+  const normalizedOverlays = overlays.map((entry, index) => {
+    if (!entry || typeof entry !== 'object') throw new Error('overlays[' + index + '] must be an object.');
+    const opacity = Number(entry.opacity ?? 1);
+    if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1) throw new Error('overlays[' + index + '].opacity must be between 0 and 1.');
+    const offsetFrames = Number(entry.offsetFrames ?? 0);
+    if (!Number.isInteger(offsetFrames) || offsetFrames < 0 || offsetFrames >= durationFrames) throw new Error('overlays[' + index + '].offsetFrames must be an integer inside the scene duration.');
+    if (entry.framesDirectory !== undefined) {
+      const dir = assertSafePath(entry.framesDirectory, 'overlays[' + index + '].framesDirectory');
+      const patternName = String(entry.framePattern || 'frame_%04d.png');
+      if (!/^[a-zA-Z0-9_%-]+\.png$/i.test(patternName)) throw new Error('overlays[' + index + '].framePattern must be a safe PNG printf pattern.');
+      const startNumber = Number(entry.startNumber ?? 0);
+      if (!Number.isInteger(startNumber) || startNumber < 0) throw new Error('overlays[' + index + '].startNumber must be a non-negative integer.');
+      args.push('-framerate', fpsArgument, '-start_number', String(startNumber), '-i', path.join(dir, patternName));
+      return { kind: 'png-sequence', framesDirectory: dir, framePattern: patternName, startNumber, offsetFrames, opacity };
+    }
+    const videoPath = assertSafePath(entry.path, 'overlays[' + index + '].path');
+    args.push('-i', videoPath);
+    return { kind: 'video', path: videoPath, offsetFrames, opacity };
+  });
+
+  const filters = ['[0:v]scale=' + w + ':' + h + ',fps=' + fpsArgument + ',format=rgba[cbase]'];
+  let current = 'cbase';
+  normalizedOverlays.forEach((overlay, index) => {
+    const inputIdx = index + 1;
+    const pre = 'cov' + index;
+    const chain = ['scale=' + w + ':' + h + ':force_original_aspect_ratio=decrease', 'format=rgba'];
+    if (overlay.opacity < 1) chain.push('colorchannelmixer=aa=' + overlay.opacity.toFixed(3));
+    if (overlay.offsetFrames > 0) chain.push('setpts=PTS-STARTPTS+' + (overlay.offsetFrames / fpsValue).toFixed(6) + '/TB');
+    filters.push('[' + inputIdx + ':v]' + chain.join(',') + '[' + pre + ']');
+    const out = index === normalizedOverlays.length - 1 ? 'vout' : 'cmix' + index;
+    const enable = overlay.offsetFrames > 0 ? ':enable=\'gte(t,' + (overlay.offsetFrames / fpsValue).toFixed(6) + ')\'' : '';
+    filters.push('[' + current + '][' + pre + ']overlay=(W-w)/2:(H-h)/2:eof_action=pass:format=auto' + enable + '[' + out + ']');
+    current = out;
+  });
+  args.push('-filter_complex', filters.join(';'), '-map', '[vout]', '-frames:v', String(durationFrames), '-c:v', videoCodec);
+  if (videoCodec === 'prores_ks') args.push('-profile:v', '3', '-pix_fmt', 'yuv422p10le');
+  else if (videoCodec === 'libvpx-vp9') args.push('-crf', String(Math.round(crf)), '-b:v', '0', '-pix_fmt', 'yuv420p');
+  else args.push('-crf', String(Math.round(crf)), '-pix_fmt', 'yuv420p');
+  args.push('-r', fpsArgument, '-an');
+  if (!target.toLowerCase().endsWith('.webm')) args.push('-movflags', '+faststart');
+  args.push(target);
+  return { executable: 'ffmpeg', args, baseVideo: base, overlays: normalizedOverlays, output: target, expected: { width: w, height: h, fps: fpsValue, fpsArgument, durationFrames, videoCodec } };
+}
+
+export async function compositeEngineLayers(options = {}) {
+  const plan = buildLayerCompositePlan(options);
+  await access(plan.baseVideo);
+  for (const overlay of plan.overlays) {
+    await access(overlay.kind === 'png-sequence' ? overlay.framesDirectory : overlay.path);
+  }
+  await mkdir(path.dirname(plan.output), { recursive: true });
+  await runMediaCommand(plan.executable, plan.args, { signal: options.signal, onProgress: options.onLine });
+  const outputStat = await stat(plan.output);
+  if (!outputStat.isFile() || outputStat.size === 0) throw new Error('FFmpeg did not produce a non-empty composited segment at ' + plan.output);
+  const media = await probeMedia(plan.output, { signal: options.signal });
+  const frameCount = await countVideoFrames(plan.output, { signal: options.signal });
+  const checks = {
+    widthMatches: media.width === plan.expected.width,
+    heightMatches: media.height === plan.expected.height,
+    frameRateMatch: Math.abs(rationalFrameRateValue(media.frameRate) - plan.expected.fps) < 0.001,
+    frameCountMatches: frameCount === plan.expected.durationFrames,
+    nonEmpty: outputStat.size > 0
+  };
+  const receipt = { output: plan.output, bytes: outputStat.size, verified: Object.values(checks).every(Boolean), checks, media, frameCount, expected: plan.expected, overlayCount: plan.overlays.length, createdAt: new Date().toISOString() };
+  if (!receipt.verified) throw Object.assign(new Error('Composited segment failed FFprobe verification: ' + Object.entries(checks).filter(([, passed]) => !passed).map(([name]) => name).join(', ')), { receipt });
+  return receipt;
+}
+
 function timestamp(seconds, decimalSeparator) {
   const millis = Math.max(0, Math.round(Number(seconds) * 1000));
   const h = Math.floor(millis / 3600000), m = Math.floor(millis % 3600000 / 60000), s = Math.floor(millis % 60000 / 1000), ms = millis % 1000;

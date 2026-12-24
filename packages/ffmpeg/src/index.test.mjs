@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { buildTranscodePlan, buildProbePlan, buildFinalizationPlan, parseProbeOutput, renderCaptions, runMediaCommand, finalizeMedia, buildSceneAssemblyPlan, normalizeAssemblyAudioInputs, assembleScenes, countVideoFrames } from './index.mjs';
+import { buildTranscodePlan, buildProbePlan, buildFinalizationPlan, parseProbeOutput, renderCaptions, runMediaCommand, finalizeMedia, buildSceneAssemblyPlan, normalizeAssemblyAudioInputs, assembleScenes, countVideoFrames, buildSolidBasePlan, renderSolidBase, buildLayerCompositePlan, compositeEngineLayers } from './index.mjs';
 
 test('transcode plan uses an argument array and explicit paths', () => {
   const plan = buildTranscodePlan({ input: 'source.mp4', output: 'final.mp4', width: 1920, height: 1080, fps: 30 });
@@ -271,9 +271,9 @@ test('overlay plans validate boxes, positions, opacity and timing windows before
 // Raw pixel reads bypass runMediaCommand's utf8 stdout decoding — binary
 // rawvideo must be collected as Buffers. The crop is 2x2 because a 1x1 crop
 // of a yuv420p frame collapses the subsampled chroma plane to zero size.
-function rawPixel(file, x, y) {
+function rawPixel(file, x, y, atSeconds = 1) {
   return new Promise((resolve, reject) => {
-    const child = spawn('ffmpeg', ['-v', 'error', '-ss', '1', '-i', file, '-vf', 'crop=2:2:' + x + ':' + y, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('ffmpeg', ['-v', 'error', '-ss', String(atSeconds), '-i', file, '-vf', 'crop=2:2:' + x + ':' + y, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks = [];
     child.stdout.on('data', chunk => chunks.push(chunk));
     child.once('error', reject);
@@ -299,5 +299,41 @@ test('a burned logo overlay lands in the requested corner of a verified master',
     assert.ok(overlaidPixel[0] > 200 && overlaidPixel[1] < 60 && overlaidPixel[2] < 60, 'the overlay box centre is the red logo: ' + [...overlaidPixel.subarray(0, 3)].join(','));
     const plainPixel = await rawPixel(plain.output, 280, 24);
     assert.ok(!(plainPixel[0] > 200 && plainPixel[1] < 60 && plainPixel[2] < 60), 'the plain master is not red at the same coordinate');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('solid base and layer composite preserve RGBA transparency and reject unsafe patterns', async () => {
+  assert.throws(() => buildSolidBasePlan({ output: 's.mp4', width: 320, height: 180, fps: { numerator: 30, denominator: 1 }, durationFrames: 15, color: 'blue' }), /hex value/);
+  assert.throws(() => buildLayerCompositePlan({ baseVideo: 'b.mp4', overlays: [{ framesDirectory: 'f', framePattern: '../evil_%04d.png' }], output: 'c.mp4', width: 320, height: 180, fps: { numerator: 30, denominator: 1 }, durationFrames: 15 }), /safe PNG printf pattern/);
+  const root = await mkdtemp(path.join(os.tmpdir(), 'ffmpeg-composite-'));
+  try {
+    const base = await renderSolidBase({
+      output: path.join(root, 'base.mp4'), width: 160, height: 120,
+      fps: { numerator: 30, denominator: 1 }, durationFrames: 12, color: '#0000FF'
+    });
+    assert.equal(base.verified, true);
+    assert.equal(base.frameCount, 12);
+
+    const framesDir = path.join(root, 'overlay-frames');
+    await mkdir(framesDir, { recursive: true });
+    // Build a 12-frame RGBA sequence: transparent canvas (format=rgba MUST sit
+    // inside the lavfi input graph so alpha is preserved) with an opaque red box centered.
+    await runMediaCommand('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-f', 'lavfi', '-i', 'color=c=black@0.0:size=160x120:rate=30,format=rgba,drawbox=x=50:y=30:w=60:h=60:color=red@1.0:t=fill:replace=1',
+      '-frames:v', '12', '-start_number', '0', path.join(framesDir, 'frame_%04d.png')
+    ]);
+    const composited = await compositeEngineLayers({
+      baseVideo: base.output,
+      overlays: [{ framesDirectory: framesDir, framePattern: 'frame_%04d.png', startNumber: 0 }],
+      output: path.join(root, 'composited.mp4'), width: 160, height: 120,
+      fps: { numerator: 30, denominator: 1 }, durationFrames: 12
+    });
+    assert.equal(composited.verified, true);
+    assert.equal(composited.frameCount, 12);
+    const center = await rawPixel(composited.output, 80, 60, 0.1);
+    const corner = await rawPixel(composited.output, 10, 10, 0.1);
+    assert.ok(center[0] > 200 && center[2] < 60, 'center pixel shows red overlay: ' + [...center.subarray(0, 3)].join(','));
+    assert.ok(corner[2] > 200 && corner[0] < 60, 'corner pixel preserves blue base through alpha: ' + [...corner.subarray(0, 3)].join(','));
   } finally { await rm(root, { recursive: true, force: true }); }
 });

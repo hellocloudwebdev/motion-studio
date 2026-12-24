@@ -1,4 +1,8 @@
 import { validateProject } from '../../core/src/validate-project.mjs';
+import { checkFontAvailability } from '../../core/src/typography.mjs';
+
+const CAMERA_MOVEMENTS = new Set(['static', 'push-in', 'pull-out', 'pan-left', 'pan-right', 'zoom', 'orbit']);
+const AUDIO_CUE_KINDS = new Set(['narration', 'music', 'sfx', 'ambience']);
 
 const issue = (code, path, message, severity = 'error') => ({ code, path, message, severity });
 const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -47,7 +51,7 @@ export function validateResearchEvidence(evidence) {
   return { valid: !issues.some(item => item.severity === 'error'), issues };
 }
 
-export function validatePlanningArtifacts({ brief, creativeDirection, script, storyboard, designSystem, researchEvidence } = {}) {
+export function validatePlanningArtifacts({ brief, creativeDirection, script, storyboard, designSystem, researchEvidence, availableFonts } = {}) {
   const issues = [];
   if (!isObject(brief)) issues.push(issue('BRIEF_REQUIRED', '$.brief', 'A validated production brief is required.'));
   if (!isObject(creativeDirection)) issues.push(issue('CREATIVE_DIRECTION_REQUIRED', '$.creativeDirection', 'Creative direction artifact is required.'));
@@ -74,6 +78,22 @@ export function validatePlanningArtifacts({ brief, creativeDirection, script, st
       if (sceneIds.has(scene.id)) issues.push(issue('STORYBOARD_DUPLICATE_SCENE', path + '.id', 'Scene IDs must be unique.'));
       sceneIds.add(scene.id);
       if (!Number.isInteger(scene.durationFrames) || scene.durationFrames <= 0) issues.push(issue('STORYBOARD_SCENE_DURATION', path + '.durationFrames', 'durationFrames must be a positive integer.'));
+      if (scene.camera !== undefined) {
+        if (!isObject(scene.camera) || !CAMERA_MOVEMENTS.has(scene.camera.movement)) {
+          issues.push(issue('STORYBOARD_CAMERA_INVALID', path + '.camera', 'camera must be an object with movement in ' + [...CAMERA_MOVEMENTS].join(', ') + '.'));
+        }
+      }
+      if (scene.audioCueHints !== undefined) {
+        if (!Array.isArray(scene.audioCueHints)) issues.push(issue('STORYBOARD_AUDIO_CUES_INVALID', path + '.audioCueHints', 'audioCueHints must be an array.'));
+        else scene.audioCueHints.forEach((cue, cueIndex) => {
+          const cuePath = path + '.audioCueHints[' + cueIndex + ']';
+          if (!isObject(cue) || !AUDIO_CUE_KINDS.has(cue.kind) || !nonEmpty(cue.description)) {
+            issues.push(issue('STORYBOARD_AUDIO_CUE_FIELDS', cuePath, 'Each audio cue hint requires kind (' + [...AUDIO_CUE_KINDS].join(', ') + ') and a non-empty description.'));
+          } else if (cue.offsetFrames !== undefined && (!Number.isInteger(cue.offsetFrames) || cue.offsetFrames < 0 || cue.offsetFrames >= scene.durationFrames)) {
+            issues.push(issue('STORYBOARD_AUDIO_CUE_OFFSET', cuePath + '.offsetFrames', 'offsetFrames must be a non-negative integer inside the scene duration.'));
+          }
+        });
+      }
       if (!Array.isArray(scene.layers)) issues.push(issue('STORYBOARD_LAYERS', path + '.layers', 'layers must be an array.'));
       else scene.layers.forEach((layer, layerIndex) => {
         if (!isObject(layer) || !nonEmpty(layer.id) || !nonEmpty(layer.kind)) issues.push(issue('STORYBOARD_LAYER_FIELDS', path + '.layers[' + layerIndex + ']', 'Each layer requires id and kind.'));
@@ -85,6 +105,16 @@ export function validatePlanningArtifacts({ brief, creativeDirection, script, st
     if (!isObject(designSystem.colors)) issues.push(issue('DESIGN_COLORS', '$.designSystem.colors', 'colors must be an object of named color tokens.'));
     if (!Array.isArray(designSystem.fonts) || designSystem.fonts.length === 0) issues.push(issue('DESIGN_FONTS', '$.designSystem.fonts', 'At least one font declaration is required.'));
     if (designSystem.safeAreaPercent !== undefined && (!Number.isFinite(designSystem.safeAreaPercent) || designSystem.safeAreaPercent < 0 || designSystem.safeAreaPercent > 25)) issues.push(issue('DESIGN_SAFE_AREA', '$.designSystem.safeAreaPercent', 'safeAreaPercent must be between 0 and 25.'));
+    if (Array.isArray(designSystem.fonts) && designSystem.fonts.length > 0) {
+      const sampleParts = [];
+      if (isObject(script)) {
+        if (nonEmpty(script.narration)) sampleParts.push(script.narration);
+        if (Array.isArray(script.narrationSegments)) sampleParts.push(...script.narrationSegments.map(item => typeof item === 'string' ? item : item?.text || item?.narration || ''));
+        if (Array.isArray(script.onScreenCopy)) sampleParts.push(...script.onScreenCopy);
+      }
+      const fontCheck = checkFontAvailability({ families: designSystem.fonts, sampleText: sampleParts.join(' '), availableFonts });
+      issues.push(...fontCheck.issues.map(item => issue(item.code, '$.designSystem.fonts', item.message, item.severity)));
+    }
   }
   if (isObject(brief)) {
     if (!nonEmpty(brief.audience)) issues.push(issue('BRIEF_AUDIENCE_UNRESOLVED', '$.brief.audience', 'Audience must be resolved before compiling the Canonical Video IR.'));
@@ -142,7 +172,8 @@ export function compilePlanningArtifacts(input) {
       transitionOut: scene.transitionOut,
       camera: scene.camera,
       layers: scene.layers,
-      audioCues: scene.audioCues || []
+      audioCues: scene.audioCues || [],
+      ...(scene.audioCueHints ? { production: { audioCueHints: structuredClone(scene.audioCueHints) } } : {})
     };
     startFrame += scene.durationFrames;
     return compiled;

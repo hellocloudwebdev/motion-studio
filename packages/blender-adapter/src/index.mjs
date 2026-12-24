@@ -265,15 +265,20 @@ for item in spec['objects']:
     import_asset(item) if 'asset' in item else make_object(item)
 os.makedirs(spec['outputDirectory'], exist_ok=True)
 single_frame = spec.get('singleFrame')
-start = scene.frame_start if single_frame is None else int(single_frame)
-end = scene.frame_end if single_frame is None else int(single_frame)
+requested_frames = spec.get('frames')
+if requested_frames is not None:
+    frame_list = [int(f) for f in requested_frames]
+elif single_frame is not None:
+    frame_list = [int(single_frame)]
+else:
+    frame_list = list(range(scene.frame_start, scene.frame_end + 1))
 # Fault injection hook (MOTION_STUDIO_SKIP_FRAME / _SKIP_MODE) exists only so
 # tests can simulate failed frames and exercise the recovery pass; production
 # environments never set these variables.
 skip_frame = os.environ.get('MOTION_STUDIO_SKIP_FRAME')
 skip_mode = os.environ.get('MOTION_STUDIO_SKIP_MODE', 'once')
 fault_marker = os.path.join(spec['outputDirectory'], 'fault-pass-marker')
-for frame in range(start, end + 1):
+for frame in frame_list:
     scene.frame_set(frame)
     if skip_frame is not None and str(frame) == skip_frame.strip() and (skip_mode == 'always' or not os.path.exists(fault_marker)):
         open(fault_marker, 'w').close()
@@ -530,18 +535,33 @@ async function assertImportedAssetFile(root, asset) {
   if (!info.isFile()) throw new Error('Imported asset must be a regular file: ' + asset.path);
 }
 
-async function collectFrameEvidence(framesDir, durationFrames) {
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+export function blenderSpecHash(spec) {
+  const { outputDirectory: _out, metadataPath: _meta, singleFrame: _single, frames: _frames, specHash: _hash, ...canonical } = spec || {};
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+async function hasValidPngHeader(file) {
+  const bytes = await readFile(file);
+  return bytes.length >= 24 && bytes.subarray(0, 8).equals(PNG_SIGNATURE);
+}
+
+async function collectFrameEvidence(framesDir, durationFrames, { validatePng = false } = {}) {
   const names = (await readdir(framesDir)).filter(name => /^frame_\d+\.png$/i.test(name)).sort();
   const records = [];
   for (const name of names) {
     const file = path.join(framesDir, name);
     const info = await stat(file);
-    records.push({ frame: Number(name.slice('frame_'.length, -'.png'.length)), bytes: info.isFile() ? info.size : 0, file });
+    let bytes = info.isFile() ? info.size : 0;
+    if (validatePng && bytes > 0 && !(await hasValidPngHeader(file))) bytes = 0;
+    records.push({ frame: Number(name.slice('frame_'.length, -'.png'.length)), bytes, file });
   }
   const plan = planBlenderFrameRecovery(durationFrames, records);
   const byFrame = new Map(records.map(record => [record.frame, record]));
   return {
     evidence: plan.recovered.map(frame => ({ file: byFrame.get(frame).file, bytes: byFrame.get(frame).bytes })),
+    recovered: plan.recovered,
     missing: plan.missing,
     unexpected: plan.unexpected
   };
@@ -565,7 +585,7 @@ async function runBlender({ engineRoot, specPath, driverPath, threads, signal, o
   });
 }
 
-export async function renderBlenderScene(project, scene, { projectRoot, signal, onLine = () => {}, threads, quality } = {}) {
+export async function renderBlenderScene(project, scene, { projectRoot, signal, onLine = () => {}, threads, quality, resume = false } = {}) {
   if (!projectRoot) throw new Error('A projectRoot is required for Blender output isolation.');
   const qualityName = String(quality ?? 'standard');
   if (!BLENDER_QUALITY_PROFILES[qualityName]) throw new Error('Blender render quality must be one of ' + Object.keys(BLENDER_QUALITY_PROFILES).join(', ') + '.');
@@ -574,14 +594,53 @@ export async function renderBlenderScene(project, scene, { projectRoot, signal, 
   const rootRelative = path.relative(root, engineRoot);
   if (rootRelative.startsWith('..') || path.isAbsolute(rootRelative)) throw new Error('Blender output path escaped the project root.');
   if (threads !== undefined && (!Number.isInteger(threads) || threads < 1 || threads > 64)) throw new Error('threads must be a positive integer when provided.');
-  await rm(framesDir, { recursive: true, force: true });
-  await mkdir(framesDir, { recursive: true });
   const spec = buildBlenderSceneSpec(project, scene, { outputDirectory: framesDir, metadataPath, projectRoot: root, quality: qualityName });
+  const specHash = blenderSpecHash(spec);
   for (const object of spec.objects) if (object.asset) await assertImportedAssetFile(root, object.asset);
-  await writeFile(specPath, JSON.stringify(spec, null, 2) + '\n');
+
+  let resumed = false;
+  let skippedFrames = 0;
+  let renderedFrames = Array.from({ length: scene.durationFrames }, (_, index) => index);
+  let invalidatedReason = null;
+  let result = { code: 0, stdout: '', stderr: '' };
+  let skipFullRun = false;
+
+  if (resume) {
+    let priorSpec = null;
+    try { priorSpec = JSON.parse(await readFile(specPath, 'utf8')); } catch {}
+    if (!priorSpec) {
+      invalidatedReason = 'no-prior-spec';
+    } else if ((priorSpec.specHash || blenderSpecHash(priorSpec)) !== specHash) {
+      invalidatedReason = 'spec-changed';
+    } else {
+      await mkdir(framesDir, { recursive: true });
+      const priorEvidence = await collectFrameEvidence(framesDir, scene.durationFrames, { validatePng: true });
+      if (priorEvidence.unexpected.length) {
+        invalidatedReason = 'unexpected-frames';
+      } else if (priorEvidence.recovered.length > 0) {
+        resumed = true;
+        skippedFrames = priorEvidence.recovered.length;
+        renderedFrames = priorEvidence.missing;
+        if (priorEvidence.missing.length === 0) {
+          // Verify metadata exists before trusting a fully cached sequence.
+          try { await stat(metadataPath); skipFullRun = true; }
+          catch { skipFullRun = false; renderedFrames = [0]; }
+        }
+      }
+    }
+  }
+
+  if (!resumed) {
+    await rm(framesDir, { recursive: true, force: true });
+    await mkdir(framesDir, { recursive: true });
+  }
+  const runSpec = { ...spec, specHash, ...(resumed && renderedFrames.length > 0 && renderedFrames.length < scene.durationFrames ? { frames: renderedFrames } : {}) };
+  await writeFile(specPath, JSON.stringify(runSpec, null, 2) + '\n');
   await writeFile(driverPath, PYTHON_DRIVER, 'utf8');
-  const result = await runBlender({ engineRoot, specPath, driverPath, threads, signal, onLine });
-  let { evidence, missing, unexpected } = await collectFrameEvidence(framesDir, scene.durationFrames);
+  if (!skipFullRun) {
+    result = await runBlender({ engineRoot, specPath, driverPath, threads, signal, onLine });
+  }
+  let { evidence, missing, unexpected } = await collectFrameEvidence(framesDir, scene.durationFrames, { validatePng: resume });
   if (unexpected.length) throw new Error('Blender emitted frames outside the scene duration: ' + unexpected.join(', ') + '.');
   const retriedFrames = [];
   let lastRecoveryError = null;
@@ -599,10 +658,12 @@ export async function renderBlenderScene(project, scene, { projectRoot, signal, 
         if (signal?.aborted) throw new Error('Blender render aborted via AbortSignal.');
         lastRecoveryError = error;
       }
-      ({ evidence, missing, unexpected } = await collectFrameEvidence(framesDir, scene.durationFrames));
+      ({ evidence, missing, unexpected } = await collectFrameEvidence(framesDir, scene.durationFrames, { validatePng: resume }));
       if (unexpected.length) throw new Error('Blender emitted frames outside the scene duration: ' + unexpected.join(', ') + '.');
     }
-    await writeFile(specPath, JSON.stringify(spec, null, 2) + '\n');
+    await writeFile(specPath, JSON.stringify({ ...spec, specHash }, null, 2) + '\n');
+  } else if (resumed && runSpec.frames) {
+    await writeFile(specPath, JSON.stringify({ ...spec, specHash }, null, 2) + '\n');
   }
   if (missing.length) {
     const detail = lastRecoveryError ? ' Last recovery error: ' + lastRecoveryError.message : '';
@@ -624,6 +685,7 @@ export async function renderBlenderScene(project, scene, { projectRoot, signal, 
     projectId, sceneId, engine: 'blender', renderer: metadata.renderer, requestedRenderer: metadata.requestedRenderer || null, quality: metadata.quality || { name: qualityName, samples: BLENDER_QUALITY_PROFILES[qualityName] }, blenderVersion: metadata.blenderVersion, threads: threads ?? null, frameRate: project.project.frameRate,
     durationFrames: scene.durationFrames, width: metadata.width, height: metadata.height, alpha: metadata.alpha,
     framesDirectory: framesDir, frameCount: evidence.length, firstFrame: evidence[0], lastFrame: evidence[evidence.length - 1], retriedFrames,
+    resume: { enabled: Boolean(resume), resumed, skippedFrames, renderedFrames, invalidatedReason, specHash },
     frameEvidenceDigest: createHash('sha256').update(JSON.stringify(evidence)).digest('hex'), frameMetadata, metadata, process: { code: result.code, logTail: (result.stderr || result.stdout).slice(-4000) }, verified: true
   };
 }

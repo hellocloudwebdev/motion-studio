@@ -15,7 +15,16 @@ const fixture = {
     { narration: 'Large currents carry warm and cool water across long distances. As the water travels, it moves heat from one region toward another, shaping conditions along the way.', onScreenText: 'Heat travels with water', purpose: 'Explain the mechanism.', claimTexts: ['Ocean currents move heat around the planet.'] },
     { narration: 'That movement helps shape climate far beyond the shoreline. Follow the currents and you can see how one connected ocean influences a much wider world.', onScreenText: 'Currents shape climate', purpose: 'Connect the mechanism to its effect.', claimTexts: [] }
   ], totalWordCount: 80, speakingRateWpm: 107 },
-  storyboard: { scenes: [0, 1, 2].map((_, i) => ({ intent: `Beat ${i + 1}`, visualDescription: 'Minimal vector lines illustrate the ocean movement.', composition: 'Large headline above a flowing accent line.', motion: 'Lines drift slowly across frame.', transition: 'Fade through a clean color field.', assetRequirements: [] })) },
+  storyboard: { scenes: [0, 1, 2].map((_, i) => ({
+    intent: `Beat ${i + 1}`,
+    visualDescription: 'Minimal vector lines illustrate the ocean movement.',
+    composition: 'Large headline above a flowing accent line.',
+    motion: 'Lines drift slowly across frame.',
+    transition: 'Fade through a clean color field.',
+    assetRequirements: [],
+    camera: { movement: i === 1 ? 'push-in' : 'static', framing: 'medium-wide', notes: 'Hold focus on central graphic.' },
+    audioCues: [{ kind: 'sfx', description: 'Soft wave shimmer', offsetFrames: 12, notes: 'Subtle transition accent.' }]
+  })) },
   designSystem: { backgroundColor: '#091324', textColor: '#F4F7FB', accentColor: '#72F2C2', displayFont: 'Arial', bodyFont: 'Arial', visualRules: ['Use one focal message per scene.', 'Keep type inside the safe area.'], motionPreset: 'fade-up' }
 };
 
@@ -52,8 +61,29 @@ test('generates evidence-linked production packet and validated Canonical Video 
   assert.equal(result.project.scenes.length, 3);
   assert.equal(result.project.scenes.reduce((sum, scene) => sum + scene.durationFrames, 0), 1350);
   assert.ok(result.project.scenes[1].production.sourceClaimIds.includes('claim-001'));
+  assert.equal(result.project.scenes[1].camera.movement, 'push-in');
+  assert.equal(result.project.scenes[1].production.storyboard.audioCues[0].kind, 'sfx');
+  assert.ok(result.designSystemCheck && Array.isArray(result.designSystemCheck.fonts));
   assert.ok(result.project.captions.every(caption => caption.endFrame > caption.startFrame));
   assert.equal(result.acceptance.narratedProductionAccepted, false);
+});
+
+test('validates storyboard camera cues and audio cue hints and reports missing fonts', async () => {
+  const badCamera = providerWith({ async generateObject({ stage }) {
+    if (stage === 'storyboard') return { scenes: fixture.storyboard.scenes.map((s, i) => i === 0 ? { ...s, camera: { movement: 'barrel-roll', framing: 'wide', notes: '' } } : s) };
+    return fixture[stage];
+  } });
+  await assert.rejects(generateProduction(badCamera, { idea: 'Explain ocean currents.' }), /invalid camera cue/);
+
+  const badAudio = providerWith({ async generateObject({ stage }) {
+    if (stage === 'storyboard') return { scenes: fixture.storyboard.scenes.map((s, i) => i === 0 ? { ...s, audioCues: [{ kind: 'sfx', description: 'Pop', offsetFrames: -5, notes: '' }] } : s) };
+    return fixture[stage];
+  } });
+  await assert.rejects(generateProduction(badAudio, { idea: 'Explain ocean currents.' }), /non-negative integer/);
+
+  const missingFont = await generateProduction(providerWith(), { idea: 'Explain ocean currents.' }, { availableFonts: ['roboto'] });
+  assert.deepEqual(missingFont.designSystemCheck.missingFonts, ['Arial']);
+  assert.ok(missingFont.designSystemCheck.issues.some(item => item.code === 'FONT_UNAVAILABLE'));
 });
 
 test('generated Video IR compiles through the existing HyperFrames adapter', async () => {

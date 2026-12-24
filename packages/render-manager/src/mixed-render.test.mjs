@@ -11,12 +11,26 @@ test('classifies whole-scene engine tasks and rejects mixed-engine scenes for v1
     plan('scene-01', ['hyperframes']),
     plan('scene-02', ['blender']),
     plan('scene-03', ['threejs']),
-    plan('scene-04', ['hyperframes'])
+    plan('scene-04', ['hyperframes']),
+    plan('scene-05', ['effectcraft'])
   ]);
   assert.deepEqual(classification.hyperframes, ['scene-01', 'scene-04']);
   assert.deepEqual(classification.blender, ['scene-02']);
   assert.deepEqual(classification.threejs, ['scene-03']);
+  assert.deepEqual(classification.effectcraft, ['scene-05']);
+  assert.deepEqual(classification.composite, []);
   assert.deepEqual(classification.unsupported, []);
+
+  const multi = classifyMixedScenes([
+    plan('comp-01', ['hyperframes', 'blender']),
+    plan('comp-02', ['hyperframes', 'threejs']),
+    plan('bad-01', ['hyperframes', 'effectcraft'])
+  ], { allowMultiEngine: true });
+  assert.deepEqual(multi.composite.map(({ sceneId, baseEngine, overlayEngines }) => ({ sceneId, baseEngine, overlayEngines })), [
+    { sceneId: 'comp-01', baseEngine: 'hyperframes', overlayEngines: ['blender'] },
+    { sceneId: 'comp-02', baseEngine: 'hyperframes', overlayEngines: ['threejs'] }
+  ]);
+  assert.deepEqual(multi.unsupported, [{ sceneId: 'bad-01', reason: 'overlay-engine-lacks-alpha', engines: ['hyperframes', 'effectcraft'] }]);
 
   const mixed = classifyMixedScenes([plan('scene-02', ['hyperframes', 'blender'])]);
   assert.deepEqual(mixed.hyperframes, []);
@@ -59,6 +73,19 @@ test('mixed assembly tiles gap-free with an explicit editorial origin', () => {
   assert.throws(() => validateContiguousSceneTimeline([{ id: 'a', durationFrames: 0 }]), /positive integer durationFrames/);
   assert.throws(() => validateContiguousSceneTimeline([{ durationFrames: 60 }]), /non-empty id/);
   assert.throws(() => validateContiguousSceneTimeline([]), /at least one renderable scene/);
+  const withGap = validateContiguousSceneTimeline([
+    { id: 'scene-01', startFrame: 0, durationFrames: 30 },
+    { id: 'scene-02', startFrame: 45, durationFrames: 30 }
+  ], { allowGaps: true });
+  assert.deepEqual(withGap, [
+    { sceneId: 'scene-01', startFrame: 0, durationFrames: 30 },
+    { kind: 'gap', sceneId: '__gap-30-45', startFrame: 30, durationFrames: 15 },
+    { sceneId: 'scene-02', startFrame: 45, durationFrames: 30 }
+  ]);
+  assert.throws(() => validateContiguousSceneTimeline([
+    { id: 'scene-01', startFrame: 0, durationFrames: 30 },
+    { id: 'scene-02', startFrame: 20, durationFrames: 30 }
+  ], { allowGaps: true }), /Overlap/);
 });
 
 test('blender frame sequences encode into deterministic MP4 segments matching the IR contract', () => {
@@ -90,4 +117,8 @@ test('mixed limitations supersede ASSEMBLY_IS_VIDEO_ONLY when audio is mixed at 
   assert.ok(!withAudio.some(item => item.code === 'ASSEMBLY_IS_VIDEO_ONLY'));
   assert.ok(withAudio.some(item => item.code === 'AUDIO_MIXED_AT_ASSEMBLY'));
   assert.ok(withAudio.some(item => item.code === 'SINGLE_SCENE_MULTI_ENGINE_UNSUPPORTED'));
+  const compositeAndGap = mixedRenderLimitations(false, { compositeEnabled: true, gapsFilled: true });
+  assert.ok(!compositeAndGap.some(item => item.code === 'SINGLE_SCENE_MULTI_ENGINE_UNSUPPORTED'));
+  assert.ok(compositeAndGap.some(item => item.code === 'MULTI_ENGINE_COMPOSITING_ACTIVE'));
+  assert.ok(compositeAndGap.some(item => item.code === 'GAP_SLATES_INSERTED'));
 });

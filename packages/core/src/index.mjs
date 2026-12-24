@@ -1,6 +1,6 @@
 export { validateProject } from './validate-project.mjs';
 export { routeScenes, engineCapabilities } from './route-scenes.mjs';
-export { calculateTypeScale, estimateTextFit } from './typography.mjs';
+export { calculateTypeScale, estimateTextFit, discoverSystemFonts, detectTextScripts, checkFontAvailability } from './typography.mjs';
 export { runProjectQA } from './qa.mjs';
 export { evaluateRenderEvidence, createRepairPlan } from './render-qa.mjs';
 export { secondsToFrameRange, mapEventToScenes } from './frame-time.mjs';
