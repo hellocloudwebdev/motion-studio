@@ -346,6 +346,12 @@ export async function compileHyperFramesProject(project, options = {}) {
     const extension = path.extname(sourcePath).toLowerCase();
     const destinationName = safeId(assetId) + extension;
     const destination = path.join(outputDir, 'assets', destinationName);
+    if (asset.sha256) {
+      const actualSha256 = createHash('sha256').update(await readFile(sourcePath)).digest('hex');
+      if (actualSha256 !== String(asset.sha256).toLowerCase()) {
+        throw new Error('Asset SHA-256 mismatch for ' + assetId + ': expected ' + asset.sha256 + ', got ' + actualSha256 + '.');
+      }
+    }
     await cp(sourcePath, destination);
     const uri = './assets/' + destinationName;
     copiedAssets.set(assetId, uri);

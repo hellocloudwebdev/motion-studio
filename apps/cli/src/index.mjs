@@ -16,7 +16,7 @@ import { exportEditorialInterchange } from '../../../packages/editorial-intercha
 import { importInterchangeIntoFilmCraft } from '../../../packages/editorial-interchange/src/filmcraft-commands.mjs';
 import { renderEffectCraftScene } from '../../../packages/effectcraft-adapter/src/index.mjs';
 import { aggregateProductionStats } from '../../../packages/orchestrator/src/failure-tracking.mjs';
-import { buildDeliveryPackage, discoverEngineProjects } from '../../../packages/delivery-manager/src/index.mjs';
+import { buildDeliveryPackage, compareDeliveryPackages, discoverEngineProjects } from '../../../packages/delivery-manager/src/index.mjs';
 import { audioInputsFromProject } from '../../../packages/delivery-manager/src/audio-inputs.mjs';
 import { createOpenRouterProvider, generateProduction } from '../../../packages/creative-pipeline/src/index.mjs';
 import { renderThreeJsScene } from '../../../packages/threejs-adapter/src/index.mjs';
@@ -429,6 +429,12 @@ if (command === 'assets') {
     errors: result.errors
   });
   process.exitCode = result.exitCode;
+} else if (command === 'compare-deliveries') {
+  const dirA = file, dirB = args.find(x => !x.startsWith('--'));
+  if (!dirA || !dirB) throw new Error('Usage: motion-studio compare-deliveries <deliveryDirA> <deliveryDirB>');
+  const comparison = await compareDeliveryPackages(dirA, dirB);
+  print(comparison);
+  if (!comparison.reproducible) process.exitCode = 1;
 } else if (command === 'report') {
   // P4.3 production failure tracking: aggregate repair rates, escalations and
   // acceptance across all project workspaces into one machine-readable report.
@@ -453,5 +459,5 @@ if (command === 'assets') {
   print({ nodeMajor: Number(process.versions.node.split('.')[0]), minimumNodeMajor: 24, checks: results, craftMcpClient: '@motion-studio/craft-mcp-client', note: 'Run scripts/doctor.mjs for installed craft-tool (FilmCraft/EffectCraft) state.' });
   if (Number(process.versions.node.split('.')[0]) < 24) process.exitCode = 1;
 } else {
-  console.log('Motion Studio CLI 1.0.0-alpha.1\nCommands: plan "<video idea>" [--model openrouter/free] [--allow-web-search], narration-generate <project.json> [--speech-provider local|fish-audio] [--speech-model <fish-audio-model-id>] [--speech-voice <id>] [--speech-speed <0.5-2>] [--locale en-US] [--pronunciation "Term=Phonetic"]…, render-threejs <project.json> <scene-id> [--project-root <directory>], render-effectcraft <project.json> <scene-id> [--project-root <directory>], assets scan|verify|probe|approve-rights|attach, media derive, editorial plan|validate, interchange export, interchange filmcraft <sequence.fcpxml> --project <out.fcproj>, report [--out failure-report.json], doctor, validate <project.json>, route <project.json>, qa <project.json>, graph <project.json>, preflight <project.json> --host-checks <host-checks.json>, compile <project.json>, render <project.json> [--quality draft|standard|high], render-mixed <project.json> [--quality draft] [--threads 2] [--project-root <dir>], repair <project.json> [--max-cycles N] [--no-targeted] [--quality draft] [--dry-run] [--project-root <dir>], deliver <project.json> <rendered.mp4> [--reflow] [--quality draft|standard|high], qa-approve <project-with-qa.json> --actor <name>, type-scale --width 1920 --height 1080');
+  console.log('Motion Studio CLI 1.0.0-alpha.1\nCommands: plan "<video idea>" [--model openrouter/free] [--allow-web-search], narration-generate <project.json> [--speech-provider local|fish-audio] [--speech-model <fish-audio-model-id>] [--speech-voice <id>] [--speech-speed <0.5-2>] [--locale en-US] [--pronunciation "Term=Phonetic"]…, render-threejs <project.json> <scene-id> [--project-root <directory>], render-effectcraft <project.json> <scene-id> [--project-root <directory>], assets scan|verify|probe|approve-rights|attach, media derive, editorial plan|validate, interchange export, interchange filmcraft <sequence.fcpxml> --project <out.fcproj>, compare-deliveries <deliveryDirA> <deliveryDirB>, report [--out failure-report.json], doctor, validate <project.json>, route <project.json>, qa <project.json>, graph <project.json>, preflight <project.json> --host-checks <host-checks.json>, compile <project.json>, render <project.json> [--quality draft|standard|high], render-mixed <project.json> [--quality draft] [--threads 2] [--project-root <dir>], repair <project.json> [--max-cycles N] [--no-targeted] [--quality draft] [--dry-run] [--project-root <dir>], deliver <project.json> <rendered.mp4> [--reflow] [--stems] [--quality draft|standard|high], qa-approve <project-with-qa.json> --actor <name>, type-scale --width 1920 --height 1080');
 }

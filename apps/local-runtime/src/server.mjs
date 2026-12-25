@@ -1,9 +1,11 @@
 import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { validateProject, routeScenes, runProjectQA } from '../../../packages/core/src/index.mjs';
+import { createSecretStore } from '../../../packages/orchestrator/src/secret-store.mjs';
 const host = '127.0.0.1';
 const port = Number(process.env.MOTION_STUDIO_PORT || 47831);
-const token = process.env.MOTION_STUDIO_TOKEN;
+const secretStore = process.env.MOTION_STUDIO_TOKEN ? null : createSecretStore();
+const token = process.env.MOTION_STUDIO_TOKEN || (secretStore ? await secretStore.getSecret('MOTION_STUDIO_TOKEN') : null);
 const maxBody = 2 * 1024 * 1024;
 
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('MOTION_STUDIO_PORT must be an integer between 1024 and 65535.');

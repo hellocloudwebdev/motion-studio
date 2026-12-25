@@ -293,3 +293,16 @@ test('M1.2: compiles composite groups, stagger, keyframes, exits, 2D camera, mas
     assert.equal(first.warnings.some(w => w.code === 'TEXT_OUTSIDE_SAFE_AREA' && w.layerId === 'headline'), false, 'composite child at group-local (0,0) inside (120,120) must be checked against canvas coords');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('resolveAsset verifies declared SHA-256 and fails closed on mismatch', async () => {
+  const source = await mkdtemp(path.join(os.tmpdir(), 'motion-hf-sha-src-'));
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'motion-hf-sha-out-'));
+  try {
+    await mkdir(path.join(source, 'assets'), { recursive: true });
+    await writeFile(path.join(source, 'assets', 'img.png'), Buffer.from('real-bytes'));
+    const input = structuredClone(project);
+    input.assets = [{ id: 'img', kind: 'image', uri: 'assets/img.png', sha256: '0'.repeat(64) }];
+    input.scenes[0].layers = [{ id: 'pic', kind: 'image', assetId: 'img', engineHint: 'hyperframes', transform: { x: 0, y: 0, width: 200, height: 200 } }];
+    await assert.rejects(() => compileHyperFramesProject(input, { outputDir: dir, sourceRoot: source }), /SHA-256 mismatch/);
+  } finally { await rm(source, { recursive: true, force: true }); await rm(dir, { recursive: true, force: true }); }
+});

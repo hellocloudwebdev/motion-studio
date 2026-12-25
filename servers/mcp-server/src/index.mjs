@@ -8,7 +8,7 @@ import { validateProject, routeScenes, runProjectQA, calculateTypeScale } from '
 import { buildExecutionGraph, validateExecutionGraph } from '../../../packages/orchestrator/src/index.mjs';
 import { evaluateHostReadiness, authorizeProductionStage } from '../../../packages/orchestrator/src/host-readiness.mjs';
 import { renderHyperFramesProject } from '../../../packages/render-manager/src/index.mjs';
-import { buildDeliveryPackage } from '../../../packages/delivery-manager/src/index.mjs';
+import { buildDeliveryPackage, compareDeliveryPackages } from '../../../packages/delivery-manager/src/index.mjs';
 import { audioInputsFromProject } from '../../../packages/delivery-manager/src/audio-inputs.mjs';
 import { renderBlenderScene } from '../../../packages/blender-adapter/src/index.mjs';
 import { renderThreeJsScene } from '../../../packages/threejs-adapter/src/index.mjs';
@@ -182,6 +182,12 @@ server.tool('video.package_delivery', 'Create and independently verify delivery 
   try { renderManifest = JSON.parse(await readFile(renderFile + '.render.json', 'utf8')); } catch {}
   const receipt = await buildDeliveryPackage({ project, projectFile: paths.source, sourceVideo: renderFile, projectRoot: paths.root, outputRoot: paths.delivery, renderManifest, editorialAssembly: createEditorialAssembly(project), operationHistory: project.qa?.repairHistory || [], audioInputs: await audioInputsFromProject(project, paths.source) });
   return { content: [{ type: 'text', text: JSON.stringify(receipt, null, 2) }], isError: !receipt.acceptance.passed };
+});
+server.tool('video.compare_delivery_packages', 'Verify integrity of two delivery packages and compare deterministic artifacts and variant metadata for reproducibility.', {
+  packageDirA: z.string().min(1), packageDirB: z.string().min(1)
+}, async ({ packageDirA, packageDirB }) => {
+  const result = await compareDeliveryPackages(packageDirA, packageDirB);
+  return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: !result.reproducible };
 });
 server.tool('video.calculate_type_scale', 'Calculate a responsive starting typography scale for a canvas.', { width: z.number().int().positive(), height: z.number().int().positive() }, async ({ width, height }) => ({ content: [{ type: 'text', text: JSON.stringify(calculateTypeScale({ width, height }), null, 2) }] }));
 await server.connect(new StdioServerTransport());

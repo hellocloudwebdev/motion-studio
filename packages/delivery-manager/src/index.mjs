@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { exportAudioStems, finalizeMedia, parseProbeOutput, renderCaptions, resolvePlatformPreset, runMediaCommand, validateCaptionTimeline, validateSubtitleLanguage } from '../../ffmpeg/src/index.mjs';
 import { analyzeRenderedMedia } from '../../render-manager/src/media-analysis.mjs';
 import { checkFontAvailability, detectTextScripts } from '../../core/src/typography.mjs';
+import { verifyArtifactLineage, verifyEngineOutputMetadata } from '../../core/src/artifact-contract.mjs';
 
 function hashFile(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
 function safeFilename(value) { return String(value || 'asset').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 80) || 'asset'; }
@@ -189,7 +190,13 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
       const media = parseProbeOutput(probe.stdout);
       if (Number(media.width) !== target.width || Number(media.height) !== target.height) throw new Error('Reflowed variant for target ' + target.id + ' is ' + media.width + 'x' + media.height + ' but the target requires ' + target.width + 'x' + target.height + '.');
       const mediaAnalysis = await analyzeRenderedMedia({ input: output, media, options: { ocr: false }, signal });
-      variants.push({ target, preset: target.preset || null, fit: 'reflow', output, bytes: (await stat(output)).size, verified: variantSource.manifest?.verified === true, media, mediaAnalysis, reflowed: true, ...(variantSource.manifest?.projectIrSha256 ? { reflowedIrSha256: variantSource.manifest.projectIrSha256 } : {}) });
+      const metadataVerification = verifyEngineOutputMetadata(media, {
+        width: target.width, height: target.height, fps: target.frameRate, durationSeconds,
+        durationToleranceSeconds: 1 / fps + 0.02, videoCodec: target.videoCodec || defaultVideoCodec,
+        audioRequired: Boolean(target.audioRequired), audioCodec: target.audioCodec || defaultAudioCodec,
+        ...(target.audioSampleRate ? { audioSampleRate: target.audioSampleRate } : {})
+      });
+      variants.push({ target, preset: target.preset || null, fit: 'reflow', output, bytes: (await stat(output)).size, verified: variantSource.manifest?.verified === true, media, mediaAnalysis, metadataVerification, reflowed: true, ...(variantSource.manifest?.projectIrSha256 ? { reflowedIrSha256: variantSource.manifest.projectIrSha256 } : {}) });
       continue;
     }
     const targetBurnsSubtitles = burnSubtitles && captionFiles.length > 0 && target.burnSubtitles !== false;
@@ -219,7 +226,13 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
       } finally { await rm(prepassRoot, { recursive: true, force: true }); }
     }
     const mediaAnalysis = await analyzeRenderedMedia({ input: output, media: receipt.media, options: { ocr: false }, signal });
-    variants.push({ target, preset: target.preset || null, fit, ...receipt, mediaAnalysis });
+    const metadataVerification = verifyEngineOutputMetadata(receipt.media, {
+      width: target.width, height: target.height, fps: target.frameRate, durationSeconds,
+      durationToleranceSeconds: 1 / fps + 0.02, videoCodec: finalizeOptions.videoCodec,
+      audioRequired: finalizeOptions.audioRequired, audioCodec: finalizeOptions.audioCodec,
+      ...(finalizeOptions.audioSampleRate ? { audioSampleRate: finalizeOptions.audioSampleRate } : {})
+    });
+    variants.push({ target, preset: target.preset || null, fit, ...receipt, mediaAnalysis, metadataVerification });
   }
   const primaryVideo = variants.find(variant => variant.target.id === primary.id)?.output || variants[0].output;
   const thumbnail = await assertNoSymlinkPath(packageRoot, path.join(packageRoot, 'thumbnail.jpg'));
@@ -372,7 +385,15 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
     : (!revisionPresent || renderManifest.projectRevision === projectRevision);
   const mediaAnalysisPassed = variants.every(variant => variant.mediaAnalysis?.passed === true);
   const stemsVerified = exportedStems.every(stem => stem.verified === true);
-  const productionAccepted = renderManifest?.productionReady === true && renderManifest?.verified === true && renderSourceMatches && revisionMatches && rightsCleared && assetsPackaged && mediaAnalysisPassed && stemsVerified;
+  const lineageCheck = renderManifest
+    ? verifyArtifactLineage(renderManifest, {
+        expectedProjectId: requireCompleteLineage || renderManifest.projectId !== undefined ? project.project.id : undefined,
+        expectedRevision: requireCompleteLineage || revisionPresent ? projectRevision : undefined,
+        expectedProjectIrSha256: canonicalIrSha256
+      })
+    : { passed: false, failures: [{ code: 'ARTIFACT_MISSING', message: 'No render manifest supplied.' }] };
+  const metadataPassed = variants.every(variant => variant.metadataVerification?.passed === true);
+  const productionAccepted = renderManifest?.productionReady === true && renderManifest?.verified === true && renderSourceMatches && revisionMatches && metadataPassed && rightsCleared && assetsPackaged && mediaAnalysisPassed && stemsVerified;
   const artifactLineage = {
     projectId: project.project.id,
     projectRevision,
@@ -382,7 +403,9 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
     renderManifestIrSha256: renderManifest?.projectIrSha256 ?? null,
     revisionMatches,
     irHashMatches: renderSourceMatches,
-    verified: renderSourceMatches && revisionMatches
+    metadataPassed,
+    lineageCheck: (requireCompleteLineage || revisionPresent) ? lineageCheck : { passed: renderSourceMatches, failures: renderSourceMatches ? [] : lineageCheck.failures.filter(f => f.code.includes('IR_HASH')) },
+    verified: renderSourceMatches && revisionMatches && metadataPassed
   };
   // Roadmap P3.3: aspect-mismatched targets delivered without a reflowed
   // variant source (renderDeliveryVariants + CLI --reflow) still scale the

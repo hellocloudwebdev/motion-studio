@@ -1,6 +1,6 @@
 # Motion Studio — Complete remaining implementation plan
 
-> **2026-11-14 dual-stack note:** the plan below now has TWO supported specialist/editorial stacks — the free default **EffectCraft** (github.com/storytold/effectcraft) + **FilmCraft** (github.com/storytold/filmcraft), and the retained licensed **After Effects + Premiere Pro/Media Encoder** Adobe stack. Every **After Effects** reference below can be executed on either EffectCraft or After Effects, and every **Premiere/Media Encoder** reference on either FilmCraft or Premiere; the FCPXML interchange is unchanged and imports into both editorial engines natively.
+> **Historical initial plan (superseded):** this document preserves the original planning baseline. As of **2026-12-21**, Motion Studio is **craft-only** — **EffectCraft** (`github.com/storytold/effectcraft`) + **FilmCraft** (`github.com/storytold/filmcraft`) are the sole specialist/editorial engines, and all Adobe After Effects / Premiere Pro / Media Encoder / `uxp/` support has been removed. For current milestone status, runtime receipts, and remaining gates, see [docs/MASTER-REMAINING-IMPLEMENTATION-ROADMAP.md](docs/MASTER-REMAINING-IMPLEMENTATION-ROADMAP.md) and [BUILD-REPORT.md](BUILD-REPORT.md).
 
 The plan should be driven by the official Architecture Lock and the product’s end-to-end definition of done, not simply by adding more milestone numbers or integrations.
 

@@ -117,14 +117,16 @@ test("a clipping audio master flags AUDIO_CLIPPING", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "motion-studio-clip-"));
   const input = path.join(root, "clipping.mp4");
   // A sine boosted far past full scale clips hard; video is a simple color.
+  // FFmpeg 9 requires uppercase "dB" in volume expressions.
   const args = ["-hide_banner", "-loglevel", "error", "-y",
     "-f", "lavfi", "-i", "color=c=black:s=160x90:r=10:d=2",
     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
-    "-filter_complex", "[1:a]volume=40db[a]", "-map", "0:v", "-map", "[a]",
+    "-filter_complex", "[1:a]volume=40dB[a]", "-map", "0:v", "-map", "[a]",
     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", input];
   const child = spawn("ffmpeg", args, { shell: false, stdio: "ignore" });
   const code = await new Promise(resolve => { child.once("error", () => resolve(-1)); child.once("close", resolve); });
-  if (code !== 0) { await rm(root, { recursive: true, force: true }); t.skip("FFmpeg/libx264 is unavailable on this runner."); return; }
+  if (code === -1) { await rm(root, { recursive: true, force: true }); t.skip("FFmpeg binary is unavailable on this runner."); return; }
+  assert.equal(code, 0, "FFmpeg clipping fixture generation failed with exit code " + code);
   try {
     const result = await analyzeRenderedMedia({ input, media: { hasAudio: true, durationSeconds: 2, width: 160, height: 90 }, options: { ocr: false, freezeDurationSeconds: 10, silenceDurationSeconds: 10, perceptualMaxStaticSeconds: 10 } });
     assert.ok(result.findings.some(item => item.code === "AUDIO_CLIPPING"), "clipping flagged: " + JSON.stringify(result.findings.map(f => f.code)));

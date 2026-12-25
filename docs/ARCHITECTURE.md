@@ -13,14 +13,14 @@ Motion Studio is a provider-neutral production core with host-specific adapters.
 
 ## Engine responsibilities
 - HyperFrames + GSAP: programmatic 2D, typography and graphic scenes.
-- EffectCraft (free default) / After Effects (licensed optional): specialist motion graphics, compositing, effects and VFX.
-- Blender: 3D scenes, simulations and product visualization.
-- Three.js: WebGL and procedural 3D.
-- FilmCraft (free default) / Premiere Pro (licensed optional): editorial timeline, color, sound post and final assembly.
-- FFmpeg: probing, processing, encoding and delivery validation.
+- EffectCraft: specialist motion graphics, compositing, effects and VFX.
+- Blender: 3D scenes, bounded emit-only particles and product visualization.
+- Three.js: WebGL, custom GLSL shaders and procedural 3D.
+- FilmCraft: editorial timeline, color, sound post and final assembly.
+- FFmpeg: probing, processing, encoding, audio stems, overlays, styled subtitles and delivery validation.
 
 ## Delivery sequence
-IR → route scene layers → render → optional EffectCraft/After Effects comps → FilmCraft/Premiere assembly → FFmpeg delivery → independent output inspection.
+IR → route scene layers → render → optional EffectCraft comps → FilmCraft assembly (via FCPXML 1.10) → FFmpeg delivery → independent output inspection.
 
 ## Safety
-Local process execution must use fixed executable paths and argument arrays. Do not edit project binaries directly (`.ecproj`/`.fcproj` are versioned JSON — treat them as derived artifacts; never binary-edit `.aep`/`.prproj`). Local render concurrency defaults to one. Skill evolution is proposal/evaluation/approval based; high-risk changes cannot be auto-promoted.
+Local process execution must use fixed executable paths and argument arrays (`shell: false`). Do not edit project binaries directly (`.ecproj`/`.fcproj` are versioned JSON — treat them as derived artifacts). Local render concurrency defaults to one. Skill evolution is proposal/evaluation/approval based; high-risk changes cannot be auto-promoted.

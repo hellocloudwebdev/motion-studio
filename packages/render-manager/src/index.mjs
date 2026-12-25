@@ -6,7 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileHyperFramesProject } from '../../hyperframes-adapter/src/index.mjs';
 import { parseProbeOutput } from '../../ffmpeg/src/index.mjs';
-import { evaluateRenderEvidence, createRepairPlan, persistQaRecord, runVisualCritic, projectIrSha256, reflowProjectForTarget, auditReflowedLayout, validateProject } from '../../core/src/index.mjs';
+import { evaluateRenderEvidence, createRepairPlan, persistQaRecord, runVisualCritic, projectIrSha256, reflowProjectForTarget, auditReflowedLayout, validateProject, verifyEngineOutputMetadata } from '../../core/src/index.mjs';
+import { assessHostResources } from '../../orchestrator/src/scheduler.mjs';
 import { analyzeRenderedMedia } from './media-analysis.mjs';
 
 const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -109,11 +110,9 @@ export function compilerBlockerWarnings(warnings) {
 }
 
 // M1.2 performance helpers: deterministic scene cache fingerprinting and
-// memory-aware local worker clamping (defaults to 1 worker on low-RAM hosts).
+// memory-aware local worker clamping (delegates to orchestrator scheduler).
 export function maxSafeWorkers({ requestedWorkers = 1, freeBytes = os.freemem(), minFreeMemoryBytes = 2 * 1024 * 1024 * 1024 } = {}) {
-  const requested = Math.max(1, Math.min(4, Number(requestedWorkers) || 1));
-  if (Number.isFinite(freeBytes) && freeBytes < minFreeMemoryBytes) return 1;
-  return requested;
+  return assessHostResources({ requestedWorkers, freeBytes, minFreeMemoryBytes, cpuCount: Number.POSITIVE_INFINITY, totalBytes: Number.POSITIVE_INFINITY }).effectiveWorkers;
 }
 
 export function computeSceneRenderFingerprint({ project, scene, quality = 'draft', fps, allowMissingAssets = true } = {}) {
@@ -148,8 +147,8 @@ export async function renderHyperFramesProject(project, options = {}) {
   const outputRoot = path.resolve(options.outputRoot || path.join(projectRoot, 'renders'));
   const freeBytes = os.freemem();
   const requestedWorkers = Math.max(1, Math.min(4, Number(options.workers || 1)));
-  const workerCount = maxSafeWorkers({ requestedWorkers, freeBytes });
-  const memoryPolicy = { freeBytes, requestedWorkers, effectiveWorkers: workerCount, memoryConstrained: workerCount < requestedWorkers };
+  const memoryPolicy = assessHostResources({ requestedWorkers, freeBytes });
+  const workerCount = memoryPolicy.effectiveWorkers;
   const useCache = options.useCache === true;
   const cacheDir = path.resolve(options.cacheDir || path.join(outputRoot, 'cache', 'scenes'));
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
@@ -370,6 +369,10 @@ export async function renderHyperFramesProject(project, options = {}) {
       signal
     });
   }
+  const metadataCheck = media
+    ? verifyEngineOutputMetadata(media, { width: expectedWidth, height: expectedHeight, fps: project.project.frameRate, durationSeconds: fullDurationSeconds, durationToleranceSeconds: 1 / fps.value + 0.02 })
+    : null;
+  if (metadataCheck) checks.metadataContractPassed = metadataCheck.passed;
   checks.mediaAnalysisPassed = mediaAnalysis.passed;
   const verified = Object.values(checks).every(Boolean) && frameEvidence.every(x => x.decoded);
   const compilerBlockers = compilerBlockerWarnings(compile.warnings);
@@ -394,6 +397,7 @@ export async function renderHyperFramesProject(project, options = {}) {
     ...(renderLabel ? { renderLabel } : {}),
     ...(segments ? { scopedSceneIds: scopedScenes.map(scene => scene.id), segments } : {}),
     media,
+    ...(metadataCheck ? { metadataCheck } : {}),
     checks,
     hyperFramesCheck: { path: checkReportPath, issues: checkReport },
     hyperFramesLint: { output: lint.stdout, exitCode: 0 },

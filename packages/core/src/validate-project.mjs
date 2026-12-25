@@ -4,6 +4,9 @@ const ENGINE_HINTS = new Set(['effectcraft', 'hyperframes', 'blender', 'threejs'
 // overflow, 'stretch' fills exactly (may distort).
 const DELIVERY_FITS = new Set(['contain', 'cover', 'stretch']);
 const LAYER_KINDS = new Set(['text', 'shape', 'image', 'video', '3d', 'camera', 'light', 'effect', 'audio', 'chart', 'particle', 'composite', 'other']);
+const CAMERA_MOVEMENTS = new Set(['static', 'push-in', 'pull-out', 'pan-left', 'pan-right', 'zoom', 'orbit']);
+const STEM_KINDS = new Set(['narration', 'music', 'sfx', 'ambience', 'music-and-sfx', 'mix']);
+const AUDIO_CODECS = new Set(['aac', 'libmp3lame', 'libopus', 'pcm_s16le']);
 // project.id and scene.id name filesystem workspaces and render artifacts, so
 // they are held to the same charset the adapters' safeId sanitization keeps
 // (1-80 characters of [a-zA-Z0-9_-]); anything else could traverse paths.
@@ -57,20 +60,12 @@ export function validateProject(project) {
       if (!Number.isInteger(sceneStart) || sceneStart < 0) issues.push(issue('INVALID_SCENE_START', `${sp}.startFrame`, 'startFrame must be a non-negative integer.'));
       else if (Number.isInteger(scene.durationFrames) && Number.isInteger(p?.totalDurationFrames) && sceneStart + scene.durationFrames > p.totalDurationFrames) issues.push(issue('SCENE_EXCEEDS_PROJECT_DURATION', sp, 'Scene end frame exceeds totalDurationFrames.'));
       if (Number.isInteger(scene.durationFrames)) implicitSceneStart = Math.max(implicitSceneStart, sceneStart + scene.durationFrames);
+      if (scene.camera !== undefined) {
+        if (!scene.camera || typeof scene.camera !== 'object' || Array.isArray(scene.camera)) issues.push(issue('INVALID_SCENE_CAMERA', `${sp}.camera`, 'scene.camera must be an object when provided.'));
+        else if (scene.camera.movement !== undefined && !CAMERA_MOVEMENTS.has(scene.camera.movement)) issues.push(issue('INVALID_CAMERA_MOVEMENT', `${sp}.camera.movement`, `Unsupported camera movement: ${String(scene.camera.movement)}.`));
+      }
       if (!Array.isArray(scene.layers)) issues.push(issue('LAYERS_REQUIRED', `${sp}.layers`, 'Scene layers must be an array.'));
-      else scene.layers.forEach((layer, li) => {
-        const lp = `${sp}.layers[${li}]`;
-        if (!layer || typeof layer !== 'object') { issues.push(issue('INVALID_LAYER', lp, 'Layer must be an object.')); return; }
-        if (typeof layer.id !== 'string' || !layer.id.trim()) issues.push(issue('REQUIRED_FIELD', `${lp}.id`, 'Layer id must be a non-empty string.'));
-        else { if (layerIds.has(layer.id)) issues.push(issue('DUPLICATE_LAYER_ID', `${lp}.id`, `Duplicate layer id: ${layer.id}.`)); layerIds.add(layer.id); }
-        if (!LAYER_KINDS.has(layer.kind)) issues.push(issue('UNKNOWN_LAYER_KIND', `${lp}.kind`, `Unsupported layer kind: ${String(layer.kind)}.`));
-        if (layer.engineHint && !ENGINE_HINTS.has(layer.engineHint)) issues.push(issue('UNKNOWN_ENGINE_HINT', `${lp}.engineHint`, `Unsupported engine hint: ${layer.engineHint}.`));
-        if (layer.startFrame !== undefined && (!Number.isInteger(layer.startFrame) || layer.startFrame < 0)) issues.push(issue('INVALID_LAYER_START', `${lp}.startFrame`, 'startFrame must be a non-negative integer.'));
-        if (layer.durationFrames !== undefined && (!Number.isInteger(layer.durationFrames) || layer.durationFrames <= 0)) issues.push(issue('INVALID_LAYER_DURATION', `${lp}.durationFrames`, 'durationFrames must be a positive integer.'));
-        const layerStart = layer.startFrame ?? 0, layerDuration = layer.durationFrames ?? scene.durationFrames;
-        if (Number.isInteger(layerStart) && layerStart >= 0 && Number.isInteger(layerDuration) && Number.isInteger(scene.durationFrames) && layerStart + layerDuration > scene.durationFrames) issues.push(issue('LAYER_EXCEEDS_SCENE_DURATION', lp, 'Layer end frame exceeds its scene duration.'));
-        if (layer.kind === 'text' && (!layer.typography || typeof layer.typography.family !== 'string' || !layer.typography.family.trim() || !(Number(layer.typography.sizePx) > 0))) issues.push(issue('TEXT_TYPOGRAPHY_INCOMPLETE', `${lp}.typography`, 'Text layers need a font family and positive sizePx.', 'warning'));
-      });
+      else scene.layers.forEach((layer, li) => validateLayer(layer, `${sp}.layers[${li}]`, scene.durationFrames, layerIds, issues));
       if (scene.audioCues !== undefined && !Array.isArray(scene.audioCues)) issues.push(issue('INVALID_AUDIO_CUES', `${sp}.audioCues`, 'audioCues must be an array.'));
       else for (const [ai, cue] of (scene.audioCues || []).entries()) validateAudioCue(cue, `${sp}.audioCues[${ai}]`, issues, scene.durationFrames, project.assets || []);
     });
@@ -104,9 +99,56 @@ export function validateProject(project) {
       if (target?.audioSampleRate !== undefined && ![44100, 48000, 96000].includes(target.audioSampleRate)) issues.push(issue('INVALID_AUDIO_SAMPLE_RATE', `${tp}.audioSampleRate`, 'audioSampleRate must be 44100, 48000, or 96000.'));
     });
     if (project.delivery.primaryTargetId !== undefined && !targetIds.has(project.delivery.primaryTargetId)) issues.push(issue('INVALID_PRIMARY_TARGET_ID', '$.delivery.primaryTargetId', 'primaryTargetId must reference a declared delivery target id.'));
+    if (project.delivery.subtitles !== undefined) {
+      const sub = project.delivery.subtitles;
+      if (!sub || typeof sub !== 'object' || Array.isArray(sub)) issues.push(issue('INVALID_DELIVERY_SUBTITLES', '$.delivery.subtitles', 'delivery.subtitles must be an object when provided.'));
+      else {
+        if (sub.language !== undefined && sub.language !== null && (typeof sub.language !== 'string' || !/^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(sub.language))) issues.push(issue('INVALID_SUBTITLE_LANGUAGE', '$.delivery.subtitles.language', 'subtitles.language must be a valid BCP-47 tag.'));
+        if (sub.burnSubtitles !== undefined && typeof sub.burnSubtitles !== 'boolean') issues.push(issue('INVALID_SUBTITLE_BURN', '$.delivery.subtitles.burnSubtitles', 'subtitles.burnSubtitles must be boolean.'));
+        if (sub.style !== undefined && sub.style !== null && (typeof sub.style !== 'object' || Array.isArray(sub.style))) issues.push(issue('INVALID_SUBTITLE_STYLE', '$.delivery.subtitles.style', 'subtitles.style must be an object.'));
+      }
+    }
+    if (project.delivery.exportStems !== undefined) {
+      const stems = project.delivery.exportStems;
+      if (typeof stems !== 'boolean' && (!stems || typeof stems !== 'object' || Array.isArray(stems))) issues.push(issue('INVALID_EXPORT_STEMS', '$.delivery.exportStems', 'delivery.exportStems must be boolean or an options object.'));
+      else if (stems && typeof stems === 'object') {
+        if (stems.enabled !== undefined && typeof stems.enabled !== 'boolean') issues.push(issue('INVALID_EXPORT_STEMS', '$.delivery.exportStems.enabled', 'exportStems.enabled must be boolean.'));
+        if (stems.kinds !== undefined && (!Array.isArray(stems.kinds) || stems.kinds.some(k => !STEM_KINDS.has(k)))) issues.push(issue('INVALID_STEM_KIND', '$.delivery.exportStems.kinds', 'exportStems.kinds must contain supported stem names only.'));
+        if (stems.audioCodec !== undefined && !AUDIO_CODECS.has(stems.audioCodec)) issues.push(issue('INVALID_STEM_CODEC', '$.delivery.exportStems.audioCodec', 'exportStems.audioCodec is not in the allowlist.'));
+        if (stems.audioSampleRate !== undefined && ![44100, 48000, 96000].includes(stems.audioSampleRate)) issues.push(issue('INVALID_AUDIO_SAMPLE_RATE', '$.delivery.exportStems.audioSampleRate', 'audioSampleRate must be 44100, 48000, or 96000.'));
+      }
+    }
   }
   const errors = issues.filter(x => x.severity === 'error');
   return { valid: errors.length === 0, issues, summary: { errors: errors.length, warnings: issues.length - errors.length } };
+}
+
+function validateLayer(layer, lp, parentDurationFrames, layerIds, issues) {
+  if (!layer || typeof layer !== 'object' || Array.isArray(layer)) { issues.push(issue('INVALID_LAYER', lp, 'Layer must be an object.')); return; }
+  if (typeof layer.id !== 'string' || !layer.id.trim()) issues.push(issue('REQUIRED_FIELD', `${lp}.id`, 'Layer id must be a non-empty string.'));
+  else { if (layerIds.has(layer.id)) issues.push(issue('DUPLICATE_LAYER_ID', `${lp}.id`, `Duplicate layer id: ${layer.id}.`)); layerIds.add(layer.id); }
+  if (!LAYER_KINDS.has(layer.kind)) issues.push(issue('UNKNOWN_LAYER_KIND', `${lp}.kind`, `Unsupported layer kind: ${String(layer.kind)}.`));
+  if (layer.engineHint && !ENGINE_HINTS.has(layer.engineHint)) issues.push(issue('UNKNOWN_ENGINE_HINT', `${lp}.engineHint`, `Unsupported engine hint: ${layer.engineHint}.`));
+  if (layer.startFrame !== undefined && (!Number.isInteger(layer.startFrame) || layer.startFrame < 0)) issues.push(issue('INVALID_LAYER_START', `${lp}.startFrame`, 'startFrame must be a non-negative integer.'));
+  if (layer.durationFrames !== undefined && (!Number.isInteger(layer.durationFrames) || layer.durationFrames <= 0)) issues.push(issue('INVALID_LAYER_DURATION', `${lp}.durationFrames`, 'durationFrames must be a positive integer.'));
+  const layerStart = layer.startFrame ?? 0, layerDuration = layer.durationFrames ?? parentDurationFrames;
+  if (Number.isInteger(layerStart) && layerStart >= 0 && Number.isInteger(layerDuration) && Number.isInteger(parentDurationFrames) && layerStart + layerDuration > parentDurationFrames) issues.push(issue('LAYER_EXCEEDS_SCENE_DURATION', lp, 'Layer end frame exceeds its containing duration.'));
+  if (layer.kind === 'text' && (!layer.typography || typeof layer.typography.family !== 'string' || !layer.typography.family.trim() || !(Number(layer.typography.sizePx) > 0))) issues.push(issue('TEXT_TYPOGRAPHY_INCOMPLETE', `${lp}.typography`, 'Text layers need a font family and positive sizePx.', 'warning'));
+  if (layer.motion?.keyframes !== undefined) {
+    if (!Array.isArray(layer.motion.keyframes)) issues.push(issue('INVALID_MOTION_KEYFRAMES', `${lp}.motion.keyframes`, 'motion.keyframes must be an array.'));
+    else layer.motion.keyframes.forEach((kf, ki) => {
+      const kp = `${lp}.motion.keyframes[${ki}]`;
+      if (!kf || typeof kf !== 'object' || Array.isArray(kf) || !Number.isInteger(kf.frame) || kf.frame < 0) issues.push(issue('INVALID_KEYFRAME_FRAME', kp, 'Keyframe requires a non-negative integer frame.'));
+      else if (Number.isInteger(layerDuration) && kf.frame > layerDuration) issues.push(issue('KEYFRAME_OUT_OF_RANGE', `${kp}.frame`, `Keyframe frame ${kf.frame} exceeds layer duration (${layerDuration}).`));
+      for (const prop of ['x', 'y', 'scale', 'rotation', 'opacity']) {
+        if (kf?.[prop] !== undefined && !Number.isFinite(Number(kf[prop]))) issues.push(issue('INVALID_KEYFRAME_VALUE', `${kp}.${prop}`, `Keyframe ${prop} must be numeric.`));
+      }
+    });
+  }
+  if (layer.kind === 'composite' && layer.children !== undefined) {
+    if (!Array.isArray(layer.children)) issues.push(issue('INVALID_COMPOSITE_CHILDREN', `${lp}.children`, 'composite layer children must be an array.'));
+    else layer.children.forEach((child, ci) => validateLayer(child, `${lp}.children[${ci}]`, Number.isInteger(layerDuration) ? layerDuration : parentDurationFrames, layerIds, issues));
+  }
 }
 
 function validateAudioCue(cue, at, issues, durationFrames, assets) {

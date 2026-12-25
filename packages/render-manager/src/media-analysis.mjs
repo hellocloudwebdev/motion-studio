@@ -192,10 +192,21 @@ export async function analyzeRenderedMedia({ input, media, frameEvidence = [], o
     const clipping = await runAudioFilter(input, "astats=measure_perchannel=none:measure_overall=Peak_level+Flat_factor:reset=0", signal);
     if (clipping.code === 0) {
       const flatFactor = Number((clipping.stderr.match(/Flat factor:\s*([\d.]+)/) || [])[1]);
-      const peak = Number((clipping.stderr.match(/Peak level:\s*([\d.]+)/) || [])[1]);
+      const peakDbMatch = clipping.stderr.match(/Peak level dB:\s*(-?[\d.]+)/);
+      const peakDb = peakDbMatch ? Number(peakDbMatch[1]) : NaN;
       const flatThreshold = Number(options.clippingFlatFactor ?? 5);
-      if (Number.isFinite(flatFactor) && flatFactor >= flatThreshold) findings.push({ code: "AUDIO_CLIPPING", severity: "medium", value: flatFactor, threshold: flatThreshold, message: "Audio shows sustained clipping (flat factor above threshold); re-render with headroom or lower the mix." });
-      else if (Number.isFinite(peak) && peak >= 0.999) findings.push({ code: "AUDIO_PEAK_AT_MAX", severity: "low", value: peak, message: "Audio peaks at full scale; check for intersample clipping on the delivery encode." });
+      const flatClipped = Number.isFinite(flatFactor) && flatFactor >= flatThreshold;
+      const overFullScale = Number.isFinite(peakDb) && peakDb > 0;
+      if (flatClipped || overFullScale) {
+        findings.push({
+          code: "AUDIO_CLIPPING", severity: "medium",
+          value: flatClipped ? flatFactor : peakDb,
+          threshold: flatClipped ? flatThreshold : 0,
+          message: "Audio shows clipping (flat factor above threshold or peak above 0 dBFS); re-render with headroom or lower the mix."
+        });
+      } else if (Number.isFinite(peakDb) && peakDb >= -0.05) {
+        findings.push({ code: "AUDIO_PEAK_AT_MAX", severity: "low", value: peakDb, message: "Audio peaks at full scale (0 dBFS); check for intersample clipping on the delivery encode." });
+      }
     }
     // A/V sync depth: the audio stream must not run measurably longer or
     // shorter than the video stream for the same file.

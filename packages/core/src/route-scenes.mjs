@@ -19,6 +19,16 @@ function inferEngine(layer) {
   return 'hyperframes';
 }
 
+function collectLayerRoutes(layer, out = []) {
+  if (!layer || typeof layer !== 'object') return out;
+  if (layer.kind === 'composite' && Array.isArray(layer.children) && layer.children.length > 0 && (!layer.engineHint || layer.engineHint === 'auto')) {
+    for (const child of layer.children) collectLayerRoutes(child, out);
+    return out;
+  }
+  out.push({ engine: inferEngine(layer), layer });
+  return out;
+}
+
 export function routeScenes(project, options = {}) {
   const availableEngines = new Set(options.availableEngines || Object.keys(DEFAULT_CAPABILITIES));
   const resourcePolicy = { maxWorkers: 1, draftPreview: true, ...options.resourcePolicy };
@@ -29,13 +39,14 @@ export function routeScenes(project, options = {}) {
   for (const scene of project.scenes || []) {
     const grouped = new Map();
     for (const layer of scene.layers || []) {
-      const engine = inferEngine(layer);
-      const supported = DEFAULT_CAPABILITIES[engine] || [];
-      const missingCapabilities = (layer.requiredCapabilities || []).filter(cap => !supported.includes(cap));
-      if (!availableEngines.has(engine)) issues.push({ code: 'ENGINE_UNAVAILABLE', severity: 'error', sceneId: scene.id, layerId: layer.id, engine, message: `${engine} is required by layer ${layer.id}, but is not available in this runtime.` });
-      if (missingCapabilities.length) issues.push({ code: 'CAPABILITY_UNMAPPED', severity: 'warning', sceneId: scene.id, layerId: layer.id, engine, missingCapabilities, message: `Engine capability map does not yet describe: ${missingCapabilities.join(', ')}.` });
-      if (!grouped.has(engine)) grouped.set(engine, []);
-      grouped.get(engine).push(layer.id);
+      for (const { engine, layer: targetLayer } of collectLayerRoutes(layer)) {
+        const supported = DEFAULT_CAPABILITIES[engine] || [];
+        const missingCapabilities = (targetLayer.requiredCapabilities || []).filter(cap => !supported.includes(cap));
+        if (!availableEngines.has(engine)) issues.push({ code: 'ENGINE_UNAVAILABLE', severity: 'error', sceneId: scene.id, layerId: targetLayer.id, engine, message: `${engine} is required by layer ${targetLayer.id}, but is not available in this runtime.` });
+        if (missingCapabilities.length) issues.push({ code: 'CAPABILITY_UNMAPPED', severity: 'warning', sceneId: scene.id, layerId: targetLayer.id, engine, missingCapabilities, message: `Engine capability map does not yet describe: ${missingCapabilities.join(', ')}.` });
+        if (!grouped.has(engine)) grouped.set(engine, []);
+        grouped.get(engine).push(targetLayer.id);
+      }
     }
     const tasks = [...grouped.entries()].map(([engine, layerIds], index) => ({
       taskId: `${scene.id}:${engine}`, engine, layerIds, sequence: index,

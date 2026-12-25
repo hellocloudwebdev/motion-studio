@@ -525,11 +525,12 @@ export async function renderMixedProject(project, options = {}) {
   };
   const verified = Object.values(checks).every(Boolean);
   const compilerBlockers = compilerBlockerWarnings(compileWarnings);
+  const usedEngines = [...new Set(sceneReceipts.map(receipt => receipt.engine).filter(Boolean))].sort();
   const manifest = {
     projectId: project.project.id,
     projectRevision: project.project.revision || 1,
     projectIrSha256: projectIrSha256(project),
-    engine: 'mixed-hyperframes-blender',
+    engine: usedEngines.length ? 'mixed-' + usedEngines.join('-') : 'mixed',
     output: master,
     bytes: assembly.bytes,
     quality,
