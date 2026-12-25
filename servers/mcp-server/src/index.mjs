@@ -7,11 +7,21 @@ import path from 'node:path';
 import { validateProject, routeScenes, runProjectQA, calculateTypeScale } from '../../../packages/core/src/index.mjs';
 import { buildExecutionGraph, validateExecutionGraph } from '../../../packages/orchestrator/src/index.mjs';
 import { evaluateHostReadiness, authorizeProductionStage } from '../../../packages/orchestrator/src/host-readiness.mjs';
+import { createSecretStore } from '../../../packages/orchestrator/src/secret-store.mjs';
+import { generateProjectNarration } from '../../../packages/speech-adapter/src/narration.mjs';
 import { renderHyperFramesProject } from '../../../packages/render-manager/src/index.mjs';
-import { buildDeliveryPackage, compareDeliveryPackages } from '../../../packages/delivery-manager/src/index.mjs';
+import { renderMixedProject } from '../../../packages/render-manager/src/mixed-render.mjs';
+import { buildDeliveryPackage, compareDeliveryPackages, discoverEngineProjects } from '../../../packages/delivery-manager/src/index.mjs';
 import { audioInputsFromProject } from '../../../packages/delivery-manager/src/audio-inputs.mjs';
 import { renderBlenderScene } from '../../../packages/blender-adapter/src/index.mjs';
 import { renderThreeJsScene } from '../../../packages/threejs-adapter/src/index.mjs';
+import { renderEffectCraftScene, listEffectCatalog } from '../../../packages/effectcraft-adapter/src/index.mjs';
+import { runRepairLoop } from '../../../packages/repair-executor/src/index.mjs';
+import { generateVideoClip, generateSfx, generateMusicBed, generateGradientImage } from '../../../packages/asset-providers/src/index.mjs';
+import { analyzeReferenceVideo } from '../../../packages/creative-pipeline/src/reference-analyzer.mjs';
+import { buildDesignComponent, COMPONENT_LIBRARY } from '../../../packages/hyperframes-adapter/src/components.mjs';
+import { captureProductionLearning } from '../../../packages/learning/src/index.mjs';
+import { listTemplates, getTemplate } from '../../../packages/template-registry/src/index.mjs';
 import { scanAssetDirectory, verifyAssetRegistry, approveAssetRights, attachAssetRegistry, probeAsset } from '../../../packages/asset-registry/src/index.mjs';
 import { generateMediaDerivatives } from '../../../packages/media-derivatives/src/index.mjs';
 import { createEditorialAssembly, validateEditorialAssembly } from '../../../packages/editorial-assembly/src/index.mjs';
@@ -174,15 +184,139 @@ server.tool('video.render_threejs_scene', 'Render an explicitly authored Three.j
   return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: !result.verified };
 });
 server.tool('video.package_delivery', 'Create and independently verify delivery variants for a rendered local project.', {
-  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), quality: z.enum(['draft', 'standard', 'high']).default('draft')
-}, async ({ projectId, quality }) => {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), quality: z.enum(['draft', 'standard', 'high']).default('draft'),
+  exportStems: z.boolean().optional(), burnSubtitles: z.boolean().optional(),
+  subtitleLanguage: z.string().optional(), colorGrade: z.record(z.string(), z.unknown()).optional(),
+  includeEngineProjects: z.boolean().default(true)
+}, async ({ projectId, quality, exportStems, burnSubtitles, subtitleLanguage, colorGrade, includeEngineProjects }) => {
   const paths = projectPaths(projectId), project = JSON.parse(await readFile(paths.source, 'utf8'));
   const renderFile = path.join(paths.renders, (project.project.id || projectId) + '-' + quality + '.mp4');
   let renderManifest = null;
   try { renderManifest = JSON.parse(await readFile(renderFile + '.render.json', 'utf8')); } catch {}
-  const receipt = await buildDeliveryPackage({ project, projectFile: paths.source, sourceVideo: renderFile, projectRoot: paths.root, outputRoot: paths.delivery, renderManifest, editorialAssembly: createEditorialAssembly(project), operationHistory: project.qa?.repairHistory || [], audioInputs: await audioInputsFromProject(project, paths.source) });
+  const subtitleOptions = {
+    ...(burnSubtitles !== undefined ? { burnSubtitles } : {}),
+    ...(subtitleLanguage !== undefined ? { language: subtitleLanguage } : {})
+  };
+  const receipt = await buildDeliveryPackage({
+    project, projectFile: paths.source, sourceVideo: renderFile, projectRoot: paths.root, outputRoot: paths.delivery,
+    renderManifest, editorialAssembly: createEditorialAssembly(project), operationHistory: project.qa?.repairHistory || [],
+    audioInputs: await audioInputsFromProject(project, paths.source), exportStems, colorGrade,
+    subtitleOptions, engineProjects: includeEngineProjects ? await discoverEngineProjects({ projectRoot: paths.root }) : []
+  });
   return { content: [{ type: 'text', text: JSON.stringify(receipt, null, 2) }], isError: !receipt.acceptance.passed };
 });
+server.tool('video.render_mixed', 'Render a multi-engine Canonical Video IR project (HyperFrames, Blender, Three.js, EffectCraft, single-scene alpha composites) and assemble a verified master.', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), quality: z.enum(['draft', 'standard', 'high']).default('draft'),
+  threads: z.number().int().min(1).max(8).default(2), allowGaps: z.boolean().default(false)
+}, async ({ projectId, quality, threads, allowGaps }) => {
+  const paths = projectPaths(projectId), project = JSON.parse(await readFile(paths.source, 'utf8'));
+  const manifest = await renderMixedProject(project, { projectRoot: paths.root, outputRoot: paths.renders, quality, threads, allowGaps, audioInputs: await audioInputsFromProject(project, paths.source), throwOnQaFailure: false });
+  return { content: [{ type: 'text', text: JSON.stringify(manifest, null, 2) }], isError: !manifest.verified };
+});
+server.tool('video.render_effectcraft_scene', 'Build and render an EffectCraft scene from stored Canonical Video IR with independent FFprobe verification.', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), sceneId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), quality: z.enum(['draft', 'standard', 'high']).default('draft')
+}, async ({ projectId, sceneId, quality }) => {
+  const paths = projectPaths(projectId), project = JSON.parse(await readFile(paths.source, 'utf8'));
+  const receipt = await renderEffectCraftScene(project, sceneId, { projectRoot: paths.root, outputRoot: paths.renders, quality });
+  return { content: [{ type: 'text', text: JSON.stringify(receipt, null, 2) }], isError: !receipt.verified };
+});
+server.tool('video.list_effectcraft_effects', 'Dynamically query the installed effectcraft-cli effect catalog.', {}, async () => ({
+  content: [{ type: 'text', text: JSON.stringify(await listEffectCatalog(), null, 2) }]
+}));
+server.tool('video.run_repair_loop', 'Run the bounded defect-to-patch-to-rerender repair loop on a stored project.', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), quality: z.enum(['draft', 'standard', 'high']).default('draft'),
+  maxCycles: z.number().int().min(1).max(3).default(2), dryRun: z.boolean().default(false)
+}, async ({ projectId, quality, maxCycles, dryRun }) => {
+  const paths = projectPaths(projectId);
+  const result = await runRepairLoop({ projectFile: paths.source, projectRoot: paths.root, quality, maxCyclesOverride: maxCycles, dryRun });
+  return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: result.exitCode !== 0 };
+});
+server.tool('video.generate_narration', 'Generate narration audio assets, cues, and captions from a stored project. Defaults to Fish Audio direct API (https://api.fish.audio); supports custom baseUrl, api or mcp transport, and env/secretStore-only api-key, bearer, or local-only none auth (never pass secrets in tool arguments).', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
+  provider: z.enum(['fish-audio', 'local']).default('fish-audio'),
+  transport: z.enum(['api', 'mcp']).optional(),
+  baseUrl: z.string().min(1).max(500).optional(),
+  mcpUrl: z.string().min(1).max(500).optional(),
+  mcpTool: z.string().min(1).max(100).optional(),
+  authMode: z.enum(['auto', 'api-key', 'bearer', 'none']).optional(),
+  model: z.string().min(1).max(120).optional(),
+  voiceId: z.string().min(1).max(120).optional(),
+  speed: z.number().min(0.5).max(2).optional(),
+  locale: z.string().min(2).max(32).optional(),
+  pronunciation: z.array(z.string()).optional(),
+  gain: z.number().min(0).max(4).default(1),
+  timeoutMs: z.number().int().min(1000).max(300000).default(120000)
+}, async ({ projectId, provider, transport, baseUrl, mcpUrl, mcpTool, authMode, model, voiceId, speed, locale, pronunciation, gain, timeoutMs }) => {
+  const paths = projectPaths(projectId), project = JSON.parse(await readFile(paths.source, 'utf8'));
+  const needsSecretStore = provider === 'fish-audio' && String(authMode ?? process.env.FISH_AUDIO_AUTH_MODE ?? 'auto').trim().toLowerCase() !== 'none' && !process.env.FISH_AUDIO_API_KEY && !process.env.FISH_API_KEY && !process.env.FISH_AUDIO_AUTH_TOKEN;
+  const secretStore = needsSecretStore ? createSecretStore() : null;
+  const generated = await generateProjectNarration(project, {
+    projectRoot: paths.root, speechProvider: provider, transport, baseUrl, mcpUrl, mcpTool, authMode,
+    model, voiceId, speed, locale, pronunciation, gain, timeoutMs, env: process.env, secretStore
+  });
+  const validation = validateProject(generated.project);
+  if (!validation.valid) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ validation }, null, 2) }] };
+  await writeFile(paths.source, JSON.stringify(generated.project, null, 2) + '\n');
+  const { project: _updated, ...summary } = generated;
+  return { content: [{ type: 'text', text: JSON.stringify({ ...summary, projectFile: paths.source, projectId, validation }, null, 2) }] };
+});
+server.tool('video.generate_video_clip', 'Generate a local deterministic motion-gradient video clip (FFprobe-verified, rightsStatus: generated).', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), outputName: z.string().min(1).max(100),
+  width: z.number().int().min(160).max(3840).default(1280), height: z.number().int().min(160).max(3840).default(720),
+  durationFrames: z.number().int().min(1).max(3600).default(90), fps: z.number().positive().max(60).default(30),
+  palette: z.array(z.string()).min(2).max(8).optional(), seed: z.number().int().min(0).optional()
+}, async ({ projectId, outputName, width, height, durationFrames, fps, palette, seed }) => {
+  const paths = projectPaths(projectId);
+  const receipt = await generateVideoClip({ projectRoot: paths.root, outputPath: path.join(paths.root, 'assets', path.basename(outputName)), width, height, durationFrames, fps: rationalFrameRate(fps), palette, seed });
+  return { content: [{ type: 'text', text: JSON.stringify(receipt, null, 2) }] };
+});
+server.tool('video.generate_sfx', 'Synthesize a local deterministic SFX WAV asset.', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), kind: z.enum(['whoosh', 'shimmer', 'pop', 'riser', 'impact', 'thud']),
+  outputName: z.string().min(1).max(100), durationSeconds: z.number().positive().max(10).optional()
+}, async ({ projectId, kind, outputName, durationSeconds }) => {
+  const paths = projectPaths(projectId);
+  return { content: [{ type: 'text', text: JSON.stringify(await generateSfx({ kind, durationSeconds, projectRoot: paths.root, outputPath: path.join(paths.root, 'assets', path.basename(outputName)) }), null, 2) }] };
+});
+server.tool('video.generate_music_bed', 'Synthesize a local deterministic music bed WAV asset.', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), outputName: z.string().min(1).max(100),
+  durationSeconds: z.number().positive().max(300), key: z.string().default('C'), bpm: z.number().int().min(40).max(220).default(100), mood: z.enum(['uplift', 'calm', 'warm', 'tense']).default('calm')
+}, async ({ projectId, outputName, durationSeconds, key, bpm, mood }) => {
+  const paths = projectPaths(projectId);
+  return { content: [{ type: 'text', text: JSON.stringify(await generateMusicBed({ durationSeconds, key, bpm, mood, projectRoot: paths.root, outputPath: path.join(paths.root, 'assets', path.basename(outputName)) }), null, 2) }] };
+});
+server.tool('video.generate_gradient_image', 'Synthesize a local deterministic gradient PNG image.', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), outputName: z.string().min(1).max(100),
+  width: z.number().int().min(1).max(8192).default(1920), height: z.number().int().min(1).max(8192).default(1080),
+  palette: z.array(z.string()).min(2).max(8).optional(), seed: z.number().int().min(0).optional()
+}, async ({ projectId, outputName, width, height, palette, seed }) => {
+  const paths = projectPaths(projectId);
+  return { content: [{ type: 'text', text: JSON.stringify(await generateGradientImage({ width, height, palette, seed, projectRoot: paths.root, outputPath: path.join(paths.root, 'assets', path.basename(outputName)) }), null, 2) }] };
+});
+server.tool('video.analyze_reference_video', 'Probe a reference video for pacing, shot cuts, aspect ratio, and visual brightness/contrast (untrusted metadata ignored).', {
+  videoPath: z.string().min(1), sourceRoot: z.string().optional(), sceneThreshold: z.number().min(0.1).max(0.95).default(0.35)
+}, async ({ videoPath, sourceRoot, sceneThreshold }) => ({
+  content: [{ type: 'text', text: JSON.stringify(await analyzeReferenceVideo(videoPath, { sourceRoot, sceneThreshold }), null, 2) }]
+}));
+server.tool('video.build_design_component', 'Generate a parameterized composite IR design component (title-card, lower-third, cta-banner, stat-callout, quote-card).', {
+  component: z.enum(['title-card', 'lower-third', 'cta-banner', 'stat-callout', 'quote-card']), props: z.record(z.string(), z.unknown())
+}, async ({ component, props }) => ({
+  content: [{ type: 'text', text: JSON.stringify(buildDesignComponent(component, props), null, 2) }]
+}));
+server.tool('video.capture_learning', 'Capture strictly separated project memory, user preferences, and reusable pattern candidates from a completed project.', {
+  project: projectSchema
+}, async ({ project }) => ({
+  content: [{ type: 'text', text: JSON.stringify(captureProductionLearning(project), null, 2) }]
+}));
+server.tool('video.list_templates', 'List templates in a versioned Motion Studio template registry.', {
+  registryPath: z.string().min(1), status: z.enum(['draft', 'approved', 'retired']).optional()
+}, async ({ registryPath, status }) => ({
+  content: [{ type: 'text', text: JSON.stringify(await listTemplates({ registryPath, status }), null, 2) }]
+}));
+server.tool('video.get_template', 'Resolve one template from a versioned registry with compatibility verification.', {
+  registryPath: z.string().min(1), name: z.string().min(1), version: z.string().optional(), runningVersion: z.string().default('1.0.0')
+}, async ({ registryPath, name, version, runningVersion }) => ({
+  content: [{ type: 'text', text: JSON.stringify(await getTemplate({ registryPath, name, version, runningVersion }), null, 2) }]
+}));
 server.tool('video.compare_delivery_packages', 'Verify integrity of two delivery packages and compare deterministic artifacts and variant metadata for reproducibility.', {
   packageDirA: z.string().min(1), packageDirB: z.string().min(1)
 }, async ({ packageDirA, packageDirB }) => {

@@ -214,3 +214,41 @@ export function formatSubtitleForceStyle(style) {
   }
   return parts.length ? parts.join(',') : null;
 }
+
+// M1.3 FFmpeg visual finishing / color grading filter builder. Strict numeric
+// ranges and LUT extension allowlist prevent filtergraph injection.
+const SAFE_LUT_EXTENSIONS = new Set(['.cube', '.3dl']);
+
+export function buildColorGradeFilter(colorGrade) {
+  if (colorGrade === undefined || colorGrade === null) return null;
+  if (typeof colorGrade !== 'object' || Array.isArray(colorGrade)) {
+    throw new Error('colorGrade must be a plain object.');
+  }
+  const filters = [];
+  const eqParts = [];
+  for (const [key, min, max] of [
+    ['brightness', -1, 1],
+    ['contrast', 0.1, 4],
+    ['saturation', 0, 4],
+    ['gamma', 0.1, 10]
+  ]) {
+    if (colorGrade[key] === undefined) continue;
+    const val = Number(colorGrade[key]);
+    if (!Number.isFinite(val) || val < min || val > max) {
+      throw new Error('colorGrade.' + key + ' must be a finite number between ' + min + ' and ' + max + '.');
+    }
+    eqParts.push(key + '=' + val.toFixed(3));
+  }
+  if (eqParts.length) filters.push('eq=' + eqParts.join(':'));
+  if (colorGrade.lutPath !== undefined && colorGrade.lutPath !== null && colorGrade.lutPath !== '') {
+    const raw = String(colorGrade.lutPath);
+    if (raw.includes('\0') || /[\n\r\u2028\u2029]/.test(raw)) throw new Error('colorGrade.lutPath contains unsafe control characters.');
+    const ext = raw.slice(raw.lastIndexOf('.')).toLowerCase();
+    if (!SAFE_LUT_EXTENSIONS.has(ext)) throw new Error('colorGrade.lutPath must be a .cube or .3dl LUT file.');
+    const escaped = raw.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+    filters.push("lut3d='" + escaped + "'");
+  }
+  if (colorGrade.sharpen === true) filters.push('unsharp=5:5:0.8:5:5:0.0');
+  if (colorGrade.vignette === true) filters.push('vignette=PI/5');
+  return filters.length ? filters.join(',') : null;
+}

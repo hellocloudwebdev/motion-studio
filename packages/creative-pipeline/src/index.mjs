@@ -1,4 +1,5 @@
 import { validateProject, checkFontAvailability } from '../../core/src/index.mjs';
+export { analyzeReferenceVideo, classifyPacing } from './reference-analyzer.mjs';
 
 const DEFAULTS = Object.freeze({ width: 1920, height: 1080, fpsNumerator: 30, fpsDenominator: 1, durationSeconds: 45, language: 'English', audience: 'General audience', platform: 'general' });
 const HEX = /^#[\da-f]{6}$/i;
@@ -51,7 +52,8 @@ export function normalizeIntake(input) {
       durationSeconds, language: typeof options.language === 'string' && options.language.trim() ? options.language.trim() : DEFAULTS.language,
       platform: typeof options.platform === 'string' && options.platform.trim() ? options.platform.trim() : DEFAULTS.platform,
       aspectRatio, frameRate: { numerator: fpsNumerator, denominator: fpsDenominator }, canvas: { width, height },
-      brand: options.brand && typeof options.brand === 'object' && !Array.isArray(options.brand) ? options.brand : null, references, suppliedAssets
+      brand: options.brand && typeof options.brand === 'object' && !Array.isArray(options.brand) ? options.brand : null, references, suppliedAssets,
+      ...(options.referenceInsights && typeof options.referenceInsights === 'object' && !Array.isArray(options.referenceInsights) ? { referenceInsights: options.referenceInsights } : {})
     },
     assumptions: [
       ...(!options.audience ? ['Audience defaults to general audience.'] : []),

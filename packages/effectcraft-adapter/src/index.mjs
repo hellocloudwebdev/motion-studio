@@ -143,6 +143,8 @@ function presetKeyframes(preset, target, layer, fps) {
 // like After Effects expressions) and run inside EffectCraft's own engine
 // sandbox; Motion Studio only forwards them verbatim and records them in the
 // receipt. Paths are restricted to the transform namespace.
+const ALLOWED_EXPRESSION_PREFIXES = ['transform/', 'effects/#', 'color/', 'geometry/', 'opacity'];
+
 function expressionStepsFor(expressions, layerName, issues, sceneId) {
   const steps = [];
   if (!Array.isArray(expressions)) return steps;
@@ -153,13 +155,37 @@ function expressionStepsFor(expressions, layerName, issues, sceneId) {
       issues.push({ code: 'EFFECTCRAFT_EXPRESSION_INVALID', severity: 'error', sceneId, layerId: layerName, message: 'Expressions need a non-empty path and expression.' });
       continue;
     }
-    if (!expressionPath.startsWith('transform/')) {
-      issues.push({ code: 'EFFECTCRAFT_EXPRESSION_PATH_UNSUPPORTED', severity: 'error', sceneId, layerId: layerName, message: 'Expression paths are restricted to transform/* properties (received ' + expressionPath + ').' });
+    const allowed = ALLOWED_EXPRESSION_PREFIXES.some(prefix => expressionPath === prefix || expressionPath.startsWith(prefix)) && !expressionPath.includes('..') && !expressionPath.includes('\0');
+    if (!allowed) {
+      issues.push({ code: 'EFFECTCRAFT_EXPRESSION_PATH_UNSUPPORTED', severity: 'error', sceneId, layerId: layerName, message: 'Expression path is outside allowlisted property namespaces (transform/*, effects/#*, color/*, geometry/*, opacity); received ' + expressionPath + '.' });
       continue;
     }
     steps.push({ id: 'prop.setExpression', params: { layer: layerName, path: expressionPath, expression } });
   }
   return steps;
+}
+
+// Dynamic live effect-catalog discovery: queries the user's installed
+// effectcraft-cli directly instead of hardcoding a stale effect list.
+export async function listEffectCatalog({ command, timeoutMs = 30_000, signal } = {}) {
+  const candidates = command ? [command] : craftCommandCandidates('effectcraft');
+  let resolved = null;
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) { resolved = candidate; break; }
+  }
+  if (!resolved && command) resolved = command;
+  if (!resolved) throw new Error('effectcraft-cli was not found on this host; set EFFECTCRAFT_CLI or install EffectCraft.');
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn(resolved, ['effects', '--json'], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
+    let stdout = '', stderr = '';
+    const timer = setTimeout(() => { child.kill(); reject(new Error('EffectCraft effect catalog query timed out.')); }, timeoutMs);
+    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.once('error', err => { clearTimeout(timer); reject(err); });
+    child.once('close', code => { clearTimeout(timer); code === 0 ? resolve({ stdout, stderr }) : reject(new Error('effectcraft-cli effects exited ' + code + ': ' + stderr.slice(-600))); });
+  });
+  return JSON.parse(result.stdout);
 }
 
 // Pure, deterministic planner: Canonical Video IR scene -> EffectCraft engine

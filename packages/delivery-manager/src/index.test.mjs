@@ -497,3 +497,48 @@ test('M1.8: compareDeliveryPackages confirms reproducible rebuilds and detects d
     assert.ok(drift.deterministicMismatches.some(item => item.path === 'captions.srt'));
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('M1.8/M1.3: delivery bundles provenance hashes, export-verification, interchange, derivatives and applies brand overlays to reflowed variants', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'motion-delivery-struct-'));
+  try {
+    const projectDir = path.join(root, 'project');
+    await mkdir(projectDir, { recursive: true });
+    const logoPath = path.join(projectDir, 'logo.png');
+    await runMediaCommand('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=red:size=48x24:d=1', '-frames:v', '1', '-update', '1', logoPath]);
+    const logoBytes = await readFile(logoPath);
+    const fcpxmlPath = path.join(projectDir, 'handoff.fcpxml');
+    await writeFile(fcpxmlPath, '<?xml version="1.0"?><fcpxml version="1.10"/>\n', 'utf8');
+    const proxyPath = path.join(projectDir, 'proxy.mp4');
+    await makeVideo(proxyPath, 1);
+    const input = project([{ id: 'logo', kind: 'image', uri: 'logo.png', sha256: createHash('sha256').update(logoBytes).digest('hex'), rightsStatus: 'user-owned' }]);
+    input.brand = { colors: { background: '#10243a' }, logoAssetId: 'logo', overlayPosition: 'top-right' };
+    input.delivery.targets = [
+      { id: 'master', format: 'mp4', width: 320, height: 180, frameRate: { numerator: 30, denominator: 1 }, audioRequired: false },
+      { id: 'vertical-9x16', format: 'mp4', width: 160, height: 284, frameRate: { numerator: 30, denominator: 1 }, audioRequired: false }
+    ];
+    const projectFile = path.join(projectDir, 'project.json'), sourceVideo = path.join(root, 'source.mp4'), reflowedFile = path.join(root, 'vertical.mp4');
+    await writeFile(projectFile, JSON.stringify(input, null, 2) + '\n');
+    await makeVideo(sourceVideo);
+    await makeVerticalVideo(reflowedFile);
+    const canonicalSha = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+    const result = await buildDeliveryPackage({
+      project: input, projectFile, sourceVideo, projectRoot: root, outputRoot: path.join(root, 'delivery'),
+      renderManifest: { projectId: input.project.id, projectRevision: 3, productionReady: true, verified: true, projectIrSha256: canonicalSha },
+      editorialInterchangePath: fcpxmlPath,
+      derivatives: [{ id: 'proxy-1', path: proxyPath }],
+      variantSources: { 'vertical-9x16': { file: reflowedFile, manifest: { verified: true, projectIrSha256: 'reflow-sha' } } }
+    });
+    assert.equal(result.acceptance.passed, true);
+    const reflowVariant = result.variants.find(v => v.target.id === 'vertical-9x16');
+    assert.equal(reflowVariant.overlaysApplied, true);
+    assert.equal(result.limitations.some(l => l.kind === 'overlay-not-applied-on-reflow'), false);
+    assert.equal(result.projectBundle.editorialInterchange, 'project/handoff.fcpxml');
+    assert.equal(result.projectBundle.derivatives.length, 1);
+    const hashes = JSON.parse(await readFile(result.provenanceHashes, 'utf8'));
+    assert.equal(hashes.canonicalIrSha256, canonicalSha);
+    assert.ok(hashes.assets.logo);
+    const exportVer = JSON.parse(await readFile(result.evidence.exportVerification, 'utf8'));
+    assert.equal(exportVer.variants.length, 2);
+    assert.equal((await verifyDeliveryPackage(path.join(root, 'delivery'))).passed, true);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

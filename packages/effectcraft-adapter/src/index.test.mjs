@@ -303,3 +303,30 @@ test('live render produces an FFprobe-verified MP4 from the IR scene', { skip: a
     assert.ok((await stat(receipt.artifact.path)).size > 1000);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('planEffectCraftScene accepts allowlisted extended expression namespaces and rejects unsafe paths', () => {
+  const ok = projectFixture({
+    layers: [{
+      id: 'fx-shape', kind: 'shape', transform: { x: 0, y: 0, width: 200, height: 100 },
+      style: { backgroundColor: '#10243a' },
+      expressions: [
+        { path: 'effects/#1/blurriness', expression: 'time*10' },
+        { path: 'color/fill', expression: '[1,0,0,1]' },
+        { path: 'opacity', expression: '100' }
+      ]
+    }]
+  });
+  const planOk = planEffectCraftScene(ok, 'scene-01');
+  assert.equal(planOk.issues.filter(i => i.code === 'EFFECTCRAFT_EXPRESSION_PATH_UNSUPPORTED').length, 0);
+  assert.equal(planOk.steps.filter(s => s.id === 'prop.setExpression').length, 3);
+
+  const bad = projectFixture({
+    layers: [{
+      id: 'bad-shape', kind: 'shape', transform: { x: 0, y: 0, width: 200, height: 100 },
+      style: { backgroundColor: '#10243a' },
+      expressions: [{ path: 'system/exec', expression: 'evil()' }]
+    }]
+  });
+  const planBad = planEffectCraftScene(bad, 'scene-01');
+  assert.ok(planBad.issues.some(i => i.code === 'EFFECTCRAFT_EXPRESSION_PATH_UNSUPPORTED'));
+});

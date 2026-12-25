@@ -262,6 +262,25 @@ test('Blender particle content validates bounds and maps into the object spec', 
   assert.throws(() => buildAsset(assetSceneWithParticles, { projectRoot: FIXTURE_ROOT }), /particles emit only from procedural primitives/);
 });
 
+test('Blender physics validates gravity, collisionPlane and rigidBody bounds', () => {
+  const phys = structuredClone(scene);
+  phys.layers[0].content.physics = {
+    gravity: -9.81,
+    collisionPlane: -2,
+    rigidBody: { type: 'ACTIVE', mass: 2.5, friction: 0.4, restitution: 0.6 }
+  };
+  const spec = build(phys);
+  assert.deepEqual(spec.objects[0].physics, {
+    gravity: -9.81, collisionPlane: -2,
+    rigidBody: { type: 'ACTIVE', mass: 2.5, friction: 0.4, restitution: 0.6 }
+  });
+  const bad = structuredClone(phys);
+  bad.layers[0].content.physics = { unknownField: 1 };
+  assert.throws(() => build(bad), /unsupported fields/);
+  bad.layers[0].content.physics = { rigidBody: { type: 'EXPLODE' } };
+  assert.throws(() => build(bad), /ACTIVE or PASSIVE/);
+});
+
 test('Blender particle specs default seed, size, color and speed and carry them through', () => {
   const emitted = structuredClone(scene);
   emitted.layers[0].content.particles = { count: 64 };

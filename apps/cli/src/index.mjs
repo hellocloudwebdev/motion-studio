@@ -2,7 +2,7 @@
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { validateProject, routeScenes, runProjectQA, calculateTypeScale, persistQaRecord } from '../../../packages/core/src/index.mjs';
-import { buildExecutionGraph, validateExecutionGraph } from '../../../packages/orchestrator/src/index.mjs';
+import { buildExecutionGraph, validateExecutionGraph, runProductionPipeline } from '../../../packages/orchestrator/src/index.mjs';
 import { evaluateHostReadiness } from '../../../packages/orchestrator/src/host-readiness.mjs';
 import { loadQualityGates } from '../../../packages/orchestrator/src/quality-gates.mjs';
 import { compileHyperFramesProject } from '../../../packages/hyperframes-adapter/src/index.mjs';
@@ -20,8 +20,10 @@ import { buildDeliveryPackage, compareDeliveryPackages, discoverEngineProjects }
 import { audioInputsFromProject } from '../../../packages/delivery-manager/src/audio-inputs.mjs';
 import { createOpenRouterProvider, generateProduction } from '../../../packages/creative-pipeline/src/index.mjs';
 import { renderThreeJsScene } from '../../../packages/threejs-adapter/src/index.mjs';
-import { generateSpeech, narrationSegmentsFromProject, resolveSpeechCommand, validateLocaleTag, validateNarrationDirection } from '../../../packages/speech-adapter/src/index.mjs';
-import { generateFishAudioSpeech, resolveFishAudioOptions } from '../../../packages/speech-adapter/src/fish-audio.mjs';
+import { createSecretStore } from '../../../packages/orchestrator/src/secret-store.mjs';
+import { validateLocaleTag, validateNarrationDirection } from '../../../packages/speech-adapter/src/index.mjs';
+import { resolveFishAudioConfig } from '../../../packages/speech-adapter/src/fish-audio.mjs';
+import { generateProjectNarration, resolveFishSecretsFromStore } from '../../../packages/speech-adapter/src/narration.mjs';
 
 const [command, file, ...args] = process.argv.slice(2);
 const print = value => console.log(JSON.stringify(value, null, 2));
@@ -164,15 +166,24 @@ if (command === 'assets') {
   print(receipt);
   if (!receipt.verified) process.exitCode = 2;
 } else if (command === 'narration-generate') {
-  if (!file) throw new Error('Usage: motion-studio narration-generate <project.json> [--project-root <projects/project-id>] [--speech-provider local|fish-audio] [--speech-model <fish-audio-model-id>] [--speech-voice <fish-audio-voice-id>] [--speech-speed <0.5-2>] [--locale en-US] [--pronunciation "Term=Phonetic"]…');
-  const speechProvider = option('--speech-provider', 'local');
+  if (!file) throw new Error('Usage: motion-studio narration-generate <project.json> [--project-root <projects/project-id>] [--speech-provider fish-audio|local] [--speech-transport api|mcp] [--speech-base-url <url>] [--speech-mcp-url <url>] [--speech-mcp-tool <name>] [--speech-auth-mode auto|api-key|bearer|none] [--speech-model <fish-audio-model-id>] [--speech-voice <fish-audio-voice-id>] [--speech-speed <0.5-2>] [--locale en-US] [--pronunciation "Term=Phonetic"]…');
+  for (const secretFlag of ['--api-key', '--speech-api-key', '--auth-token', '--speech-auth-token']) {
+    if (args.includes(secretFlag)) throw new Error('Do not pass secrets via ' + secretFlag + '. Set FISH_AUDIO_API_KEY or FISH_AUDIO_AUTH_TOKEN in a protected local environment or secretStore.');
+  }
+  const speechProvider = option('--speech-provider', 'fish-audio');
   if (speechProvider !== 'local' && speechProvider !== 'fish-audio') throw new Error('--speech-provider must be "local" or "fish-audio".');
   const speechModel = option('--speech-model', undefined);
   if (speechModel !== undefined && speechProvider !== 'fish-audio') throw new Error('--speech-model only applies when --speech-provider is fish-audio.');
   const speechVoice = option('--speech-voice', undefined);
   const speechSpeed = option('--speech-speed', undefined);
   const speechSpeedNumber = speechSpeed === undefined ? undefined : Number(speechSpeed);
+  const speechTransport = option('--speech-transport', undefined);
+  const speechBaseUrl = option('--speech-base-url', undefined);
+  const speechMcpUrl = option('--speech-mcp-url', undefined);
+  const speechMcpTool = option('--speech-mcp-tool', undefined);
+  const speechAuthMode = option('--speech-auth-mode', undefined);
   if ((speechVoice !== undefined || speechSpeedNumber !== undefined) && speechProvider !== 'fish-audio') throw new Error('--speech-voice and --speech-speed only apply when --speech-provider is fish-audio.');
+  if ((speechTransport !== undefined || speechBaseUrl !== undefined || speechMcpUrl !== undefined || speechMcpTool !== undefined || speechAuthMode !== undefined) && speechProvider !== 'fish-audio') throw new Error('--speech-transport, --speech-base-url, --speech-mcp-url, --speech-mcp-tool and --speech-auth-mode only apply when --speech-provider is fish-audio.');
   if (speechSpeed !== undefined && (!Number.isFinite(speechSpeedNumber) || speechSpeedNumber < 0.5 || speechSpeedNumber > 2)) throw new Error('--speech-speed must be a number between 0.5 and 2.');
   const locale = option('--locale', undefined);
   if (locale !== undefined) validateLocaleTag(locale);
@@ -182,7 +193,12 @@ if (command === 'assets') {
     pronunciationSpecs.push(args[index + 1]);
   }
   const direction = validateNarrationDirection({ locale, speed: speechSpeedNumber, pronunciation: pronunciationSpecs });
-  const fishOptions = speechProvider === 'fish-audio' ? resolveFishAudioOptions(process.env, { model: speechModel, voiceId: speechVoice }) : null;
+  const needsSecretStore = speechProvider === 'fish-audio' && String(speechAuthMode ?? process.env.FISH_AUDIO_AUTH_MODE ?? 'auto').trim().toLowerCase() !== 'none' && !process.env.FISH_AUDIO_API_KEY && !process.env.FISH_API_KEY && !process.env.FISH_AUDIO_AUTH_TOKEN;
+  const secretStore = needsSecretStore ? createSecretStore() : null;
+  if (speechProvider === 'fish-audio') {
+    const fishSecrets = await resolveFishSecretsFromStore({ env: process.env, authMode: speechAuthMode, secretStore });
+    resolveFishAudioConfig(process.env, { apiKey: fishSecrets.apiKey, authToken: fishSecrets.authToken, authMode: speechAuthMode, transport: speechTransport, baseUrl: speechBaseUrl, mcpUrl: speechMcpUrl, mcpTool: speechMcpTool, model: speechModel, voiceId: speechVoice });
+  }
   const sourceProject = await load(file);
   const projectId = sourceProject.project?.id;
   if (typeof projectId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(projectId)) throw new Error('Project id must contain only letters, numbers, underscores or hyphens.');
@@ -200,45 +216,17 @@ if (command === 'assets') {
     const existing = await load(projectFile);
     if (JSON.stringify(existing) !== JSON.stringify(sourceProject)) throw new Error('A different project already exists in this project workspace.');
   } catch (error) { if (error.code !== 'ENOENT') throw error; await writeFile(projectFile, JSON.stringify(sourceProject, null, 2) + '\n', { flag: 'wx' }); }
-  const project = await load(projectFile);
-  const narrationSegments = narrationSegmentsFromProject(project);
-  const speechInfo = speechProvider === 'fish-audio' ? { provider: 'fish-audio', extension: '.wav' } : resolveSpeechCommand();
-  const assetIds = [], captions = [], cues = [], receipts = [];
-  const secondsPerFrame = project.project.frameRate.denominator / project.project.frameRate.numerator;
-  let cursorFrame = 0;
-  for (const [index, segment] of narrationSegments.entries()) {
-    const scene = project.scenes?.[index];
-    let sceneStart = scene?.startFrame;
-    if (!Number.isInteger(sceneStart)) {
-      sceneStart = 0;
-      for (const previous of project.scenes?.slice(0, index) || []) sceneStart = Math.max(sceneStart, (previous.startFrame ?? sceneStart) + (previous.durationFrames || 0));
-    }
-    const leadInFrames = Number.isInteger(segment.leadInFrames) ? segment.leadInFrames : 0;
-    const startFrame = Math.max(cursorFrame, Math.max(0, sceneStart - leadInFrames));
-    const assetId = 'generated-narration-' + String(index + 1).padStart(3, '0');
-    const audioFile = path.join(realProjectRoot, 'assets', 'narration', 'segment-' + String(index + 1).padStart(3, '0') + speechInfo.extension);
-    const receipt = speechProvider === 'fish-audio'
-      ? await generateFishAudioSpeech(segment.text, { outputPath: audioFile, projectRoot: realProjectRoot, timeoutMs: Number(option('--timeout-ms', '120000')), apiKey: fishOptions.apiKey, model: fishOptions.model, voiceId: segment.voiceId ?? fishOptions.voiceId, speed: speechSpeedNumber, locale: segment.locale ?? direction.locale, pronunciation: segment.pronunciation ?? direction.pronunciation })
-      : await generateSpeech(segment.text, { outputPath: audioFile, projectRoot: realProjectRoot, timeoutMs: Number(option('--timeout-ms', '120000')) });
-    const durationFrames = Math.max(1, Math.ceil(receipt.audio.durationSeconds / secondsPerFrame));
-    const endFrame = startFrame + durationFrames;
-    if (endFrame > project.project.totalDurationFrames) throw new Error('Generated narration segment ' + (index + 1) + ' extends beyond the project duration; revise the script or increase the target duration before attaching audio.');
-    const relativeUri = path.relative(realProjectRoot, audioFile).split(path.sep).join('/');
-    const assetMetadata = { generated: true, provider: receipt.provider, ...(speechProvider === 'fish-audio' ? { model: receipt.model, voiceId: receipt.voiceId, speed: receipt.speed, locale: receipt.locale, pronunciationApplied: receipt.pronunciationApplied, providerFreeTier: true, terms: receipt.providerTerms.note } : {}), sampleRate: receipt.audio.sampleRate, channels: receipt.audio.channels, durationSeconds: receipt.audio.durationSeconds, trailingSilenceTrimmedSeconds: receipt.trailingSilenceTrimmed };
-    project.assets = [...(project.assets || []).filter(item => item.id !== assetId), { id: assetId, kind: 'audio', uri: relativeUri, sha256: receipt.sha256, byteSize: receipt.byteSize, source: speechProvider === 'fish-audio' ? 'fish-audio' : 'generated-local-speech', rightsStatus: 'unknown', metadata: assetMetadata }];
-    assetIds.push(assetId); receipts.push(receipt);
-    cues.push({ assetId, kind: 'narration', offsetFrames: startFrame, durationFrames, volume: Number(option('--gain', '1')) });
-    captions.push({ id: 'narration-caption-' + String(index + 1).padStart(3, '0'), startFrame, endFrame, text: segment.text });
-    cursorFrame = endFrame;
-  }
-  project.audio = project.audio || {};
-  const generatedIds = new Set(assetIds);
-  project.audio.tracks = [...(project.audio.tracks || []).filter(cue => !generatedIds.has(cue.assetId)), ...cues];
-  project.captions = [...(project.captions || []).filter(cue => !String(cue.id || '').startsWith('narration-caption-')), ...captions];
-  const validation = validateProject(project);
+  const initialProject = await load(projectFile);
+  const generated = await generateProjectNarration(initialProject, {
+    projectRoot: realProjectRoot, speechProvider, model: speechModel, voiceId: speechVoice, speed: speechSpeedNumber,
+    locale: direction.locale, pronunciation: direction.pronunciation, transport: speechTransport, baseUrl: speechBaseUrl,
+    mcpUrl: speechMcpUrl, mcpTool: speechMcpTool, authMode: speechAuthMode, gain: Number(option('--gain', '1')),
+    timeoutMs: Number(option('--timeout-ms', '120000')), env: process.env, secretStore
+  });
+  const validation = validateProject(generated.project);
   if (!validation.valid) throw new Error('Generated narration project failed Canonical Video IR validation: ' + JSON.stringify(validation.issues));
-  await writeFile(projectFile, JSON.stringify(project, null, 2) + '\n');
-  print({ provider: speechInfo.provider, segments: receipts, assetIds, captionCount: captions.length, projectFile, projectId, projectRevision: project.project.revision || 1, validation, rightsReviewRequired: true });
+  await writeFile(projectFile, JSON.stringify(generated.project, null, 2) + '\n');
+  print({ provider: generated.provider, segments: generated.segments, assetIds: generated.assetIds, captionCount: generated.captionCount, projectFile, projectId, projectRevision: generated.project.project.revision || 1, validation, rightsReviewRequired: true });
 } else if (command === 'plan') {
   const optionValues = new Set(['--duration', '--audience', '--purpose', '--language', '--platform', '--aspect-ratio', '--model', '--output', '--references-json', '--assets-json', '--brand-json']);
   const ideaParts = [];
@@ -429,6 +417,35 @@ if (command === 'assets') {
     errors: result.errors
   });
   process.exitCode = result.exitCode;
+} else if (command === 'produce') {
+  const ideaText = option('--idea', null);
+  if (!file && !ideaText) throw new Error('Usage: motion-studio produce <project.json> | --idea "<video idea>" [--quality draft|standard|high] [--stems] [--no-repair] [--no-interchange] [--no-cache] [--project-root <dir>]');
+  const project = file && !file.startsWith('--') ? await load(file) : null;
+  const projectRoot = path.resolve(option('--project-root', project ? paths(project, file).projectRoot : path.join(process.cwd(), 'projects', 'produce-' + Date.now())));
+  const result = await runProductionPipeline({
+    idea: ideaText,
+    project,
+    projectFile: file && !file.startsWith('--') ? file : path.join(projectRoot, 'project.json'),
+    projectRoot,
+    quality: option('--quality', 'draft'),
+    useCache: !flags().has('--no-cache'),
+    autoRepair: !flags().has('--no-repair'),
+    exportStems: flags().has('--stems'),
+    includeInterchange: !flags().has('--no-interchange'),
+    deps: {
+      generateProduction: (idea, opts) => generateProduction(createOpenRouterProvider(), { idea, options: opts }),
+      renderHyperFrames: renderHyperFramesProject,
+      renderMixed: renderMixedProject,
+      runRepair: ({ projectFile: pf, projectRoot: pr, quality: q }) => runRepairLoop({ projectFile: pf, projectRoot: pr, quality: q }),
+      createEditorialAssembly,
+      exportEditorialInterchange,
+      buildDeliveryPackage,
+      audioInputsFromProject,
+      discoverEngineProjects
+    }
+  });
+  print(result);
+  if (result.status === 'cancelled' || !result.result?.accepted) process.exitCode = 2;
 } else if (command === 'compare-deliveries') {
   const dirA = file, dirB = args.find(x => !x.startsWith('--'));
   if (!dirA || !dirB) throw new Error('Usage: motion-studio compare-deliveries <deliveryDirA> <deliveryDirB>');
@@ -459,5 +476,5 @@ if (command === 'assets') {
   print({ nodeMajor: Number(process.versions.node.split('.')[0]), minimumNodeMajor: 24, checks: results, craftMcpClient: '@motion-studio/craft-mcp-client', note: 'Run scripts/doctor.mjs for installed craft-tool (FilmCraft/EffectCraft) state.' });
   if (Number(process.versions.node.split('.')[0]) < 24) process.exitCode = 1;
 } else {
-  console.log('Motion Studio CLI 1.0.0-alpha.1\nCommands: plan "<video idea>" [--model openrouter/free] [--allow-web-search], narration-generate <project.json> [--speech-provider local|fish-audio] [--speech-model <fish-audio-model-id>] [--speech-voice <id>] [--speech-speed <0.5-2>] [--locale en-US] [--pronunciation "Term=Phonetic"]…, render-threejs <project.json> <scene-id> [--project-root <directory>], render-effectcraft <project.json> <scene-id> [--project-root <directory>], assets scan|verify|probe|approve-rights|attach, media derive, editorial plan|validate, interchange export, interchange filmcraft <sequence.fcpxml> --project <out.fcproj>, compare-deliveries <deliveryDirA> <deliveryDirB>, report [--out failure-report.json], doctor, validate <project.json>, route <project.json>, qa <project.json>, graph <project.json>, preflight <project.json> --host-checks <host-checks.json>, compile <project.json>, render <project.json> [--quality draft|standard|high], render-mixed <project.json> [--quality draft] [--threads 2] [--project-root <dir>], repair <project.json> [--max-cycles N] [--no-targeted] [--quality draft] [--dry-run] [--project-root <dir>], deliver <project.json> <rendered.mp4> [--reflow] [--stems] [--quality draft|standard|high], qa-approve <project-with-qa.json> --actor <name>, type-scale --width 1920 --height 1080');
+  console.log('Motion Studio CLI 1.0.0-alpha.1\nCommands: produce <project.json>|--idea "<idea>" [--quality draft|standard|high] [--stems] [--no-repair] [--no-interchange] [--no-cache], plan "<video idea>" [--model openrouter/free] [--allow-web-search], narration-generate <project.json> [--speech-provider fish-audio|local] [--speech-transport api|mcp] [--speech-base-url <url>] [--speech-mcp-url <url>] [--speech-mcp-tool <name>] [--speech-auth-mode auto|api-key|bearer|none] [--speech-model <fish-audio-model-id>] [--speech-voice <id>] [--speech-speed <0.5-2>] [--locale en-US] [--pronunciation "Term=Phonetic"]…, render-threejs <project.json> <scene-id> [--project-root <directory>], render-effectcraft <project.json> <scene-id> [--project-root <directory>], assets scan|verify|probe|approve-rights|attach, media derive, editorial plan|validate, interchange export, interchange filmcraft <sequence.fcpxml> --project <out.fcproj>, compare-deliveries <deliveryDirA> <deliveryDirB>, report [--out failure-report.json], doctor, validate <project.json>, route <project.json>, qa <project.json>, graph <project.json>, preflight <project.json> --host-checks <host-checks.json>, compile <project.json>, render <project.json> [--quality draft|standard|high], render-mixed <project.json> [--quality draft] [--threads 2] [--project-root <dir>], repair <project.json> [--max-cycles N] [--no-targeted] [--quality draft] [--dry-run] [--project-root <dir>], deliver <project.json> <rendered.mp4> [--reflow] [--stems] [--quality draft|standard|high], qa-approve <project-with-qa.json> --actor <name>, type-scale --width 1920 --height 1080');
 }
