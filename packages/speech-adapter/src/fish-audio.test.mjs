@@ -5,7 +5,18 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { generateFishAudioSpeech, resolveFishAudioOptions, FISH_AUDIO_DEFAULT_MODEL, FISH_AUDIO_TERMS_NOTE } from './fish-audio.mjs';
+import {
+  generateFishAudioSpeech,
+  resolveFishAudioOptions,
+  resolveFishAudioConfig,
+  normalizeFishAudioEndpointUrl,
+  extractMcpAudioBytes,
+  FISH_AUDIO_DEFAULT_BASE_URL,
+  FISH_AUDIO_DEFAULT_MODEL,
+  FISH_AUDIO_DEFAULT_MCP_TOOL,
+  FISH_AUDIO_TERMS_NOTE
+} from './fish-audio.mjs';
+import { generateProjectNarration } from './narration.mjs';
 
 const TEST_API_KEY = 'fish-test-key-not-a-real-credential';
 
@@ -121,5 +132,126 @@ test('generates verified, silence-trimmed wav output through the Fish Audio cont
     const listing = await readdir(root);
     assert.equal(listing.filter(name => name.startsWith('.speech-fish-')).length, 0, 'temp files must be cleaned up');
     assert.equal(listing.includes('assets'), true);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('normalizes and validates direct and custom Fish Audio base URLs and MCP URLs', () => {
+  assert.equal(normalizeFishAudioEndpointUrl('https://api.fish.audio/', { stripTtsSuffix: true }), FISH_AUDIO_DEFAULT_BASE_URL);
+  assert.equal(normalizeFishAudioEndpointUrl('https://proxy.example.com/fish/v1/tts', { stripTtsSuffix: true }), 'https://proxy.example.com/fish');
+  assert.equal(normalizeFishAudioEndpointUrl('http://127.0.0.1:8080/'), 'http://127.0.0.1:8080');
+  assert.equal(normalizeFishAudioEndpointUrl('http://localhost:9000/mcp'), 'http://localhost:9000/mcp');
+  assert.throws(() => normalizeFishAudioEndpointUrl('http://remote.example.com'), /must use https:\/\//);
+  assert.throws(() => normalizeFishAudioEndpointUrl('https://user:pass@proxy.example.com'), /embedded credentials/);
+  assert.throws(() => normalizeFishAudioEndpointUrl('https://proxy.example.com?token=1'), /query strings or fragments/);
+  assert.throws(() => normalizeFishAudioEndpointUrl('https://proxy.example.com#frag'), /query strings or fragments/);
+});
+
+test('resolves Fish Audio config across api/mcp transports and auto/api-key/bearer/none auth modes', () => {
+  const defaultCfg = resolveFishAudioConfig({ FISH_AUDIO_API_KEY: TEST_API_KEY });
+  assert.equal(defaultCfg.transport, 'api');
+  assert.equal(defaultCfg.baseUrl, FISH_AUDIO_DEFAULT_BASE_URL);
+  assert.equal(defaultCfg.ttsUrl, 'https://api.fish.audio/v1/tts');
+  assert.equal(defaultCfg.authMode, 'api-key');
+  assert.equal(defaultCfg.authorizationHeader, 'Bearer ' + TEST_API_KEY);
+
+  const bearerCfg = resolveFishAudioConfig({ FISH_AUDIO_API_KEY: TEST_API_KEY, FISH_AUDIO_AUTH_TOKEN: 'oauth-token-123', FISH_AUDIO_BASE_URL: 'https://proxy.example.com/tts' });
+  assert.equal(bearerCfg.authMode, 'bearer');
+  assert.equal(bearerCfg.authorizationHeader, 'Bearer oauth-token-123');
+  assert.equal(bearerCfg.ttsUrl, 'https://proxy.example.com/tts/v1/tts');
+
+  assert.throws(() => resolveFishAudioConfig({}, { authMode: 'none' }), /authMode "none" is not allowed against the default Fish Audio endpoint/);
+  const localNone = resolveFishAudioConfig({}, { baseUrl: 'http://127.0.0.1:8080', authMode: 'none' });
+  assert.equal(localNone.authMode, 'none');
+  assert.equal(localNone.authorizationHeader, undefined);
+
+  assert.throws(() => resolveFishAudioConfig({ FISH_AUDIO_API_KEY: TEST_API_KEY }, { transport: 'mcp' }), /FISH_AUDIO_MCP_URL/);
+  const mcpCfg = resolveFishAudioConfig({ FISH_AUDIO_AUTH_TOKEN: 'mcp-tok', FISH_AUDIO_MCP_URL: 'https://mcp.example.com/fish' }, { transport: 'mcp', mcpTool: 'fish_tts' });
+  assert.equal(mcpCfg.transport, 'mcp');
+  assert.equal(mcpCfg.mcpUrl, 'https://mcp.example.com/fish');
+  assert.equal(mcpCfg.mcpTool, 'fish_tts');
+  assert.equal(mcpCfg.authMode, 'bearer');
+  assert.equal(mcpCfg.authorizationHeader, 'Bearer mcp-tok');
+});
+
+test('supports custom baseUrl with authMode none, secretStore bearer fallback, and MCP transport audio generation', async t => {
+  if (!ffmpegAvailable()) { t.skip('This runner does not have its platform FFmpeg tools installed.'); return; }
+  const root = await mkdtemp(path.join(os.tmpdir(), 'motion-speech-fish-modes-'));
+  try {
+    const sampleWav = wavBytes({ durationSeconds: 1.5, trailingSilenceSeconds: 0.4 });
+    const seenFetch = [];
+    const customReceipt = await generateFishAudioSpeech('Custom proxy line.', {
+      projectRoot: root,
+      outputPath: path.join(root, 'assets', 'custom.wav'),
+      env: {},
+      baseUrl: 'http://127.0.0.1:8088/v1/tts',
+      authMode: 'none',
+      fetchImpl: async (url, options) => { seenFetch.push({ url, options }); return audioResponse(sampleWav); }
+    });
+    assert.equal(seenFetch[0].url, 'http://127.0.0.1:8088/v1/tts');
+    assert.equal(seenFetch[0].options.headers.Authorization, undefined);
+    assert.equal(customReceipt.transport, 'api');
+    assert.equal(customReceipt.authMode, 'none');
+    assert.equal(customReceipt.verified, true);
+
+    const storeCalls = [];
+    const fakeStore = {
+      getSecret: async name => { storeCalls.push(name); return name === 'FISH_AUDIO_AUTH_TOKEN' ? 'vault-bearer-token' : null; }
+    };
+    const seenMcp = [];
+    const mcpClientFactory = async ({ mcpUrl, authorizationHeader, model }) => ({
+      callTool: async payload => {
+        seenMcp.push({ mcpUrl, authorizationHeader, model, payload });
+        return { content: [{ type: 'audio', mimeType: 'audio/wav', data: sampleWav.toString('base64') }] };
+      },
+      close: async () => {}
+    });
+    const mcpReceipt = await generateFishAudioSpeech('MCP narration line.', {
+      projectRoot: root,
+      outputPath: path.join(root, 'assets', 'mcp.wav'),
+      env: {},
+      transport: 'mcp',
+      mcpUrl: 'https://mcp.example.com/tts',
+      secretStore: fakeStore,
+      mcpClientFactory
+    });
+    assert.deepEqual(storeCalls, ['FISH_AUDIO_API_KEY', 'FISH_AUDIO_AUTH_TOKEN']);
+    assert.equal(seenMcp.length, 1);
+    assert.equal(seenMcp[0].mcpUrl, 'https://mcp.example.com/tts');
+    assert.equal(seenMcp[0].authorizationHeader, 'Bearer vault-bearer-token');
+    assert.equal(seenMcp[0].payload.name, FISH_AUDIO_DEFAULT_MCP_TOOL);
+    assert.equal(mcpReceipt.transport, 'mcp');
+    assert.equal(mcpReceipt.authMode, 'bearer');
+    assert.equal(mcpReceipt.mcpTool, FISH_AUDIO_DEFAULT_MCP_TOOL);
+    assert.equal(mcpReceipt.verified, true);
+
+    // extractMcpAudioBytes handles resource blobs and rejects errors/empty payloads
+    const blobBytes = extractMcpAudioBytes({ content: [{ type: 'resource', resource: { blob: sampleWav.toString('base64') } }] });
+    assert.equal(blobBytes.length, sampleWav.length);
+    assert.throws(() => extractMcpAudioBytes({ isError: true, content: [{ type: 'text', text: 'boom' }] }), /Fish Audio MCP tool error: boom/);
+    assert.throws(() => extractMcpAudioBytes({ content: [] }), /no inline audio bytes/);
+
+    // Shared narration helper defaults to fish-audio and records non-secret provenance
+    const project = {
+      project: { id: 'fish-helper-smoke', frameRate: { numerator: 30, denominator: 1 }, totalDurationFrames: 180 },
+      scenes: [{ id: 's1', startFrame: 0, durationFrames: 180 }],
+      production: { script: [{ narration: 'Helper narration test.' }] },
+      assets: [],
+      audio: { tracks: [] },
+      captions: []
+    };
+    const generated = await generateProjectNarration(project, {
+      projectRoot: root,
+      baseUrl: 'http://127.0.0.1:8088',
+      authMode: 'none',
+      env: {},
+      fetchImpl: async () => audioResponse(sampleWav)
+    });
+    assert.equal(generated.provider, 'fish-audio');
+    assert.equal(generated.assetIds.length, 1);
+    assert.equal(generated.captionCount, 1);
+    assert.equal(generated.project.assets[0].metadata.transport, 'api');
+    assert.equal(generated.project.assets[0].metadata.endpoint, 'http://127.0.0.1:8088/v1/tts');
+    assert.equal(generated.project.assets[0].metadata.authMode, 'none');
+    assert.equal(generated.project.assets[0].metadata.providerFreeTier, false);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

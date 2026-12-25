@@ -1,0 +1,134 @@
+import path from 'node:path';
+import { generateSpeech, narrationSegmentsFromProject, resolveSpeechCommand } from './index.mjs';
+import { FISH_AUDIO_DEFAULT_BASE_URL, FISH_AUDIO_DEFAULT_MODEL, generateFishAudioSpeech } from './fish-audio.mjs';
+
+export async function resolveFishSecretsFromStore({ env = process.env, authMode, secretStore = null } = {}) {
+  const requestedAuth = String(authMode ?? env.FISH_AUDIO_AUTH_MODE ?? 'auto').trim().toLowerCase();
+  if (requestedAuth === 'none' || typeof secretStore?.getSecret !== 'function') return { apiKey: undefined, authToken: undefined };
+  const apiKey = requestedAuth !== 'bearer' && !env.FISH_AUDIO_API_KEY && !env.FISH_API_KEY
+    ? await secretStore.getSecret('FISH_AUDIO_API_KEY')
+    : undefined;
+  const authToken = requestedAuth !== 'api-key' && !env.FISH_AUDIO_AUTH_TOKEN
+    ? await secretStore.getSecret('FISH_AUDIO_AUTH_TOKEN')
+    : undefined;
+  return { apiKey: apiKey || undefined, authToken: authToken || undefined };
+}
+
+export async function generateProjectNarration(project, {
+  projectRoot,
+  speechProvider = 'fish-audio',
+  model,
+  voiceId,
+  speed,
+  locale,
+  pronunciation,
+  transport,
+  baseUrl,
+  mcpUrl,
+  mcpTool,
+  authMode,
+  gain = 1,
+  timeoutMs = 120_000,
+  env = process.env,
+  secretStore = null,
+  signal,
+  fetchImpl,
+  mcpClientFactory
+} = {}) {
+  if (speechProvider !== 'local' && speechProvider !== 'fish-audio') {
+    throw new Error('speechProvider must be "fish-audio" or "local".');
+  }
+  const next = structuredClone(project);
+  const narrationSegments = narrationSegmentsFromProject(next);
+  const speechInfo = speechProvider === 'fish-audio' ? { provider: 'fish-audio', extension: '.wav' } : resolveSpeechCommand();
+  const assetIds = [], captions = [], cues = [], receipts = [];
+  const secondsPerFrame = next.project.frameRate.denominator / next.project.frameRate.numerator;
+  const fishSecrets = speechProvider === 'fish-audio'
+    ? await resolveFishSecretsFromStore({ env, authMode, secretStore })
+    : { apiKey: undefined, authToken: undefined };
+  let cursorFrame = 0;
+
+  for (const [index, segment] of narrationSegments.entries()) {
+    const scene = next.scenes?.[index];
+    let sceneStart = scene?.startFrame;
+    if (!Number.isInteger(sceneStart)) {
+      sceneStart = 0;
+      for (const previous of next.scenes?.slice(0, index) || []) {
+        sceneStart = Math.max(sceneStart, (previous.startFrame ?? sceneStart) + (previous.durationFrames || 0));
+      }
+    }
+    const leadInFrames = Number.isInteger(segment.leadInFrames) ? segment.leadInFrames : 0;
+    const startFrame = Math.max(cursorFrame, Math.max(0, sceneStart - leadInFrames));
+    const assetId = 'generated-narration-' + String(index + 1).padStart(3, '0');
+    const audioFile = path.join(projectRoot, 'assets', 'narration', 'segment-' + String(index + 1).padStart(3, '0') + speechInfo.extension);
+    const receipt = speechProvider === 'fish-audio'
+      ? await generateFishAudioSpeech(segment.text, {
+          outputPath: audioFile,
+          projectRoot,
+          signal,
+          timeoutMs,
+          apiKey: fishSecrets.apiKey,
+          authToken: fishSecrets.authToken,
+          authMode,
+          transport,
+          baseUrl,
+          mcpUrl,
+          mcpTool,
+          model,
+          voiceId: segment.voiceId ?? voiceId,
+          speed,
+          locale: segment.locale ?? locale,
+          pronunciation: segment.pronunciation ?? pronunciation,
+          env,
+          secretStore,
+          ...(fetchImpl ? { fetchImpl } : {}),
+          ...(mcpClientFactory ? { mcpClientFactory } : {})
+        })
+      : await generateSpeech(segment.text, { outputPath: audioFile, projectRoot, signal, timeoutMs });
+    const durationFrames = Math.max(1, Math.ceil(receipt.audio.durationSeconds / secondsPerFrame));
+    const endFrame = startFrame + durationFrames;
+    if (endFrame > next.project.totalDurationFrames) {
+      throw new Error('Generated narration segment ' + (index + 1) + ' extends beyond the project duration; revise the script or increase the target duration before attaching audio.');
+    }
+    const relativeUri = path.relative(projectRoot, audioFile).split(path.sep).join('/');
+    const assetMetadata = {
+      generated: true,
+      provider: receipt.provider,
+      ...(speechProvider === 'fish-audio' ? {
+        transport: receipt.transport,
+        endpoint: receipt.endpoint,
+        baseUrl: receipt.baseUrl,
+        mcpTool: receipt.mcpTool,
+        authMode: receipt.authMode,
+        model: receipt.model,
+        voiceId: receipt.voiceId,
+        speed: receipt.speed,
+        locale: receipt.locale,
+        pronunciationApplied: receipt.pronunciationApplied,
+        providerFreeTier: receipt.baseUrl === FISH_AUDIO_DEFAULT_BASE_URL && receipt.model === FISH_AUDIO_DEFAULT_MODEL,
+        terms: receipt.providerTerms.note
+      } : {}),
+      sampleRate: receipt.audio.sampleRate,
+      channels: receipt.audio.channels,
+      durationSeconds: receipt.audio.durationSeconds,
+      trailingSilenceTrimmedSeconds: receipt.trailingSilenceTrimmed
+    };
+    next.assets = [...(next.assets || []).filter(item => item.id !== assetId), {
+      id: assetId, kind: 'audio', uri: relativeUri, sha256: receipt.sha256, byteSize: receipt.byteSize,
+      source: speechProvider === 'fish-audio' ? 'fish-audio' : 'generated-local-speech',
+      rightsStatus: 'unknown', metadata: assetMetadata
+    }];
+    assetIds.push(assetId);
+    receipts.push(receipt);
+    cues.push({ assetId, kind: 'narration', offsetFrames: startFrame, durationFrames, volume: gain });
+    captions.push({ id: 'narration-caption-' + String(index + 1).padStart(3, '0'), startFrame, endFrame, text: segment.text });
+    cursorFrame = endFrame;
+  }
+
+  next.audio = next.audio || {};
+  const generatedIds = new Set(assetIds);
+  next.audio.tracks = [...(next.audio.tracks || []).filter(cue => !generatedIds.has(cue.assetId)), ...cues];
+  next.captions = [...(next.captions || []).filter(cue => !String(cue.id || '').startsWith('narration-caption-')), ...captions];
+
+  return { project: next, provider: speechInfo.provider, segments: receipts, assetIds, captionCount: captions.length, rightsReviewRequired: true };
+}

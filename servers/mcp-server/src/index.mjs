@@ -7,6 +7,8 @@ import path from 'node:path';
 import { validateProject, routeScenes, runProjectQA, calculateTypeScale } from '../../../packages/core/src/index.mjs';
 import { buildExecutionGraph, validateExecutionGraph } from '../../../packages/orchestrator/src/index.mjs';
 import { evaluateHostReadiness, authorizeProductionStage } from '../../../packages/orchestrator/src/host-readiness.mjs';
+import { createSecretStore } from '../../../packages/orchestrator/src/secret-store.mjs';
+import { generateProjectNarration } from '../../../packages/speech-adapter/src/narration.mjs';
 import { renderHyperFramesProject } from '../../../packages/render-manager/src/index.mjs';
 import { renderMixedProject } from '../../../packages/render-manager/src/mixed-render.mjs';
 import { buildDeliveryPackage, compareDeliveryPackages, discoverEngineProjects } from '../../../packages/delivery-manager/src/index.mjs';
@@ -228,6 +230,35 @@ server.tool('video.run_repair_loop', 'Run the bounded defect-to-patch-to-rerende
   const paths = projectPaths(projectId);
   const result = await runRepairLoop({ projectFile: paths.source, projectRoot: paths.root, quality, maxCyclesOverride: maxCycles, dryRun });
   return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: result.exitCode !== 0 };
+});
+server.tool('video.generate_narration', 'Generate narration audio assets, cues, and captions from a stored project. Defaults to Fish Audio direct API (https://api.fish.audio); supports custom baseUrl, api or mcp transport, and env/secretStore-only api-key, bearer, or local-only none auth (never pass secrets in tool arguments).', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
+  provider: z.enum(['fish-audio', 'local']).default('fish-audio'),
+  transport: z.enum(['api', 'mcp']).optional(),
+  baseUrl: z.string().min(1).max(500).optional(),
+  mcpUrl: z.string().min(1).max(500).optional(),
+  mcpTool: z.string().min(1).max(100).optional(),
+  authMode: z.enum(['auto', 'api-key', 'bearer', 'none']).optional(),
+  model: z.string().min(1).max(120).optional(),
+  voiceId: z.string().min(1).max(120).optional(),
+  speed: z.number().min(0.5).max(2).optional(),
+  locale: z.string().min(2).max(32).optional(),
+  pronunciation: z.array(z.string()).optional(),
+  gain: z.number().min(0).max(4).default(1),
+  timeoutMs: z.number().int().min(1000).max(300000).default(120000)
+}, async ({ projectId, provider, transport, baseUrl, mcpUrl, mcpTool, authMode, model, voiceId, speed, locale, pronunciation, gain, timeoutMs }) => {
+  const paths = projectPaths(projectId), project = JSON.parse(await readFile(paths.source, 'utf8'));
+  const needsSecretStore = provider === 'fish-audio' && String(authMode ?? process.env.FISH_AUDIO_AUTH_MODE ?? 'auto').trim().toLowerCase() !== 'none' && !process.env.FISH_AUDIO_API_KEY && !process.env.FISH_API_KEY && !process.env.FISH_AUDIO_AUTH_TOKEN;
+  const secretStore = needsSecretStore ? createSecretStore() : null;
+  const generated = await generateProjectNarration(project, {
+    projectRoot: paths.root, speechProvider: provider, transport, baseUrl, mcpUrl, mcpTool, authMode,
+    model, voiceId, speed, locale, pronunciation, gain, timeoutMs, env: process.env, secretStore
+  });
+  const validation = validateProject(generated.project);
+  if (!validation.valid) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ validation }, null, 2) }] };
+  await writeFile(paths.source, JSON.stringify(generated.project, null, 2) + '\n');
+  const { project: _updated, ...summary } = generated;
+  return { content: [{ type: 'text', text: JSON.stringify({ ...summary, projectFile: paths.source, projectId, validation }, null, 2) }] };
 });
 server.tool('video.generate_video_clip', 'Generate a local deterministic motion-gradient video clip (FFprobe-verified, rightsStatus: generated).', {
   projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), outputName: z.string().min(1).max(100),
