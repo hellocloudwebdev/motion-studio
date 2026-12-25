@@ -5,5 +5,7 @@ export {
   generateOpenRouterImage, resolveOpenRouterImageOptions, assertValidImagePrompt,
   OPENROUTER_DEFAULT_IMAGE_MODEL, OPENROUTER_IMAGE_TERMS_NOTE
 } from './openrouter-image.mjs';
+export { generateVideoClip, buildVideoClipPlan, DEFAULT_VIDEO_PALETTE, VIDEO_CLIP_TERMS } from './generate-video-clip.mjs';
+export { searchStockVideos, downloadStockVideo, assertValidStockQuery, STOCK_TERMS_NOTE } from './stock-provider.mjs';
 export { attachProviderReceipt, PROVIDER_CAPABILITIES, GENERATED_ASSET_TERMS, GENERATED_ASSET_LICENSE } from './provider-receipt.mjs';
 export { inside } from './runtime.mjs';

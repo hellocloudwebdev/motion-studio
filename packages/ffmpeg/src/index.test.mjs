@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { buildTranscodePlan, buildProbePlan, buildFinalizationPlan, parseProbeOutput, renderCaptions, runMediaCommand, finalizeMedia, buildSceneAssemblyPlan, normalizeAssemblyAudioInputs, assembleScenes, countVideoFrames, buildSolidBasePlan, renderSolidBase, buildLayerCompositePlan, compositeEngineLayers, PLATFORM_EXPORT_PRESETS, resolvePlatformPreset, formatSubtitleForceStyle, validateSubtitleLanguage, buildAudioStemPlan, exportAudioStems } from './index.mjs';
+import { buildTranscodePlan, buildProbePlan, buildFinalizationPlan, parseProbeOutput, renderCaptions, runMediaCommand, finalizeMedia, buildSceneAssemblyPlan, normalizeAssemblyAudioInputs, assembleScenes, countVideoFrames, buildSolidBasePlan, renderSolidBase, buildLayerCompositePlan, compositeEngineLayers, PLATFORM_EXPORT_PRESETS, resolvePlatformPreset, formatSubtitleForceStyle, validateSubtitleLanguage, buildColorGradeFilter, buildAudioStemPlan, exportAudioStems } from './index.mjs';
 
 test('transcode plan uses an argument array and explicit paths', () => {
   const plan = buildTranscodePlan({ input: 'source.mp4', output: 'final.mp4', width: 1920, height: 1080, fps: 30 });
@@ -464,5 +464,29 @@ test('M1.3 exports verified isolated audio stems and M&E alternate mixdown', asy
     assert.equal(exported.verified, true);
     assert.deepEqual(exported.stems.map(stem => stem.kind), ['narration', 'music', 'sfx', 'music-and-sfx', 'mix']);
     assert.ok(exported.stems.every(stem => stem.verified && stem.sampleRate === 48000 && stem.bytes > 0));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('M1.3 colorGrade validates allowlist/ranges and applies real FFmpeg brightness adjustment', async () => {
+  assert.equal(buildColorGradeFilter(null), null);
+  assert.throws(() => buildColorGradeFilter({ brightness: 2 }), /between -1 and 1/);
+  assert.throws(() => buildColorGradeFilter({ lutPath: 'evil.sh' }), /\.cube or \.3dl/);
+  const filter = buildColorGradeFilter({ brightness: 0.3, contrast: 1.2, saturation: 0.8, sharpen: true, vignette: true });
+  assert.match(filter, /eq=brightness=0\.300:contrast=1\.200:saturation=0\.800/);
+  assert.match(filter, /unsharp=/);
+  assert.match(filter, /vignette=/);
+  const root = await mkdtemp(path.join(os.tmpdir(), 'motion-ffmpeg-grade-'));
+  try {
+    const src = path.join(root, 'dark.mp4');
+    const plain = path.join(root, 'plain.mp4');
+    const graded = path.join(root, 'graded.mp4');
+    await runMediaCommand('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x404040:s=160x90:r=30:d=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', src]);
+    await finalizeMedia({ input: src, output: plain, width: 160, height: 90, fps: 30, durationSeconds: 1 });
+    const receipt = await finalizeMedia({ input: src, output: graded, width: 160, height: 90, fps: 30, durationSeconds: 1, colorGrade: { brightness: 0.3 } });
+    assert.equal(receipt.verified, true);
+    assert.match(receipt.colorGrade, /brightness=0\.300/);
+    const plainPx = await rawPixel(plain, 80, 45, 0.2);
+    const gradedPx = await rawPixel(graded, 80, 45, 0.2);
+    assert.ok(gradedPx[0] > plainPx[0] + 40, 'brightness grade lifted luma: plain=' + plainPx[0] + ' graded=' + gradedPx[0]);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { validateProject, estimateTextFit, checkFontAvailability, projectIrSha256 } from '../../core/src/index.mjs';
 import { downsampleEnvelope, envelopeToChartData, validateAudioEnvelope } from '../../ffmpeg/src/audio-reactive.mjs';
 import { renderChartSvg } from './charts.mjs';
+export { buildDesignComponent, buildTitleCardComponent, buildLowerThirdComponent, buildCtaBannerComponent, buildStatCalloutComponent, buildQuoteCardComponent, COMPONENT_LIBRARY } from './components.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_GSAP = path.resolve(__dirname, '../../../node_modules/gsap/dist/gsap.min.js');

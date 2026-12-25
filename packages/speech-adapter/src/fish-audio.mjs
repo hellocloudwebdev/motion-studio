@@ -19,7 +19,7 @@ export function resolveFishAudioOptions(env = process.env, { apiKey, model, voic
 
 // The narration pipeline expects probeable PCM wav, and the shared silence trim
 // re-encodes to pcm_s16le, so request wav from the provider rather than mp3/opus.
-export async function generateFishAudioSpeech(text, { outputPath, projectRoot, signal, timeoutMs = 120_000, apiKey, model, voiceId, speed, locale, pronunciation, fetchImpl = fetch, env = process.env } = {}) {
+export async function generateFishAudioSpeech(text, { outputPath, projectRoot, signal, timeoutMs = 120_000, apiKey, model, voiceId, speed, locale, pronunciation, fetchImpl = fetch, env = process.env, secretStore = null } = {}) {
   assertValidSpeechText(text);
   if (typeof projectRoot !== 'string' || !projectRoot.trim() || typeof outputPath !== 'string' || !outputPath.trim()) throw new Error('A projectRoot and outputPath are required for isolated speech generation.');
   const root = path.resolve(projectRoot), output = path.resolve(outputPath);
@@ -27,7 +27,10 @@ export async function generateFishAudioSpeech(text, { outputPath, projectRoot, s
   await mkdir(path.dirname(output), { recursive: true });
   const realRoot = await realpath(root), realDirectory = await realpath(path.dirname(output));
   if (!inside(realRoot, realDirectory) && realRoot !== realDirectory) throw new Error('Speech output directory escapes the project workspace.');
-  const credentials = resolveFishAudioOptions(env, { apiKey, model, voiceId });
+  const fallbackKey = !apiKey && !env.FISH_AUDIO_API_KEY && !env.FISH_API_KEY && secretStore?.getSecret
+    ? await secretStore.getSecret('FISH_AUDIO_API_KEY')
+    : undefined;
+  const credentials = resolveFishAudioOptions(env, { apiKey: apiKey || fallbackKey || undefined, model, voiceId });
   if (speed !== undefined && (!Number.isFinite(speed) || speed < 0.5 || speed > 2)) throw new Error('prosody speed must be a number between 0.5 and 2.');
   if (locale !== undefined) validateLocaleTag(locale);
   const pronunciationSpecs = parsePronunciationSpecs(pronunciation);

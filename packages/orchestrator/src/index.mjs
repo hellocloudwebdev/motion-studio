@@ -4,6 +4,7 @@ export { loadQualityGates } from './quality-gates.mjs';
 export { defaultRunState, loadRunState, saveRunState, runStatePath, invalidateOnInputChange, computeRepairCyclesFromLedger } from './run-state.mjs';
 export { createSecretStore } from './secret-store.mjs';
 export { assessHostResources, createCheckpoint, loadLatestCheckpoint, pruneCheckpoints, runCancellableTask } from './scheduler.mjs';
+export { runProductionPipeline, loadProjectFile } from './produce.mjs';
 
 const TRANSITIONS = {
   draft: new Set(['planned', 'cancelled']), planned: new Set(['rendering', 'cancelled', 'failed']),

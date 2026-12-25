@@ -5,8 +5,8 @@ import { access, mkdir, stat, writeFile } from 'node:fs/promises';
 // P3.3 deterministic audio-reactive analysis (frame-bound envelope contract).
 export { analyzeAudioEnvelope, downsampleEnvelope, envelopeToChartData } from './audio-reactive.mjs';
 // M1.3 platform export presets and safe subtitle-style helpers.
-export { PLATFORM_EXPORT_PRESETS, resolvePlatformPreset, formatSubtitleForceStyle, validateSubtitleLanguage, validateBitrate, validateAudioSampleRate, validatePixelFormat } from './presets.mjs';
-import { formatSubtitleForceStyle, validateAudioSampleRate, validateBitrate, validatePixelFormat } from './presets.mjs';
+export { PLATFORM_EXPORT_PRESETS, resolvePlatformPreset, formatSubtitleForceStyle, validateSubtitleLanguage, validateBitrate, validateAudioSampleRate, validatePixelFormat, buildColorGradeFilter } from './presets.mjs';
+import { buildColorGradeFilter, formatSubtitleForceStyle, validateAudioSampleRate, validateBitrate, validatePixelFormat } from './presets.mjs';
 
 function assertSafePath(value, label) {
   if (typeof value !== 'string' || !value.trim()) throw new Error(label + ' must be a non-empty path.');
@@ -136,7 +136,7 @@ function buildOverlayChain(overlays, baseLabel, width, height) {
   return { filters, finalLabel: current };
 }
 
-export function buildFinalizationPlan({ input, output, width, height, fps, durationSeconds, videoCodec = 'libx264', audioCodec = 'aac', crf = 18, videoBitrate, maxrate, bufsize, audioBitrate, audioSampleRate, pixelFormat, audioInputs = [], subtitlePath, burnSubtitles = false, subtitleStyle = null, audioRequired = false, overlays = [] } = {}) {
+export function buildFinalizationPlan({ input, output, width, height, fps, durationSeconds, videoCodec = 'libx264', audioCodec = 'aac', crf = 18, videoBitrate, maxrate, bufsize, audioBitrate, audioSampleRate, pixelFormat, audioInputs = [], subtitlePath, burnSubtitles = false, subtitleStyle = null, colorGrade = null, audioRequired = false, overlays = [] } = {}) {
   const base = buildTranscodePlan({ input, output, width, height, fps, videoCodec, audioCodec, crf });
   if (durationSeconds !== undefined && (!Number.isFinite(durationSeconds) || durationSeconds <= 0)) throw new Error('durationSeconds must be a positive finite number.');
   if (!SAFE_VIDEO_CODECS.has(videoCodec) || !SAFE_AUDIO_CODECS.has(audioCodec)) throw new Error('Codec is not in the delivery allowlist.');
@@ -147,6 +147,8 @@ export function buildFinalizationPlan({ input, output, width, height, fps, durat
   const safeAudioSampleRate = validateAudioSampleRate(audioSampleRate);
   const safePixelFormat = validatePixelFormat(pixelFormat);
   const forceStyle = burnSubtitles ? formatSubtitleForceStyle(subtitleStyle) : null;
+  const colorGradeFilter = buildColorGradeFilter(colorGrade);
+  const lutPath = colorGrade?.lutPath ? assertSafePath(colorGrade.lutPath, 'colorGrade.lutPath') : null;
   if (!Array.isArray(audioInputs)) throw new Error('audioInputs must be an array.');
   const normalizedAudio = audioInputs.map((source, index) => {
     const file = assertSafePath(source.path, 'audio input ' + index);
@@ -166,6 +168,10 @@ export function buildFinalizationPlan({ input, output, width, height, fps, durat
   for (const overlay of normalizedOverlays) { args.push('-i', overlay.path); inputs.push(overlay.path); }
   const filters = ['[0:v]scale=' + Math.round(width) + ':' + Math.round(height) + ':force_original_aspect_ratio=decrease,pad=' + Math.round(width) + ':' + Math.round(height) + ':(ow-iw)/2:(oh-ih)/2,fps=' + fps + '[vbase]'];
   let videoLabel = 'vbase';
+  if (colorGradeFilter) {
+    filters.push('[' + videoLabel + ']' + colorGradeFilter + '[vgrade]');
+    videoLabel = 'vgrade';
+  }
   if (subtitlePath && burnSubtitles) {
     const escaped = assertSafePath(subtitlePath, 'subtitle').replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
     const styleOption = forceStyle ? ":force_style='" + forceStyle + "'" : '';
@@ -230,7 +236,7 @@ export function buildFinalizationPlan({ input, output, width, height, fps, durat
   if (durationSeconds !== undefined) args.push('-t', Number(durationSeconds).toFixed(6));
   if (!target.toLowerCase().endsWith('.webm')) args.push('-movflags', '+faststart');
   args.push(target);
-  return { executable: 'ffmpeg', args, input: inputs[0], inputs, output: target, expected: { width: Math.round(width), height: Math.round(height), fps, durationSeconds, videoCodec, audioCodec, audioBitrate: safeAudioBitrate || (audioCodec === 'aac' ? '192k' : null), audioSampleRate: safeAudioSampleRate || null, pixelFormat: safePixelFormat || (videoCodec === 'prores_ks' ? 'yuv422p10le' : 'yuv420p'), videoBitrate: safeVideoBitrate || null, maxrate: safeMaxrate || null, audioRequired, hasAudio: normalizedAudio.length > 0 }, audio: normalizedAudio, overlays: normalizedOverlays, subtitlePath: subtitlePath ? assertSafePath(subtitlePath, 'subtitle') : null, subtitleStyle: forceStyle };
+  return { executable: 'ffmpeg', args, input: inputs[0], inputs, output: target, expected: { width: Math.round(width), height: Math.round(height), fps, durationSeconds, videoCodec, audioCodec, audioBitrate: safeAudioBitrate || (audioCodec === 'aac' ? '192k' : null), audioSampleRate: safeAudioSampleRate || null, pixelFormat: safePixelFormat || (videoCodec === 'prores_ks' ? 'yuv422p10le' : 'yuv420p'), videoBitrate: safeVideoBitrate || null, maxrate: safeMaxrate || null, audioRequired, hasAudio: normalizedAudio.length > 0 }, audio: normalizedAudio, overlays: normalizedOverlays, subtitlePath: subtitlePath ? assertSafePath(subtitlePath, 'subtitle') : null, subtitleStyle: forceStyle, colorGrade: colorGradeFilter, lutPath };
 }
 
 export function runMediaCommand(executable, args, { cwd, signal, onProgress = () => {} } = {}) {
@@ -269,13 +275,14 @@ export async function finalizeMedia(options = {}) {
   await access(plan.input);
   for (const input of plan.inputs.slice(1)) await access(input);
   if (plan.subtitlePath) await access(plan.subtitlePath);
+  if (plan.lutPath) await access(plan.lutPath);
   await mkdir(path.dirname(plan.output), { recursive: true });
   await runMediaCommand(plan.executable, plan.args, options);
   const outputStat = await stat(plan.output);
   if (!outputStat.isFile() || outputStat.size === 0) throw new Error('FFmpeg returned without a non-empty output file.');
   const media = await probeMedia(plan.output, options);
   const result = inspectMedia(media, { width: plan.expected.width, height: plan.expected.height, fps: plan.expected.fps, durationSeconds: plan.expected.durationSeconds, durationToleranceSeconds: 1 / plan.expected.fps + 0.02, audioRequired: plan.expected.audioRequired });
-  const receipt = { output: plan.output, bytes: outputStat.size, verified: result.passed, media: result.media, checks: result, createdAt: new Date().toISOString(), input: plan.input, audio: plan.audio, overlays: plan.overlays, subtitlePath: plan.subtitlePath, subtitleStyle: plan.subtitleStyle };
+  const receipt = { output: plan.output, bytes: outputStat.size, verified: result.passed, media: result.media, checks: result, createdAt: new Date().toISOString(), input: plan.input, audio: plan.audio, overlays: plan.overlays, subtitlePath: plan.subtitlePath, subtitleStyle: plan.subtitleStyle, colorGrade: plan.colorGrade };
   if (!result.passed) throw Object.assign(new Error('Final media failed independent FFprobe inspection.'), { receipt });
   return receipt;
 }

@@ -11,7 +11,9 @@ const CAMERA_FIELDS = new Set(['location', 'lens', 'rotation', 'keyframes']);
 const CAMERA_KEYFRAME_FIELDS = new Set(['frame', 'location', 'rotation']);
 const MATERIAL_FIELDS = new Set(['metallic', 'roughness', 'emission']);
 const MATERIAL_RANGES = { metallic: [0, 1], roughness: [0, 1], emission: [0, 10] };
-const CONTENT_FIELDS = new Set(['primitive', 'object', 'color', 'transform', 'keyframes', 'material', 'particles']);
+const CONTENT_FIELDS = new Set(['primitive', 'object', 'color', 'transform', 'keyframes', 'material', 'particles', 'physics']);
+const PHYSICS_FIELDS = new Set(['collisionPlane', 'rigidBody', 'gravity']);
+const RIGID_BODY_FIELDS = new Set(['type', 'mass', 'friction', 'restitution']);
 // Bounded particle workflow: emit-only Newton particles from the object's
 // volume, rendered as instanced emissive spheres. Deterministic via seed;
 // no collisions/dynamics/baking.
@@ -108,7 +110,27 @@ def make_object(item):
     obj.data.materials.append(material(item['id'] + '-material', item.get('color', '#72F2C2'), item.get('material')))
     keyframe_object(obj, item.get('keyframes', []))
     make_particles(item, obj)
+    make_physics(item, obj)
     return obj
+
+def make_physics(item, obj):
+    physics = item.get('physics')
+    if not physics:
+        return None
+    scene = bpy.context.scene
+    if 'gravity' in physics:
+        scene.gravity = (0.0, 0.0, float(physics['gravity']))
+    rb = physics.get('rigidBody')
+    if rb:
+        bpy.ops.object.select_all(action='DESELECT')
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.rigidbody.object_add(type=rb.get('type', 'ACTIVE'))
+        if obj.rigid_body:
+            obj.rigid_body.mass = float(rb.get('mass', 1.0))
+            obj.rigid_body.friction = float(rb.get('friction', 0.5))
+            obj.rigid_body.restitution = float(rb.get('restitution', 0.2))
+    return physics
 
 def make_particles(item, emitter):
     # Bounded particle workflow: emit-only Newton particles from the emitter
@@ -263,6 +285,24 @@ else:
         aim_at(obj, (0, 0, 0))
 for item in spec['objects']:
     import_asset(item) if 'asset' in item else make_object(item)
+physics_planes = [item.get('physics', {}).get('collisionPlane') for item in spec['objects'] if item.get('physics') and item['physics'].get('collisionPlane') is not None]
+if physics_planes:
+    plane_z = float(physics_planes[0])
+    bpy.ops.mesh.primitive_plane_add(size=20.0, location=(0.0, 0.0, plane_z))
+    floor = bpy.context.object
+    floor.name = 'MotionStudioCollisionFloor'
+    floor.modifiers.new(name='MotionStudioCollision', type='COLLISION')
+    if any(item.get('physics', {}).get('rigidBody') for item in spec['objects']):
+        bpy.ops.rigidbody.object_add(type='PASSIVE')
+if any(item.get('physics') for item in spec['objects']):
+    scene.frame_set(scene.frame_start)
+    try:
+        if scene.rigidbody_world and scene.rigidbody_world.point_cache:
+            scene.rigidbody_world.point_cache.frame_start = scene.frame_start
+            scene.rigidbody_world.point_cache.frame_end = scene.frame_end
+        bpy.ops.ptcache.bake_all(bake=True)
+    except Exception:
+        pass
 os.makedirs(spec['outputDirectory'], exist_ok=True)
 single_frame = spec.get('singleFrame')
 requested_frames = spec.get('frames')
@@ -286,7 +326,7 @@ for frame in frame_list:
     scene.render.filepath = os.path.join(spec['outputDirectory'], 'frame_' + str(frame).zfill(4))
     bpy.ops.render.render(write_still=True)
 with open(spec['metadataPath'], 'w', encoding='utf-8') as handle:
-    json.dump({'width': spec['width'], 'height': spec['height'], 'fpsNumerator': spec['fpsNumerator'], 'fpsDenominator': spec['fpsDenominator'], 'durationFrames': spec['durationFrames'], 'alpha': spec['alpha'], 'quality': spec.get('quality') or {}, 'requestedRenderer': requested_renderer, 'renderer': render_engine, 'particleObjects': [item['id'] for item in spec['objects'] if item.get('particles')], 'blenderVersion': bpy.app.version_string}, handle, indent=2)
+    json.dump({'width': spec['width'], 'height': spec['height'], 'fpsNumerator': spec['fpsNumerator'], 'fpsDenominator': spec['fpsDenominator'], 'durationFrames': spec['durationFrames'], 'alpha': spec['alpha'], 'quality': spec.get('quality') or {}, 'requestedRenderer': requested_renderer, 'renderer': render_engine, 'particleObjects': [item['id'] for item in spec['objects'] if item.get('particles')], 'physicsObjects': [item['id'] for item in spec['objects'] if item.get('physics')], 'blenderVersion': bpy.app.version_string}, handle, indent=2)
 `;
 
 function safeProjectId(value) {
@@ -407,6 +447,38 @@ function validateParticles(particles, label) {
   return { count, seed, size, color, speed };
 }
 
+function validatePhysics(physics, label) {
+  if (!physics || typeof physics !== 'object' || Array.isArray(physics)) throw new Error(label + ' content.physics must be an object when provided.');
+  const unknown = Object.keys(physics).filter(field => !PHYSICS_FIELDS.has(field));
+  if (unknown.length) throw new Error(label + ' content.physics declares unsupported fields: ' + unknown.join(', ') + '. Supported: ' + [...PHYSICS_FIELDS].join(', ') + '.');
+  const out = {};
+  if (physics.gravity !== undefined) {
+    if (!Number.isFinite(physics.gravity) || physics.gravity < -50 || physics.gravity > 50) throw new Error(label + ' content.physics.gravity must be a finite number between -50 and 50.');
+    out.gravity = Number(physics.gravity);
+  }
+  if (physics.collisionPlane !== undefined) {
+    if (typeof physics.collisionPlane === 'boolean') { if (physics.collisionPlane) out.collisionPlane = -1; }
+    else if (Number.isFinite(physics.collisionPlane) && physics.collisionPlane >= -100 && physics.collisionPlane <= 100) out.collisionPlane = Number(physics.collisionPlane);
+    else throw new Error(label + ' content.physics.collisionPlane must be boolean or a z-coordinate between -100 and 100.');
+  }
+  if (physics.rigidBody !== undefined) {
+    const rb = physics.rigidBody;
+    if (!rb || typeof rb !== 'object' || Array.isArray(rb)) throw new Error(label + ' content.physics.rigidBody must be an object.');
+    const rbUnknown = Object.keys(rb).filter(field => !RIGID_BODY_FIELDS.has(field));
+    if (rbUnknown.length) throw new Error(label + ' content.physics.rigidBody declares unsupported fields: ' + rbUnknown.join(', ') + '.');
+    const type = rb.type ?? 'ACTIVE';
+    if (!['ACTIVE', 'PASSIVE'].includes(type)) throw new Error(label + ' content.physics.rigidBody.type must be ACTIVE or PASSIVE.');
+    const mass = rb.mass ?? 1;
+    const friction = rb.friction ?? 0.5;
+    const restitution = rb.restitution ?? 0.2;
+    if (!Number.isFinite(mass) || mass < 0.01 || mass > 1000) throw new Error(label + ' rigidBody.mass must be between 0.01 and 1000.');
+    if (!Number.isFinite(friction) || friction < 0 || friction > 1) throw new Error(label + ' rigidBody.friction must be between 0 and 1.');
+    if (!Number.isFinite(restitution) || restitution < 0 || restitution > 1) throw new Error(label + ' rigidBody.restitution must be between 0 and 1.');
+    out.rigidBody = { type, mass, friction, restitution };
+  }
+  return out;
+}
+
 function buildPrimitiveObject(layer, content, transform, keyframes, materialParams, project) {
   const primitive = content.primitive || content.object;
   if (!primitive) throw new Error('3D layer ' + layer.id + ' must declare a supported primitive or reference an imported asset with layer.assetId.');
@@ -416,6 +488,7 @@ function buildPrimitiveObject(layer, content, transform, keyframes, materialPara
   const object = { id: safeProjectId(layer.id), primitive, color, transform: validatedTransform(transform, '3D layer ' + layer.id), keyframes };
   if (materialParams) object.material = materialParams;
   if (content.particles !== undefined) object.particles = validateParticles(content.particles, '3D layer ' + layer.id);
+  if (content.physics !== undefined) object.physics = validatePhysics(content.physics, '3D layer ' + layer.id);
   return object;
 }
 function buildAssetObject(layer, content, transform, keyframes, materialParams, project, projectRoot) {

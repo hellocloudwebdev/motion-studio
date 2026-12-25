@@ -115,7 +115,7 @@ async function resolveAssetFile(sourceProjectDir, uri) {
   return resolved;
 }
 
-export async function buildDeliveryPackage({ project, projectFile, sourceVideo, projectRoot, outputRoot, renderManifest, editorialAssembly = null, operationHistory = [], audioInputs = [], variantSources = {}, engineProjects = [], overlays = [], subtitleOptions = {}, exportStems, requireCompleteLineage = false, signal } = {}) {
+export async function buildDeliveryPackage({ project, projectFile, sourceVideo, projectRoot, outputRoot, renderManifest, editorialAssembly = null, editorialInterchangePath = null, derivatives = [], operationHistory = [], audioInputs = [], variantSources = {}, engineProjects = [], overlays = [], subtitleOptions = {}, exportStems, colorGrade = null, applyOverlaysOnReflow = true, requireCompleteLineage = false, signal } = {}) {
   if (!project?.project?.id || !project?.delivery?.targets?.length) throw new Error('A valid project and at least one output profile are required.');
   const source = path.resolve(sourceVideo), root = path.resolve(projectRoot);
   let packageRoot = path.resolve(outputRoot || path.join(root, 'deliverables'));
@@ -182,12 +182,35 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
     // variantSources is delivered from its own layout (no pad bars, no
     // layout-reflow-pending limitation). The file is copied into the package,
     // probed and verified against the target dimensions before acceptance.
+    const variantColorGrade = target.colorGrade ?? colorGrade ?? project.delivery.colorGrade ?? null;
     const variantSource = variantSources[target.id];
     if (variantSource?.file) {
       await access(variantSource.file);
-      await copyFile(variantSource.file, output);
-      const probe = await runMediaCommand('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', output], { signal });
-      const media = parseProbeOutput(probe.stdout);
+      const shouldFinalizeReflow = (applyOverlaysOnReflow && deliveryOverlays.length > 0) || Boolean(variantColorGrade);
+      let media;
+      let reflowReceipt = null;
+      if (shouldFinalizeReflow) {
+        reflowReceipt = await finalizeMedia({
+          input: variantSource.file, output, width: target.width, height: target.height, fps, durationSeconds,
+          videoCodec: target.videoCodec || defaultVideoCodec,
+          audioCodec: target.audioCodec || defaultAudioCodec,
+          crf: target.crf ?? 18,
+          ...(target.videoBitrate ? { videoBitrate: target.videoBitrate } : {}),
+          ...(target.maxrate ? { maxrate: target.maxrate } : {}),
+          ...(target.bufsize ? { bufsize: target.bufsize } : {}),
+          ...(target.audioBitrate ? { audioBitrate: target.audioBitrate } : {}),
+          ...(target.audioSampleRate ? { audioSampleRate: target.audioSampleRate } : {}),
+          ...(target.pixelFormat ? { pixelFormat: target.pixelFormat } : {}),
+          ...(variantColorGrade ? { colorGrade: variantColorGrade } : {}),
+          audioInputs, audioRequired: Boolean(target.audioRequired),
+          overlays: applyOverlaysOnReflow ? deliveryOverlays : [], signal
+        });
+        media = reflowReceipt.media;
+      } else {
+        await copyFile(variantSource.file, output);
+        const probe = await runMediaCommand('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', output], { signal });
+        media = parseProbeOutput(probe.stdout);
+      }
       if (Number(media.width) !== target.width || Number(media.height) !== target.height) throw new Error('Reflowed variant for target ' + target.id + ' is ' + media.width + 'x' + media.height + ' but the target requires ' + target.width + 'x' + target.height + '.');
       const mediaAnalysis = await analyzeRenderedMedia({ input: output, media, options: { ocr: false }, signal });
       const metadataVerification = verifyEngineOutputMetadata(media, {
@@ -196,7 +219,7 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
         audioRequired: Boolean(target.audioRequired), audioCodec: target.audioCodec || defaultAudioCodec,
         ...(target.audioSampleRate ? { audioSampleRate: target.audioSampleRate } : {})
       });
-      variants.push({ target, preset: target.preset || null, fit: 'reflow', output, bytes: (await stat(output)).size, verified: variantSource.manifest?.verified === true, media, mediaAnalysis, metadataVerification, reflowed: true, ...(variantSource.manifest?.projectIrSha256 ? { reflowedIrSha256: variantSource.manifest.projectIrSha256 } : {}) });
+      variants.push({ target, preset: target.preset || null, fit: 'reflow', output, bytes: (await stat(output)).size, verified: variantSource.manifest?.verified === true, media, mediaAnalysis, metadataVerification, reflowed: true, overlaysApplied: Boolean(applyOverlaysOnReflow && deliveryOverlays.length > 0), ...(reflowReceipt?.colorGrade ? { colorGrade: reflowReceipt.colorGrade } : {}), ...(variantSource.manifest?.projectIrSha256 ? { reflowedIrSha256: variantSource.manifest.projectIrSha256 } : {}) });
       continue;
     }
     const targetBurnsSubtitles = burnSubtitles && captionFiles.length > 0 && target.burnSubtitles !== false;
@@ -211,6 +234,7 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
       ...(target.audioBitrate ? { audioBitrate: target.audioBitrate } : {}),
       ...(target.audioSampleRate ? { audioSampleRate: target.audioSampleRate } : {}),
       ...(target.pixelFormat ? { pixelFormat: target.pixelFormat } : {}),
+      ...(variantColorGrade ? { colorGrade: variantColorGrade } : {}),
       ...(targetBurnsSubtitles ? { subtitlePath: captionFiles[0], burnSubtitles: true, subtitleStyle } : {}),
       audioInputs, audioRequired: Boolean(target.audioRequired), overlays: deliveryOverlays, signal
     };
@@ -298,6 +322,33 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
   await mkdir(projectBundleRoot, { recursive: true });
   const editorialProjectPath = editorialAssembly ? await assertNoSymlinkPath(packageRoot, path.join(projectBundleRoot, 'editorial-assembly.json')) : null;
   if (editorialProjectPath) await writeFile(editorialProjectPath, Buffer.from(JSON.stringify(editorialAssembly, null, 2) + '\n'));
+  // M1.8 structured package artifacts: optional FCPXML interchange, derivatives,
+  // provenance/source-hashes.json, and evidence/export-verification.json.
+  let packagedInterchangePath = null;
+  if (editorialInterchangePath) {
+    const resolvedInterchange = await realpath(path.resolve(editorialInterchangePath));
+    const allowedInterchangeRoots = [await realpath(path.resolve(root)), await realpath(sourceProjectDir)];
+    if (!allowedInterchangeRoots.some(allowed => contained(allowed, resolvedInterchange))) throw new Error('Editorial interchange path escapes the project workspace: ' + editorialInterchangePath);
+    const xmlBytes = await readFile(resolvedInterchange);
+    packagedInterchangePath = await assertNoSymlinkPath(packageRoot, path.join(projectBundleRoot, 'handoff.fcpxml'));
+    await writeFile(packagedInterchangePath, xmlBytes);
+  }
+  const packagedDerivatives = [];
+  if (Array.isArray(derivatives) && derivatives.length) {
+    const derivRoot = await assertNoSymlinkPath(packageRoot, path.join(assetRoot, 'derivatives'));
+    await mkdir(derivRoot, { recursive: true });
+    const allowedDerivRoots = [await realpath(path.resolve(root)), await realpath(sourceProjectDir)];
+    for (const entry of derivatives) {
+      const srcPath = path.resolve(String(entry?.path || entry || ''));
+      const realSrc = await realpath(srcPath);
+      if (!allowedDerivRoots.some(allowed => contained(allowed, realSrc))) throw new Error('Derivative path escapes the project workspace: ' + srcPath);
+      const dBytes = await readFile(realSrc);
+      const dName = safeFilename(entry?.id || path.basename(realSrc, path.extname(realSrc))) + path.extname(realSrc).slice(0, 12).replace(/[^.a-zA-Z0-9]/g, '');
+      const dDest = await assertNoSymlinkPath(packageRoot, path.join(derivRoot, dName));
+      await writeFile(dDest, dBytes);
+      packagedDerivatives.push({ path: path.relative(packageRoot, dDest).split(path.sep).join('/'), sha256: hashFile(dBytes), byteSize: dBytes.length });
+    }
+  }
   const engineProjectRoot = path.join(projectBundleRoot, 'engine-projects');
   const packagedEngineProjects = [];
   if (engineProjects.length) {
@@ -372,6 +423,33 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
     ffprobe: await runMediaCommand('ffprobe', ['-version'], { signal }).then(result => result.stdout.split(/\r?\n/)[0]).catch(() => null)
   };
   const softwareEvidencePath = await saveEvidence('software-versions.json', softwareVersions);
+  const exportVerificationPath = await saveEvidence('export-verification.json', {
+    schemaVersion: '1.0',
+    projectId: project.project.id,
+    variants: variants.map(v => ({
+      targetId: v.target.id, preset: v.preset ?? null, fit: v.fit, reflowed: Boolean(v.reflowed),
+      overlaysApplied: Boolean(v.overlaysApplied ?? (v.overlays?.length > 0)),
+      metadataVerification: v.metadataVerification ?? null,
+      mediaAnalysisPassed: v.mediaAnalysis?.passed === true
+    })),
+    stemsVerified: exportedStems.every(stem => stem.verified === true),
+    verifiedAt: new Date().toISOString()
+  });
+  const provenanceDir = await assertNoSymlinkPath(packageRoot, path.join(packageRoot, 'provenance'));
+  await mkdir(provenanceDir, { recursive: true });
+  const sourceHashesPath = await assertNoSymlinkPath(packageRoot, path.join(provenanceDir, 'source-hashes.json'));
+  const sourceHashesPayload = {
+    schemaVersion: '1.0',
+    projectId: project.project.id,
+    projectRevision: project.project.revision || 1,
+    canonicalIrSha256: createHash('sha256').update(JSON.stringify(project)).digest('hex'),
+    sourceProjectSha256: hashFile(sourceProjectBytes),
+    portableProjectSha256: hashFile(portableProjectBytes),
+    assets: Object.fromEntries(assetManifest.filter(a => a.included && a.sha256).map(a => [a.id, a.sha256])),
+    engineProjects: Object.fromEntries(packagedEngineProjects.map(ep => [ep.packagePath, ep.sha256])),
+    derivatives: Object.fromEntries(packagedDerivatives.map(d => [d.path, d.sha256]))
+  };
+  await writeFile(sourceHashesPath, JSON.stringify(sourceHashesPayload, null, 2) + '\n');
   // 'approved' is the asset-registry approve-rights vocabulary; a registry
   // approval flow must satisfy delivery acceptance the same as manual clearance.
   const rightsCleared = assetManifest.every(asset => ['cleared', 'user-owned', 'approved'].includes(asset.rightsStatus) || asset.kind === 'generated');
@@ -415,7 +493,7 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
     .filter(variant => variant.fit === 'contain' && variant.target.width * canvas.height !== variant.target.height * canvas.width)
     .map(variant => ({ targetId: variant.target.id, kind: 'layout-reflow-pending', reason: 'Delivered by scaling the ' + canvas.width + 'x' + canvas.height + ' master to fit with black pad bars (contain); layout was not reflowed for this aspect ratio (roadmap P3.3).' }))
     : [];
-  if (variants.some(variant => variant.reflowed) && deliveryOverlays.length) layoutLimitations.push({ targetId: '(reflowed)', kind: 'overlay-not-applied-on-reflow', reason: 'Reflowed variants are rendered from their own IR layout before delivery; the brand logo/overlays are not composited onto them by the delivery step.' });
+  if (variants.some(variant => variant.reflowed && !variant.overlaysApplied) && deliveryOverlays.length) layoutLimitations.push({ targetId: '(reflowed)', kind: 'overlay-not-applied-on-reflow', reason: 'Reflowed variants were opted out of delivery-step brand logo/overlay compositing.' });
   const receipt = {
     schemaVersion: '1.0', projectId: project.project.id, projectRevision: project.project.revision || 1,
     createdAt: new Date().toISOString(),
@@ -424,9 +502,10 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
     variants, thumbnail, stems: exportedStems, artifactLineage,
     captions: captionFiles, captionValidation, sourceProject: { path: projectCopy, sha256: hashFile(sourceProjectBytes), canonicalIrSha256 },
     portableProject: { path: portableProjectPath, sha256: hashFile(portableProjectBytes) },
-    projectBundle: { editorialAssembly: editorialProjectPath ? path.relative(packageRoot, editorialProjectPath).split(path.sep).join('/') : null, engineProjects: packagedEngineProjects },
+    projectBundle: { editorialAssembly: editorialProjectPath ? path.relative(packageRoot, editorialProjectPath).split(path.sep).join('/') : null, editorialInterchange: packagedInterchangePath ? path.relative(packageRoot, packagedInterchangePath).split(path.sep).join('/') : null, engineProjects: packagedEngineProjects, derivatives: packagedDerivatives },
     assetManifest: manifestPath, provenance: project.provenance || { sources: [], software: [], decisions: [] },
-    evidence: { renderManifest: renderEvidencePath, qaReport: qaEvidencePath, editorialAssembly: editorialEvidencePath, operationHistory: operationHistoryPath, softwareVersions: softwareEvidencePath, qaFrames: frameEvidence.length ? path.relative(packageRoot, qaFramesDirectory).split(path.sep).join('/') : null },
+    provenanceHashes: sourceHashesPath,
+    evidence: { renderManifest: renderEvidencePath, qaReport: qaEvidencePath, editorialAssembly: editorialEvidencePath, operationHistory: operationHistoryPath, softwareVersions: softwareEvidencePath, exportVerification: exportVerificationPath, qaFrames: frameEvidence.length ? path.relative(packageRoot, qaFramesDirectory).split(path.sep).join('/') : null },
     renderManifest: renderManifest || null, qaReport: renderManifest?.qa || project.qa || null,
     limitations: [...assetManifest.filter(asset => asset.included === false).map(asset => ({ assetId: asset.id, reason: asset.unresolvedReason || 'Referenced asset could not be packaged.' })), ...layoutLimitations, ...subtitleLimitations]
   };
@@ -446,7 +525,7 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
   ].join('\n') + '\n';
   const reportPath = await assertNoSymlinkPath(packageRoot, path.join(packageRoot, 'DELIVERY-REPORT.md'));
   await writeFile(reportPath, humanReport);
-  const integrityFiles = [...variants.map(variant => variant.output), thumbnail, ...exportedStems.map(stem => stem.output), ...captionFiles, ...assetManifest.filter(asset => asset.included && asset.packagePath).map(asset => path.join(packageRoot, asset.packagePath)), projectCopy, portableProjectPath, manifestPath, ...(editorialProjectPath ? [editorialProjectPath] : []), ...packagedEngineProjects.map(engineProject => path.join(packageRoot, engineProject.packagePath)), ...evidenceFiles, reportPath];
+  const integrityFiles = [...variants.map(variant => variant.output), thumbnail, ...exportedStems.map(stem => stem.output), ...captionFiles, ...assetManifest.filter(asset => asset.included && asset.packagePath).map(asset => path.join(packageRoot, asset.packagePath)), ...packagedDerivatives.map(d => path.join(packageRoot, d.path)), projectCopy, portableProjectPath, manifestPath, sourceHashesPath, ...(editorialProjectPath ? [editorialProjectPath] : []), ...(packagedInterchangePath ? [packagedInterchangePath] : []), ...packagedEngineProjects.map(engineProject => path.join(packageRoot, engineProject.packagePath)), ...evidenceFiles, reportPath];
   const integrity = { schemaVersion: '1.0', projectId: project.project.id, files: [] };
   for (const file of integrityFiles) {
     const bytes = await readFile(file);
@@ -495,7 +574,9 @@ const DETERMINISTIC_DELIVERY_ARTIFACTS = [
   'project-source.json',
   'project-portable.json',
   'asset-manifest.json',
+  'provenance/source-hashes.json',
   'project/editorial-assembly.json',
+  'project/handoff.fcpxml',
   'evidence/editorial-assembly.json',
   'evidence/operation-history.json'
 ];
