@@ -38,6 +38,7 @@ const EXPECTED_TOOLS = [
   'effectcraft.export_lottie',
   'effectcraft.export_timeline',
   'effectcraft.import_timeline',
+  'effectcraft.list_effects',
   'effectcraft.list_fonts'
 ];
 
@@ -58,6 +59,7 @@ const UNGATED_TOOLS = [
   'effectcraft.render_queue',
   'effectcraft.export_lottie',
   'effectcraft.export_timeline',
+  'effectcraft.list_effects',
   'effectcraft.list_fonts'
 ];
 
@@ -105,12 +107,12 @@ function projectFixture() {
   };
 }
 
-test('registers exactly the twenty-three effectcraft tools under one server name', async () => {
+test('registers exactly the twenty-four effectcraft tools under one server name', async () => {
   await withClient(async client => {
     const tools = await client.listTools();
     const names = tools.tools.map(tool => tool.name);
-    assert.equal(names.length, 23, 'exactly twenty-three tools are registered');
-    assert.equal(new Set(names).size, 23, 'no duplicate tool names');
+    assert.equal(names.length, 24, 'exactly twenty-four tools are registered');
+    assert.equal(new Set(names).size, 24, 'no duplicate tool names');
     assert.deepEqual([...names].sort(), [...EXPECTED_TOOLS].sort());
     // Read-only planning tools must not demand approval fields in their schema.
     const plan = tools.tools.find(tool => tool.name === 'effectcraft.plan_scene');
@@ -284,7 +286,7 @@ test('http mode serves the MCP surface on 127.0.0.1 and enforces the optional to
     const listed = await mcpPost(base, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, 'secret-test-token');
     assert.equal(listed.status, 200);
     const names = (listed.json?.result?.tools || []).map(tool => tool.name);
-    assert.equal(names.length, 23);
+    assert.equal(names.length, 24);
     assert.deepEqual([...names].sort(), [...EXPECTED_TOOLS].sort());
 
     const called = await mcpPost(base, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'effectcraft.plan_scene', arguments: { project: projectFixture(), sceneId: 'scene-01' } } }, 'secret-test-token');
@@ -313,7 +315,7 @@ test('http mode without a configured token needs no header', async () => {
     assert.equal(initialized.json?.result?.serverInfo?.name, 'motion-studio-effectcraft');
     const listed = await mcpPost(base, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
     assert.equal(listed.status, 200);
-    assert.equal((listed.json?.result?.tools || []).length, 23);
+    assert.equal((listed.json?.result?.tools || []).length, 24);
   } finally {
     child.kill();
     await new Promise(resolve => child.once('exit', resolve));
@@ -679,5 +681,18 @@ test('live list_fonts queries the headless font catalog', { skip: CLI_AVAILABLE 
     const full = await callToolJson(client, 'effectcraft.list_fonts', {});
     assert.equal(full.isError, false, full.text);
     assert.ok(full.parsed.count >= queried.parsed.count, 'an unfiltered query covers the filtered surface');
+  });
+});
+
+test('live list_effects queries the live EffectCraft effect catalog', { skip: CLI_AVAILABLE ? false : 'effectcraft-cli is required on the host.' }, async () => {
+  await withClient(async client => {
+    const filtered = await callToolJson(client, 'effectcraft.list_effects', { query: 'blur', gpuOnly: true, limit: 20 });
+    assert.equal(filtered.isError, false, filtered.text);
+    assert.ok(filtered.parsed.total >= 1 && filtered.parsed.count <= 20);
+    assert.ok(filtered.parsed.effects.every(fx => fx.gpu === true));
+    const full = await callToolJson(client, 'effectcraft.list_effects', { limit: 10 });
+    assert.equal(full.isError, false, full.text);
+    assert.ok(full.parsed.total >= 100, 'expected full catalog count >= 100, got ' + full.parsed.total);
+    assert.equal(full.parsed.count, 10);
   });
 });
