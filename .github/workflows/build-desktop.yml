@@ -18,15 +18,6 @@ on:
         options:
           - release-quick
           - release-thin
-      platform:
-        description: Platforms to build and package
-        required: false
-        default: both
-        type: choice
-        options:
-          - both
-          - windows
-          - macos
   push:
     tags:
       - "ms-v*"
@@ -56,10 +47,6 @@ jobs:
             arch: arm64
             runner: macos-latest
             bin: opencode-desktop
-    if: >-
-      github.event_name != 'workflow_dispatch' ||
-      inputs.platform == 'both' ||
-      inputs.platform == matrix.os
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
 
