@@ -1,0 +1,18 @@
+{
+  "id": "effectcraft-mcp-reference",
+  "kind": "tutorial",
+  "title": "EffectCraft CLI & Governed MCP Reference",
+  "creator": "Storytold / Motion Studio",
+  "source": "https://github.com/storytold/effectcraft",
+  "retrievedAt": "2026-12-26T00:00:00Z",
+  "usageStatus": "reference-only",
+  "techniques": [
+    "Keep official `effectcraft` MCP separate from governed `motion-studio-effectcraft` (25 tools)",
+    "Query live catalog via `exec effect.list --json` (308 effects on CLI 0.24.1)",
+    "Auto-detect CLI flags (`--headless`, `--automation-read-root`, `--automation-write-root`, `--allow-missing-effects`, `--template`)",
+    "Render `.ectemplate` instances through `effectcraft.render_template` with FFprobe + SHA-256 verification",
+    "Keep arbitrary JavaScript `script`/`script_ui` unexposed (`allowArbitraryScript: false`)"
+  ],
+  "tags": ["effectcraft", "mcp", "compositing", "vfx", "craft-only"],
+  "notes": "Complete EffectCraft comps before FilmCraft editorial assembly. Local version verified: effectcraft-cli 0.24.1."
+}

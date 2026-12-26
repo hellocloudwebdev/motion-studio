@@ -1,0 +1,18 @@
+{
+  "id": "fish-audio-and-providers-reference",
+  "kind": "tutorial",
+  "title": "Fish Audio Direct, Custom Providers & Opt-in Models",
+  "creator": "Fish Audio / Motion Studio",
+  "source": "https://docs.fish.audio/",
+  "retrievedAt": "2026-12-26T00:00:00Z",
+  "usageStatus": "reference-only",
+  "techniques": [
+    "Default narration directly to `https://api.fish.audio` with `--speech-provider local` offline fallback",
+    "Support custom `baseUrl`, `api` or Streamable HTTP `mcp` transport, and `auto`/`api-key`/`bearer`/local-only `none` auth",
+    "Store secrets strictly in `createSecretStore()` (never in `providers.json`, HTML, API responses, CLI args, or git)",
+    "Validate all 7 custom provider slots (`llm`, `image-gen`, `image-search`, `video-gen`, `video-search`, `audio`, `web-search`) for HTTPS or loopback anti-SSRF",
+    "Keep MusicGen, ACE-Step, Stable Audio, and Kokoro models opt-in under `/models` with SHA-256 verification"
+  ],
+  "tags": ["fish-audio", "tts", "providers", "secrets", "models"],
+  "notes": "Live smoke verified on `https://api.fish.audio/v1/tts` (`2.64 s` @ `44.1 kHz`). Paid opt-ins require explicit approval."
+}

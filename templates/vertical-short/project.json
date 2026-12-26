@@ -1,0 +1,113 @@
+{
+  "schemaVersion": "1.0.0",
+  "project": {
+    "id": "vertical-short-starter",
+    "name": "Vertical Short Starter (9:16)",
+    "objective": "A concise 6-second 9:16 vertical social teaser template ready for Reels, Shorts, and TikTok.",
+    "frameRate": { "numerator": 30, "denominator": 1 },
+    "canvas": { "width": 1080, "height": 1920, "pixelAspectRatio": 1, "safeAreaPercent": 8 },
+    "totalDurationFrames": 180,
+    "colorSpace": "Rec.709",
+    "revision": 1
+  },
+  "creative": {
+    "concept": "Hook fast, state one clear benefit, end on a crisp vertical CTA.",
+    "audience": "Mobile-first social viewers",
+    "message": "Ship faster motion videos with deterministic QA.",
+    "mood": ["sharp", "modern", "energetic"],
+    "visualDirection": "Deep slate vertical canvas, high-contrast white headline, mint accent bar inside 9:16 safe areas."
+  },
+  "brand": {
+    "colors": { "background": "#0B1220", "surface": "#162238", "accent": "#34D399", "text": "#F8FAFC", "muted": "#94A3B8" },
+    "fonts": { "display": "Arial", "body": "Arial" }
+  },
+  "assets": [],
+  "scenes": [
+    {
+      "id": "hook",
+      "name": "Vertical hook",
+      "startFrame": 0,
+      "durationFrames": 90,
+      "intent": "Stop the scroll with one bold vertical headline.",
+      "layers": [
+        {
+          "id": "hook-bg",
+          "kind": "shape",
+          "engineHint": "hyperframes",
+          "transform": { "x": 0, "y": 0, "width": 1080, "height": 1920 },
+          "style": { "backgroundColor": "#0B1220", "opacity": 1 }
+        },
+        {
+          "id": "hook-title",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "content": { "text": "Stop guessing.\nShip verified video." },
+          "typography": { "family": "Arial", "sizePx": 86, "weight": 800, "lineHeight": 1.05, "alignment": "center", "safeArea": true },
+          "transform": { "x": 96, "y": 660, "width": 888, "height": 340 },
+          "style": { "color": "#F8FAFC" },
+          "motion": { "preset": "fade-up", "durationFrames": 18 }
+        },
+        {
+          "id": "hook-bar",
+          "kind": "shape",
+          "engineHint": "hyperframes",
+          "transform": { "x": 390, "y": 1030, "width": 300, "height": 10 },
+          "style": { "backgroundColor": "#34D399", "opacity": 1 }
+        }
+      ]
+    },
+    {
+      "id": "cta",
+      "name": "Vertical CTA",
+      "startFrame": 90,
+      "durationFrames": 90,
+      "intent": "Deliver a single readable closing action.",
+      "layers": [
+        {
+          "id": "cta-bg",
+          "kind": "shape",
+          "engineHint": "hyperframes",
+          "transform": { "x": 0, "y": 0, "width": 1080, "height": 1920 },
+          "style": { "backgroundColor": "#162238", "opacity": 1 }
+        },
+        {
+          "id": "cta-headline",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "content": { "text": "Motion Studio" },
+          "typography": { "family": "Arial", "sizePx": 78, "weight": 700, "lineHeight": 1.1, "alignment": "center", "safeArea": true },
+          "transform": { "x": 96, "y": 760, "width": 888, "height": 140 },
+          "style": { "color": "#F8FAFC" },
+          "motion": { "preset": "fade-up", "durationFrames": 16 }
+        },
+        {
+          "id": "cta-sub",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "content": { "text": "Open-source · Craft-only · QA-verified" },
+          "typography": { "family": "Arial", "sizePx": 38, "weight": 500, "lineHeight": 1.25, "alignment": "center", "safeArea": true },
+          "transform": { "x": 96, "y": 930, "width": 888, "height": 90 },
+          "style": { "color": "#34D399" }
+        }
+      ]
+    }
+  ],
+  "captions": [
+    { "startFrame": 8, "endFrame": 84, "text": "Stop guessing. Ship verified video." },
+    { "startFrame": 98, "endFrame": 172, "text": "Motion Studio — open-source and QA-verified." }
+  ],
+  "delivery": {
+    "primaryTargetId": "master-9x16",
+    "targets": [
+      {
+        "id": "master-9x16",
+        "format": "mp4",
+        "width": 1080,
+        "height": 1920,
+        "frameRate": { "numerator": 30, "denominator": 1 },
+        "videoCodec": "h264",
+        "audioCodec": "aac"
+      }
+    ]
+  }
+}

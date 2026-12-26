@@ -1,0 +1,18 @@
+{
+  "id": "hyperframes-gsap-reference",
+  "kind": "tutorial",
+  "title": "HyperFrames 0.8.86 & GSAP 3.14.2 Deterministic 2D Patterns",
+  "creator": "Motion Studio",
+  "source": "https://gsap.com/docs/v3/",
+  "retrievedAt": "2026-12-26T00:00:00Z",
+  "usageStatus": "reference-only",
+  "techniques": [
+    "Convert integer IR frames to deterministic GSAP timeline progress with `motion.keyframes` and `motion.exit`",
+    "Compose nested `composite` group layers with `staggerFrames` and parent-offset safe areas",
+    "Reuse parameterized components (`title-card`, `lower-third`, `cta-banner`, `stat-callout`, `quote-card`)",
+    "Verify system font availability, script coverage, `4.5:1` contrast, and `typography.fitToBox` (`minSizePx` floor)",
+    "Enable `useCache: true` for atomic verified MP4 scene caching keyed by `projectIrSha256` and `compileFingerprint`"
+  ],
+  "tags": ["hyperframes", "gsap", "2d", "typography", "charts"],
+  "notes": "Default local render concurrency is 1 worker. Local assets must pass SHA-256 verification before render."
+}

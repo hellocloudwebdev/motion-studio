@@ -1,12 +1,13 @@
 ---
 name: hyperframes-gsap
-description: Create programmatic 2D motion graphics, kinetic typography and data-driven scenes with HyperFrames and GSAP.
+description: Create deterministic 2D motion graphics, kinetic typography, composite components, and charts with HyperFrames and GSAP.
 ---
+
 # HyperFrames + GSAP
 
-- Use for programmable 2D scenes, typography, shapes, charts and responsive web-layout motion.
-- Convert IR frame timing to deterministic timeline values.
-- Keep scene components modular and data-driven.
-- Use explicit font families, safe areas and output dimensions.
-- Render draft previews first; inspect frame boundaries and transitions before final output.
-- Keep browser setup and CLI versions pinned in the environment report.
+- Use for programmable 2D scenes, typography, `composite` nested group layers (`staggerFrames` + parent-offset safe areas), `radial` gradients, sanitized `clipPath` masks, CSS `filter` effects, and `area`/`donut`/bar charts with dense-label thinning.
+- Reuse parameterized components via `build_design_component` (`title-card`, `lower-third`, `cta-banner`, `stat-callout`, `quote-card`).
+- Convert IR integer frame timing to deterministic GSAP timeline values (`motion.keyframes`, `motion.exit`, 2D `scene.camera`).
+- Use `typography.fitToBox` (`minSizePx` floor), explicit font fallback stacks, safe areas, and `checkFonts` before final renders.
+- Enable `useCache: true` for atomic verified MP4 scene caching (`projectIrSha256` + `compileFingerprint`). Local assets must pass SHA-256 verification.
+- Render draft previews first (`--workers 1`), inspect frame boundaries and transitions, and keep HyperFrames/browser versions pinned via `doctor.mjs`.

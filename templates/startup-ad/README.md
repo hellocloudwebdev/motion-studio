@@ -1,3 +1,3 @@
 # Startup advertisement template
 
-A 60-second, 1920×1080 sample Canonical Video IR project. It is a planning and routing fixture, not a rendered deliverable. Replace sample copy, brand tokens and media references before production.
+A **24-second** (`720` frames @ `30 fps`), `1920×1080` Canonical Video IR project (`startup-ad-acceptance-24s`). It is a planning, routing, and render starter fixture — replace sample copy, brand tokens, and media references before production delivery.
