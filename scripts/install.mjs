@@ -147,9 +147,9 @@ function mcpServers() {
   return {
     'motion-studio': { command: process.execPath, args: [path.join(appRoot, 'scripts', 'mcp-launcher.mjs')] },
     'effectcraft': { command: process.execPath, args: [path.join(appRoot, 'scripts', 'craft-mcp-launcher.mjs'), 'effectcraft'] },
-    'effectcraft-studio': { command: process.execPath, args: [path.join(appRoot, 'scripts', 'craft-studio-mcp-launcher.mjs'), 'effectcraft'] },
+    'motion-studio-effectcraft': { command: process.execPath, args: [path.join(appRoot, 'scripts', 'craft-studio-mcp-launcher.mjs'), 'effectcraft'] },
     'filmcraft': { command: process.execPath, args: [path.join(appRoot, 'scripts', 'craft-mcp-launcher.mjs'), 'filmcraft'] },
-    'filmcraft-studio': { command: process.execPath, args: [path.join(appRoot, 'scripts', 'craft-studio-mcp-launcher.mjs'), 'filmcraft'] }
+    'motion-studio-filmcraft': { command: process.execPath, args: [path.join(appRoot, 'scripts', 'craft-studio-mcp-launcher.mjs'), 'filmcraft'] }
   };
 }
 function uniqueKey(map, base, desired) {

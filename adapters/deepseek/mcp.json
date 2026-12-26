@@ -4,11 +4,19 @@
       "command": "node",
       "args": ["<MOTION_STUDIO_INSTALL>/scripts/mcp-launcher.mjs"]
     },
-    "effectcraft-studio": {
+    "effectcraft": {
+      "command": "node",
+      "args": ["<MOTION_STUDIO_INSTALL>/scripts/craft-mcp-launcher.mjs", "effectcraft"]
+    },
+    "motion-studio-effectcraft": {
       "command": "node",
       "args": ["<MOTION_STUDIO_INSTALL>/scripts/craft-studio-mcp-launcher.mjs", "effectcraft"]
     },
-    "filmcraft-studio": {
+    "filmcraft": {
+      "command": "node",
+      "args": ["<MOTION_STUDIO_INSTALL>/scripts/craft-mcp-launcher.mjs", "filmcraft"]
+    },
+    "motion-studio-filmcraft": {
       "command": "node",
       "args": ["<MOTION_STUDIO_INSTALL>/scripts/craft-studio-mcp-launcher.mjs", "filmcraft"]
     }

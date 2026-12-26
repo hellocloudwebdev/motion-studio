@@ -9,7 +9,7 @@ When a user downloads Motion Studio and runs the installer, Motion Studio instal
 - Check OS/architecture and Node 24+.
 - Install HyperFrames, GSAP, Three.js and FFmpeg/FFprobe through npm and OS package managers.
 - Detect the `effectcraft-cli` and `filmcraft-cli` binaries (env override `EFFECTCRAFT_CLI` / `FILMCRAFT_CLI`, then PATH, then known per-user install roots).
-- Register local stdio MCP servers for every supported host (Cursor/Claude/Codex/ZCode/DeepSeek adapter configs): `motion-studio`, `effectcraft`, `effectcraft-studio`, `filmcraft`, `filmcraft-studio`.
+- Register local stdio MCP servers for every supported host (Cursor/Claude/Codex/ZCode/DeepSeek adapter configs): `motion-studio`, `effectcraft`, `motion-studio-effectcraft`, `filmcraft`, `motion-studio-filmcraft` (keeping Storytold's official `effectcraft`/`filmcraft` separate from Motion Studio's governed servers).
 - Run package doctor and connection preflight.
 - Generate a machine-readable install report with installed/detected/needs-user-action/failed states; a failing run writes a failure record with an idempotent-recovery hint.
 

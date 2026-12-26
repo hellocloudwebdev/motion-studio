@@ -2,11 +2,11 @@
 
 Motion Studio exposes one provider-neutral core through host-specific configuration. The installer registers five local stdio services:
 
-- `motion-studio`: Canonical IR, planning, routing, HyperFrames compilation, rendering, QA, host preflight and stage authorization.
-- `effectcraft`: EffectCraft's headless MCP server through `scripts/craft-mcp-launcher.mjs effectcraft` (`effectcraft-cli mcp`) — pass-through surface.
-- `effectcraft-studio`: Motion Studio's first-party EffectCraft server through `scripts/craft-studio-mcp-launcher.mjs effectcraft` — validated tools, approval-gated mutations, verified renders. See [Craft MCP](CRAFT-MCP-AND-UXP.md).
-- `filmcraft`: FilmCraft's headless MCP server through `scripts/craft-mcp-launcher.mjs filmcraft` (`filmcraft-cli mcp`) — pass-through surface.
-- `filmcraft-studio`: Motion Studio's first-party FilmCraft server through `scripts/craft-studio-mcp-launcher.mjs filmcraft` — validated tools, approval-gated mutations, verified exports. See [Craft MCP](CRAFT-MCP-AND-UXP.md).
+- `motion-studio`: Canonical IR, planning, routing, HyperFrames compilation, rendering, QA, host preflight and stage authorization (`41` tools).
+- `effectcraft`: Storytold's official EffectCraft headless MCP server through `scripts/craft-mcp-launcher.mjs effectcraft` (`effectcraft-cli mcp`, `--headless` auto-detected on newer versions).
+- `motion-studio-effectcraft`: Motion Studio's separate governed EffectCraft server through `scripts/craft-studio-mcp-launcher.mjs effectcraft` (`24` tools — validated tools, approval-gated mutations, verified renders). See [Craft MCP](CRAFT-MCP-AND-UXP.md).
+- `filmcraft`: Storytold's official FilmCraft headless MCP server through `scripts/craft-mcp-launcher.mjs filmcraft` (`filmcraft-cli mcp`, `--headless` auto-detected on newer versions).
+- `motion-studio-filmcraft`: Motion Studio's separate governed FilmCraft server through `scripts/craft-studio-mcp-launcher.mjs filmcraft` (`28` tools — validated tools, approval-gated mutations, verified exports). See [Craft MCP](CRAFT-MCP-AND-UXP.md).
 
 The craft tools remain upstream dependencies; Motion Studio does not fork or reimplement their editor control surfaces (the studio servers wrap the CLIs, they do not replace them).
 

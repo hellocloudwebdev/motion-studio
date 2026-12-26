@@ -8,12 +8,12 @@ Motion Studio ships **two first-party MCP servers** — one per craft engine. Th
 
 | Layer | Server name | Entry | What it is |
 |---|---|---|---|
-| Pass-through | `effectcraft`, `filmcraft` | `scripts/craft-mcp-launcher.mjs` | The craft CLIs' own headless MCP surfaces, unchanged |
-| **Studio (first-party)** | `effectcraft-studio`, `filmcraft-studio` | `scripts/craft-studio-mcp-launcher.mjs` | Validated, approval-gated, verified tools built on the adapter packages |
+| Storytold official (pass-through) | `effectcraft`, `filmcraft` | `scripts/craft-mcp-launcher.mjs` | The craft CLIs' own headless MCP surfaces, unchanged (`--headless` auto-passed on newer versions) |
+| **Motion Studio (first-party)** | `motion-studio-effectcraft`, `motion-studio-filmcraft` | `scripts/craft-studio-mcp-launcher.mjs` | Validated, approval-gated, verified tools built on the adapter packages (legacy names: `effectcraft-studio`, `filmcraft-studio`) |
 
-Both layers launch over stdio from the root `mcp.json`; the studio servers are also registered in `adapters/zcode/mcp.json` and `adapters/deepseek/mcp.json`.
+Both layers launch over stdio from the root `mcp.json`, `adapters/zcode/mcp.json`, and `adapters/deepseek/mcp.json` (alongside `motion-studio`).
 
-## effectcraft-studio (`packages/effectcraft-mcp-server`)
+## `motion-studio-effectcraft` (`packages/effectcraft-mcp-server`, 24 tools)
 
 Read-only / planning (no approval):
 
@@ -22,6 +22,7 @@ Read-only / planning (no approval):
 - `effectcraft.describe_command` — one command's params doc; unknown ids fail with substring near-matches.
 - `effectcraft.inspect_project` — the CLI `info` summary (item tree, active comp, layer stack).
 - `effectcraft.get_property` / `effectcraft.layer_props` — typed property readback (`get` / `props --json`).
+- `effectcraft.list_effects` — live EffectCraft effect catalog (`exec effect.list --json`, 308 effects on 0.24.1) with `query`/`category`/`gpuOnly`/`limit` filters.
 - `effectcraft.list_fonts` — engine font catalogue (`text.fonts`).
 - `effectcraft.plan_scene` — pure IR → engine-command planning through the effectcraft-adapter (comp.new, layer.*, prop.set keyframes, expressions, effects).
 - `effectcraft.render_frame` — single-frame PNG (`render-frame`) with sha256 receipt; `--transparent` supported.
@@ -43,9 +44,9 @@ The engine's JavaScript `script`/`--eval` surface is deliberately NOT exposed (`
 
 Verified live on EffectCraft 0.24.1: `file.newProject` takes no params; `run --json` returns per-step `[{"command": id, "result": …|null}]`; `layer.addMask`/`mask.new` return `{mask: <uid>}`; `renderQueue.render {wait}` returns per-item Done receipts; there is no `export` subcommand (that's FilmCraft).
 
-## filmcraft-studio (`packages/filmcraft-mcp-server`)
+## `motion-studio-filmcraft` (`packages/filmcraft-mcp-server`, 28 tools)
 
-Read-only / planning: `filmcraft.check_engine`, `filmcraft.list_commands`, `filmcraft.describe_command`, `filmcraft.inspect_project`, `filmcraft.inspect_sequence` (activates sequences in a throwaway temp copy so the producer's project is never modified), `filmcraft.inspect_mixer` (strips: volume/pan/mute/solo/automation mode), `filmcraft.list_tts_voices` (voice package state + missingBytes), `filmcraft.render_frame`, `filmcraft.probe_media` (never `--allow-offline`), `filmcraft.plan_editorial_assembly`.
+Read-only / planning: `filmcraft.check_engine`, `filmcraft.list_commands`, `filmcraft.describe_command`, `filmcraft.inspect_project`, `filmcraft.inspect_sequence` (activates sequences in a throwaway temp copy so the producer's project is never modified), `filmcraft.inspect_mixer` (strips: volume/pan/mute/solo/automation mode), `filmcraft.list_export_presets` (`export --list-presets`, 45 built-in presets on 0.20.1), `filmcraft.list_tts_voices` (voice package state + missingBytes), `filmcraft.render_frame`, `filmcraft.probe_media` (never `--allow-offline`), `filmcraft.plan_editorial_assembly`.
 
 Mutations (approval required):
 
@@ -57,7 +58,7 @@ Mutations (approval required):
 
 Verified artifact generation (no approval):
 
-- `filmcraft.export_master` (`h264|hevc|prores|dnxhr|png|wav`) — offline media fails closed with the `offlineMedia` list and is never certified; independent FFprobe verification + sha256 receipt.
+- `filmcraft.export_master` (`h264|hevc|prores|dnxhr|apv|mjpeg|mxf-op1a|mxf-opatom|png|wav|aac|mp3`) — offline media fails closed with the `offlineMedia` list and is never certified; independent FFprobe verification + sha256 receipt.
 - `filmcraft.export_captions` (srt/vtt/scc/mcc/stl/ttml/dfxp, parseability receipt) and `filmcraft.export_frame` (png/jpeg/tiff/bmp) — both sha256-receipted, overwrite-refusing; both target the saved-active sequence (the engine has no sequenceId parameter for them).
 
 Verified live on FilmCraft 0.20.1: `export` appends plain text after its JSON receipt; `sequence.open` does not persist across CLI processes; `timeline.place` returns `{clips, placed}` with video+linked-audio clip ids; `captions.newTrack`/`captions.add` return stable track/cue ids (C1/C2 labels re-assign in reverse creation order — only ids are stable handles); `essentialSound.autoMatch` refuses untyped clips (the tool classifies first and reports it); `tts.create` works with built-in basic voices without the big voice package.
