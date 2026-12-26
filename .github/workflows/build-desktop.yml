@@ -1,0 +1,100 @@
+name: Build Motion Studio Desktop
+
+# Builds the native Rust/Rune Motion Studio Desktop binary (OpenCode v2.6.7 fork,
+# MIT License) under opencode/packages/desktop/ on standard GitHub-hosted runners.
+# Trigger manually via workflow_dispatch or by pushing a `ms-v*` tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Cargo profile (release-quick fits GitHub-hosted runners cleanly)
+        required: false
+        default: release-quick
+        type: choice
+        options:
+          - release-quick
+          - release-thin
+  push:
+    tags:
+      - "ms-v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  OPENCODE_RUNE_VERSION: "1.0.0-alpha.1"
+  OPENCODE_RUNE_BUILD_CHANNEL: "dev"
+  OPENCODE_RUNE_WINDOW_TITLE: "Motion Studio Desktop"
+  OPENCODE_RUNE_BUNDLE_ID: "com.hellocloudwebdev.motion-studio-desktop"
+  OPENCODE_RUNE_URL_SCHEME: "motionstudio"
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }}-${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            arch: x64
+            runner: windows-latest
+            bin: opencode-desktop.exe
+          - os: linux
+            arch: x64
+            runner: ubuntu-latest
+            bin: opencode-desktop
+          - os: macos
+            arch: arm64
+            runner: macos-latest
+            bin: opencode-desktop
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        working-directory: opencode/packages/desktop
+        shell: bash
+        run: rustup toolchain install
+
+      - name: Install Linux native build dependencies
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang cmake pkg-config nasm binutils zstd jq \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev
+
+      - name: Build native Motion Studio Desktop binary
+        working-directory: opencode/packages/desktop
+        shell: bash
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'release-quick' }}
+        run: |
+          cargo build --locked -p opencode-desktop --profile "$BUILD_PROFILE"
+
+      - name: Stage binary, kit, and license notices
+        shell: bash
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'release-quick' }}
+          BIN_NAME: ${{ matrix.bin }}
+        run: |
+          OUT="$RUNNER_TEMP/motion-studio-desktop-${{ matrix.os }}-${{ matrix.arch }}"
+          mkdir -p "$OUT"
+          cp "opencode/packages/desktop/target/$BUILD_PROFILE/$BIN_NAME" "$OUT/"
+          cp -r opencode/motion-studio-kit "$OUT/"
+          cp opencode/LICENSE "$OUT/OPENCODE-LICENSE"
+          cp opencode/packages/desktop/THIRD_PARTY_NOTICES.md "$OUT/"
+
+      - name: Upload Desktop artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: motion-studio-desktop-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/motion-studio-desktop-${{ matrix.os }}-${{ matrix.arch }}
+          retention-days: 30

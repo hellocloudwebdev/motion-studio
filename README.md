@@ -4,6 +4,15 @@
 
 > **Current milestone: 1.0.0-alpha.1.** Milestones 0.5–0.8 added evidence-driven QA, verified production approvals, governed asset intake and local media derivatives; 0.9 adds frame-accurate editorial assembly planning; 1.0 adds FCPXML interchange export with provenance. Motion Studio runs a **craft-only specialist/editorial stack**: the free open-source **EffectCraft + FilmCraft** tools handle compositing/VFX and editorial assembly.
 
+## Unified Desktop Client (`opencode/`)
+
+This public repository also embeds the customized **OpenCode (Rune) Desktop & core system** (`anomalyco/opencode` v2.6.7, MIT License — full attribution preserved in [`opencode/LICENSE`](opencode/LICENSE) and [`opencode/packages/desktop/THIRD_PARTY_NOTICES.md`](opencode/packages/desktop/THIRD_PARTY_NOTICES.md)) under [`opencode/`](opencode/):
+- **`opencode/packages/desktop/`** — native Rust/Rune GPU desktop client with the built-in **`motion-studio`** plugin (`packages/desktop/plugins/motion-studio/`, zero Rust forks needed; `/motion` slash command, doctor readiness, loopback runtime health, and V2 `mcp.servers` copy).
+- **`opencode/motion-studio-kit/`** — OpenCode V2 `opencode.jsonc` template, 15 agent role files, and 9 skills.
+- **`opencode/packages/`** — complete OpenCode TypeScript/Bun/Rust engine (`core`, `server`, `ai`, `ai-rs`, `cli`, `cli-rs`, `ui`, `theme`, `plugin`, `sdk`).
+- **`.github/workflows/build-desktop.yml`** — builds branded **Motion Studio Desktop** binaries (`windows-latest`, `ubuntu-latest`, `macos-latest`) via GitHub Actions (`workflow_dispatch` or `ms-v*` tags).
+- **`adapters/opencode/`** — standalone V2 MCP adapter config for connecting stock OpenCode Desktop/CLI as well.
+
 ## Install on a new PC
 
 **Windows PowerShell**
