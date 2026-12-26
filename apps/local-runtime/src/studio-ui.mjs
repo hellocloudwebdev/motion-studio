@@ -6,7 +6,7 @@
 // focus rings, tabular numerals, responsive sidebar layout).
 
 export function renderStudioUiHtml({ initialView = 'overview' } = {}) {
-  const safeView = ['overview', 'workbench', 'providers', 'models'].includes(initialView) ? initialView : 'overview';
+  const safeView = ['overview', 'chat', 'workbench', 'providers', 'models'].includes(initialView) ? initialView : 'overview';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -232,10 +232,103 @@ export function renderStudioUiHtml({ initialView = 'overview' } = {}) {
     max-height: 360px;
     color: #cbd5e1;
   }
+  .chat-layout {
+    display: grid;
+    grid-template-columns: 240px 1fr;
+    gap: 16px;
+    min-height: calc(100vh - 160px);
+  }
+  .chat-sessions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sess-item {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    width: 100%;
+    text-align: left;
+    padding: 9px 10px;
+    border-radius: 6px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+  }
+  .sess-item:hover { background: var(--surface); color: var(--text); }
+  .sess-item[aria-current="true"] { background: var(--surface); border-color: var(--line); color: var(--text); }
+  .chat-main {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--surface);
+    overflow: hidden;
+    min-height: 520px;
+  }
+  .chat-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    background: var(--sidebar);
+  }
+  .chat-feed {
+    flex: 1;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    overflow-y: auto;
+    max-height: calc(100vh - 320px);
+  }
+  .msg {
+    padding: 10px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    max-width: 92%;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .msg.user { align-self: flex-end; background: #162a3a; border-color: #264863; }
+  .msg.assistant { align-self: flex-start; background: #121720; }
+  .tool-card {
+    align-self: flex-start;
+    width: 100%;
+    padding: 8px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: #0e131b;
+    font-size: 12px;
+  }
+  .tool-card summary { cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .approval-box {
+    padding: 12px 14px;
+    border-top: 1px solid rgba(245,158,11,.45);
+    background: rgba(245,158,11,.08);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .chat-compose {
+    padding: 12px 14px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+    background: var(--sidebar);
+  }
+  .chat-compose textarea { min-height: 52px; max-height: 160px; flex: 1; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
   @media (max-width: 820px) {
-    .app { grid-template-columns: 1fr; }
+    .app, .chat-layout { grid-template-columns: 1fr; }
     aside { border-right: 0; border-bottom: 1px solid var(--line); padding: 14px; }
     nav { flex-direction: row; flex-wrap: wrap; }
     .nav-btn { width: auto; }
@@ -252,6 +345,10 @@ export function renderStudioUiHtml({ initialView = 'overview' } = {}) {
       Motion Studio
     </div>
     <nav aria-label="Workspace">
+      <button type="button" class="nav-btn" data-view="chat" aria-current="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        Agent Chat
+      </button>
       <button type="button" class="nav-btn" data-view="overview" aria-current="false">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
         Projects
@@ -299,6 +396,7 @@ export function renderStudioUiHtml({ initialView = 'overview' } = {}) {
   const TOKEN_KEY = 'ms_runtime_token';
   const VIEW_TITLES = {
     overview: 'Projects',
+    chat: 'Agent Chat Harness',
     workbench: 'IR Workbench',
     providers: 'Providers & API Settings',
     models: 'Optional Audio & Music Models'
@@ -306,7 +404,9 @@ export function renderStudioUiHtml({ initialView = 'overview' } = {}) {
   let activeView = document.body.dataset.initialView || 'overview';
   let providerGroup = 'all';
   let modelCategory = 'all';
-  let cache = { overview: null, providers: null, models: null };
+  let cache = { overview: null, providers: null, models: null, sessions: [], activeSession: null };
+  let streamingDelta = '';
+  let chatBusy = false;
   let workbenchText = '';
 
   const authForm = document.getElementById('auth-form');
@@ -365,12 +465,19 @@ export function renderStudioUiHtml({ initialView = 'overview' } = {}) {
 
   async function refreshAll() {
     try {
-      const [overview, providers, models] = await Promise.all([
+      const [overview, providers, models, sessData] = await Promise.all([
         api('GET', '/api/overview'),
         api('GET', '/api/providers'),
-        api('GET', '/api/models')
+        api('GET', '/api/models'),
+        api('GET', '/api/chat/sessions')
       ]);
-      cache = { overview, providers, models };
+      cache.overview = overview;
+      cache.providers = providers;
+      cache.models = models;
+      cache.sessions = sessData.sessions || [];
+      if (!cache.activeSession && cache.sessions.length) {
+        cache.activeSession = await api('GET', '/api/chat/sessions/' + encodeURIComponent(cache.sessions[0].id)).catch(() => null);
+      }
       lockBtn.hidden = false;
       backendLabel.textContent = 'Vault: ' + (providers.secretBackend || 'local');
       clearBanner();
@@ -391,9 +498,183 @@ export function renderStudioUiHtml({ initialView = 'overview' } = {}) {
       return;
     }
     if (activeView === 'overview') return renderOverview();
+    if (activeView === 'chat') return renderChat();
     if (activeView === 'workbench') return renderWorkbench();
     if (activeView === 'providers') return renderProviders();
     if (activeView === 'models') return renderModels();
+  }
+
+  async function sendChatAction(endpoint, payload) {
+    if (!cache.activeSession || chatBusy) return;
+    chatBusy = true;
+    streamingDelta = '';
+    renderChat();
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer ' + getToken(),
+          'Content-Type': 'application/json',
+          'Accept': 'application/x-ndjson'
+        },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || ('Chat request failed (' + res.status + ')'));
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split(/\\r?\\n/);
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const evt = JSON.parse(line);
+          if (evt.type === 'assistant_delta') {
+            streamingDelta += evt.delta || '';
+            const liveEl = document.getElementById('live-assistant-delta');
+            if (liveEl) liveEl.textContent = streamingDelta;
+          } else if (evt.type === 'snapshot' && evt.session) {
+            cache.activeSession = evt.session;
+          } else if (evt.type === 'error') {
+            showBanner(evt.error || 'Agent turn failed.', 'err');
+          }
+        }
+      }
+      const listRes = await api('GET', '/api/chat/sessions');
+      cache.sessions = listRes.sessions || [];
+    } catch (err) {
+      showBanner(err.message, 'err');
+    } finally {
+      chatBusy = false;
+      streamingDelta = '';
+      renderChat();
+    }
+  }
+
+  function renderChat() {
+    const llmSlot = (cache.providers?.slots || []).find(s => s.id === 'llm') || {};
+    const sess = cache.activeSession;
+    const newBtn = el('button', { type: 'button', class: 'primary', style: 'width:100%;justify-content:center', text: 'New Chat', onclick: async () => {
+      try {
+        const created = await api('POST', '/api/chat/sessions', { mode: sess?.mode || 'build', permissionMode: sess?.permissionMode || 'ask', projectId: sess?.projectId || null });
+        cache.activeSession = created;
+        const listRes = await api('GET', '/api/chat/sessions');
+        cache.sessions = listRes.sessions || [];
+        renderChat();
+      } catch (err) { showBanner(err.message, 'err'); }
+    }});
+    const sideList = el('div', { class: 'chat-sessions' }, [
+      newBtn,
+      ...cache.sessions.map(s => el('button', {
+        type: 'button', class: 'sess-item', 'aria-current': String(sess?.id === s.id),
+        onclick: async () => {
+          try { cache.activeSession = await api('GET', '/api/chat/sessions/' + encodeURIComponent(s.id)); renderChat(); }
+          catch (err) { showBanner(err.message, 'err'); }
+        }
+      }, [
+        el('span', { style: 'font-weight:500;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', text: s.title || s.id }),
+        el('span', { class: 'mono', style: 'color:var(--muted);font-size:11px', text: s.mode + ' · ' + (s.hasPendingApproval ? 'approval pending' : (s.messageCount + ' msgs')) })
+      ]))
+    ]);
+
+    const main = el('div', { class: 'chat-main' });
+    if (!sess) {
+      main.appendChild(el('div', { class: 'empty', style: 'margin:auto;border:0;background:transparent' }, [
+        el('div', { text: 'Start a new chat session to plan, inspect, generate audio/assets, or run productions with your configured LLM (' + (llmSlot.provider || 'openrouter') + ' / ' + (llmSlot.model || 'unset') + ').' })
+      ]));
+      content.replaceChildren(el('div', { class: 'chat-layout' }, [sideList, main]));
+      return;
+    }
+
+    const modeSel = el('select', { 'aria-label': 'Agent mode' }, ['build', 'plan'].map(m => el('option', { value: m, selected: m === sess.mode, text: m === 'plan' ? 'Plan (read-only)' : 'Build (execute)' })));
+    const permSel = el('select', { 'aria-label': 'Permission mode' }, [['ask', 'Ask approvals'], ['allow-workspace', 'Auto-workspace']].map(([v, t]) => el('option', { value: v, selected: v === sess.permissionMode, text: t })));
+    const projSel = el('select', { 'aria-label': 'Active project' }, [
+      el('option', { value: '', selected: !sess.projectId, text: 'No active project' }),
+      ...(cache.overview?.projects || []).map(p => el('option', { value: p.id, selected: p.id === sess.projectId, text: p.id }))
+    ]);
+    const bar = el('div', { class: 'chat-bar' }, [
+      el('div', { class: 'btn-row' }, [modeSel, permSel, projSel]),
+      el('div', { class: 'btn-row' }, [
+        el('button', { type: 'button', class: 'badge mono', text: (llmSlot.provider || 'openrouter') + ' · ' + (llmSlot.model || 'unset'), onclick: () => { activeView = 'providers'; providerGroup = 'ai'; renderView(); } }),
+        el('button', { type: 'button', text: 'Fork', onclick: async () => {
+          const forked = await api('POST', '/api/chat/sessions/' + encodeURIComponent(sess.id) + '/fork', {});
+          cache.activeSession = forked;
+          cache.sessions = (await api('GET', '/api/chat/sessions')).sessions || [];
+          renderChat();
+        }}),
+        el('button', { type: 'button', class: 'danger', text: 'Delete', onclick: async () => {
+          await api('DELETE', '/api/chat/sessions/' + encodeURIComponent(sess.id));
+          cache.sessions = (await api('GET', '/api/chat/sessions')).sessions || [];
+          cache.activeSession = cache.sessions.length ? await api('GET', '/api/chat/sessions/' + encodeURIComponent(cache.sessions[0].id)) : null;
+          renderChat();
+        }})
+      ])
+    ]);
+
+    const feed = el('div', { class: 'chat-feed' });
+    for (const msg of sess.messages || []) {
+      if (msg.role === 'user') {
+        feed.appendChild(el('div', { class: 'msg user', text: msg.content || '' }));
+      } else if (msg.role === 'assistant') {
+        if (msg.content) feed.appendChild(el('div', { class: 'msg assistant', text: msg.content }));
+        for (const tc of msg.toolCalls || []) {
+          feed.appendChild(el('details', { class: 'tool-card' }, [
+            el('summary', {}, [el('span', { class: 'mono', text: 'call · ' + tc.name }), el('span', { class: 'mono', style: 'color:var(--muted)', text: tc.id || '' })]),
+            el('pre', { class: 'output-pre mono', style: 'margin-top:8px;max-height:180px', text: JSON.stringify(tc.args ?? {}, null, 2) })
+          ]));
+        }
+      } else if (msg.role === 'tool') {
+        feed.appendChild(el('details', { class: 'tool-card' }, [
+          el('summary', {}, [el('span', { class: 'mono', text: 'result · ' + (msg.name || '') }), el('span', { class: 'mono', style: 'color:var(--muted)', text: msg.toolCallId || '' })]),
+          el('pre', { class: 'output-pre mono', style: 'margin-top:8px;max-height:220px', text: String(msg.content || '') })
+        ]));
+      }
+    }
+    if (chatBusy) {
+      feed.appendChild(el('div', { id: 'live-assistant-delta', class: 'msg assistant', text: streamingDelta || 'Thinking...' }));
+    }
+    main.appendChild(bar);
+    main.appendChild(feed);
+
+    if (sess.pendingApproval && !chatBusy) {
+      const p = sess.pendingApproval;
+      main.appendChild(el('div', { class: 'approval-box' }, [
+        el('div', {}, [
+          el('div', { style: 'font-weight:600', text: 'Approval required: ' + p.toolName + ' (' + p.risk + ')' }),
+          el('div', { class: 'mono', style: 'color:var(--muted);margin-top:2px', text: JSON.stringify(p.args ?? {}) })
+        ]),
+        el('div', { class: 'btn-row' }, [
+          el('button', { type: 'button', class: 'danger', text: 'Deny', onclick: () => sendChatAction('/api/chat/sessions/' + encodeURIComponent(sess.id) + '/approve', { approvalId: p.approvalId, decision: 'deny', args: p.args, mode: modeSel.value, permissionMode: permSel.value }) }),
+          el('button', { type: 'button', class: 'primary', text: 'Approve & Run', onclick: () => sendChatAction('/api/chat/sessions/' + encodeURIComponent(sess.id) + '/approve', { approvalId: p.approvalId, decision: 'allow', args: p.args, mode: modeSel.value, permissionMode: permSel.value }) })
+        ])
+      ]));
+    }
+
+    const input = el('textarea', { placeholder: 'Ask Motion Studio to plan, inspect, generate narration, build components, or produce a video...', 'aria-label': 'Chat message', disabled: chatBusy });
+    const sendMsg = () => {
+      const text = input.value.trim();
+      if (!text || chatBusy) return;
+      input.value = '';
+      sendChatAction('/api/chat/sessions/' + encodeURIComponent(sess.id) + '/message', { message: text, mode: modeSel.value, permissionMode: permSel.value, projectId: projSel.value || null });
+    };
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMsg(); }
+    });
+    main.appendChild(el('div', { class: 'chat-compose' }, [
+      input,
+      chatBusy
+        ? el('button', { type: 'button', class: 'danger', text: 'Stop', onclick: () => api('POST', '/api/chat/sessions/' + encodeURIComponent(sess.id) + '/cancel', {}).catch(() => {}) })
+        : el('button', { type: 'button', class: 'primary', text: 'Send', onclick: sendMsg })
+    ]));
+
+    content.replaceChildren(el('div', { class: 'chat-layout' }, [sideList, main]));
+    feed.scrollTop = feed.scrollHeight;
   }
 
   function renderOverview() {

@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -135,5 +136,143 @@ test('local runtime serves Motion Studio frontend UI, provider settings, and opt
     await once(child, 'exit').catch(() => {});
     await rm(cfgDir, { recursive: true, force: true });
     await rm(modelsDir, { recursive: true, force: true });
+  }
+});
+
+test('local runtime serves chat harness UI and manages persistent sessions behind bearer auth', async () => {
+  const port = await freePort(), token = 'local-runtime-test-token-0123456789abcdef';
+  const cfgDir = await mkdtemp(path.join(os.tmpdir(), 'ms-runtime-chat-cfg-'));
+  const sessDir = await mkdtemp(path.join(os.tmpdir(), 'ms-runtime-chat-sess-'));
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, MOTION_STUDIO_PORT: String(port), MOTION_STUDIO_TOKEN: token, MOTION_STUDIO_CONFIG_DIR: cfgDir, MOTION_STUDIO_SESSIONS_DIR: sessDir },
+    shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+  });
+  try {
+    await waitForReady(child);
+    const origin = 'http://127.0.0.1:' + port;
+    const chatHtml = await (await fetch(origin + '/chat')).text();
+    assert.match(chatHtml, /Agent Chat/);
+    assert.equal((await fetch(origin + '/api/chat/sessions')).status, 401);
+
+    const createdRes = await fetch(origin + '/api/chat/sessions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Smoke Chat', mode: 'plan', permissionMode: 'ask' })
+    });
+    assert.equal(createdRes.status, 201);
+    const created = await createdRes.json();
+    assert.equal(created.mode, 'plan');
+
+    const listed = await (await fetch(origin + '/api/chat/sessions', { headers: { authorization: 'Bearer ' + token } })).json();
+    assert.equal(listed.sessions.length, 1);
+
+    const forked = await (await fetch(origin + '/api/chat/sessions/' + created.id + '/fork', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({})
+    })).json();
+    assert.notEqual(forked.id, created.id);
+
+    const deleted = await fetch(origin + '/api/chat/sessions/' + forked.id, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + token }
+    });
+    assert.equal(deleted.status, 200);
+  } finally {
+    child.kill();
+    await once(child, 'exit').catch(() => {});
+    await rm(cfgDir, { recursive: true, force: true });
+    await rm(sessDir, { recursive: true, force: true });
+  }
+});
+
+test('local runtime streams NDJSON chat turns, gates write approval, and isolates saved API keys on override', async () => {
+  const port = await freePort(), token = 'local-runtime-test-token-0123456789abcdef';
+  const cfgDir = await mkdtemp(path.join(os.tmpdir(), 'ms-runtime-e2e-cfg-'));
+  const sessDir = await mkdtemp(path.join(os.tmpdir(), 'ms-runtime-e2e-sess-'));
+  const savedSecret = 'sk-openrouter-must-never-leak-to-override';
+  const seenAuthHeaders = [];
+  let llmStep = 0;
+
+  const mockLlm = http.createServer(async (req, res) => {
+    seenAuthHeaders.push(req.headers.authorization || req.headers['x-api-key'] || '');
+    for await (const _chunk of req) {}
+    llmStep += 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const sendSse = obj => res.write('data: ' + JSON.stringify(obj) + '\n\n');
+    if (llmStep === 1) {
+      sendSse({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'tc-read-1', function: { name: 'calculate_type_scale', arguments: '{"width":1920,"height":1080}' } }] }, finish_reason: 'tool_calls' }] });
+    } else if (llmStep === 2) {
+      sendSse({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'tc-write-1', function: { name: 'save_project', arguments: '{"projectId":"e2e-smoke","project":{}}' } }] }, finish_reason: 'tool_calls' }] });
+    } else {
+      sendSse({ choices: [{ delta: { content: 'Validated and finished.' }, finish_reason: 'stop' }] });
+    }
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  mockLlm.listen(0, '127.0.0.1');
+  await once(mockLlm, 'listening');
+  const mockUrl = 'http://127.0.0.1:' + mockLlm.address().port + '/v1';
+
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, MOTION_STUDIO_PORT: String(port), MOTION_STUDIO_TOKEN: token, MOTION_STUDIO_CONFIG_DIR: cfgDir, MOTION_STUDIO_SESSIONS_DIR: sessDir },
+    shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+  });
+  const readNdjson = async response => {
+    const raw = await response.text();
+    return raw.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+  };
+  try {
+    await waitForReady(child);
+    const origin = 'http://127.0.0.1:' + port;
+    // Save a secret on the default OpenRouter LLM slot.
+    const saveProv = await fetch(origin + '/api/providers', {
+      method: 'PUT',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ slots: { llm: { provider: 'openrouter', enabled: true, apiKey: savedSecret } } })
+    });
+    assert.equal(saveProv.status, 200);
+
+    const session = await (await fetch(origin + '/api/chat/sessions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Mock E2E', mode: 'build', permissionMode: 'ask' })
+    })).json();
+
+    // First turn overrides provider+baseUrl to loopback mock -> must NOT forward savedSecret.
+    const msgRes = await fetch(origin + '/api/chat/sessions/' + session.id + '/message', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'application/x-ndjson' },
+      body: JSON.stringify({ message: 'Compute type scale and try saving', provider: 'custom', baseUrl: mockUrl, model: 'mock-model' })
+    });
+    assert.equal(msgRes.status, 200);
+    const events1 = await readNdjson(msgRes);
+    assert.ok(events1.some(e => e.type === 'tool_result' && e.name === 'calculate_type_scale'), 'read tool should execute autonomously');
+    const approvalEvt = events1.find(e => e.type === 'tool_approval_required');
+    assert.ok(approvalEvt, 'write tool must pause for approval in ask mode');
+    const snap1 = events1.find(e => e.type === 'snapshot');
+    assert.equal(snap1.status, 'awaiting-approval');
+    assert.ok(seenAuthHeaders.every(h => !h.includes(savedSecret)), 'saved secret must never be forwarded to an overridden provider/baseUrl');
+
+    // Approve using exact returned approvalId + args -> save_project runs validation (invalid empty project, no disk write) and resumes.
+    const pending = approvalEvt.pendingApproval;
+    assert.ok(pending?.approvalId && pending?.argumentsSha256, 'approval event must carry approvalId and argumentsSha256');
+    const approveRes = await fetch(origin + '/api/chat/sessions/' + session.id + '/approve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'application/x-ndjson' },
+      body: JSON.stringify({ approvalId: pending.approvalId, args: pending.args, decision: 'allow', provider: 'custom', baseUrl: mockUrl, model: 'mock-model' })
+    });
+    assert.equal(approveRes.status, 200);
+    const events2 = await readNdjson(approveRes);
+    assert.ok(events2.some(e => e.type === 'tool_result' && e.name === 'save_project'), 'approved write tool should execute');
+    assert.ok(events2.some(e => e.type === 'assistant_delta' && e.delta.includes('Validated and finished.')), 'should stream final assistant text');
+    assert.equal(events2.find(e => e.type === 'snapshot').status, 'completed');
+    assert.ok(seenAuthHeaders.every(h => !h.includes(savedSecret)), 'saved secret must never leak on resume either');
+  } finally {
+    child.kill();
+    await once(child, 'exit').catch(() => {});
+    mockLlm.close();
+    await rm(cfgDir, { recursive: true, force: true });
+    await rm(sessDir, { recursive: true, force: true });
   }
 });

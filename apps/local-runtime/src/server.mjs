@@ -6,8 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateProject, routeScenes, runProjectQA } from '../../../packages/core/src/index.mjs';
 import { createSecretStore } from '../../../packages/orchestrator/src/secret-store.mjs';
-import { deleteProviderSecret, getProviderSummary, saveProviderSettings } from '../../../packages/orchestrator/src/provider-config.mjs';
+import { deleteProviderSecret, getProviderSummary, resolveProviderSlotRuntime, saveProviderSettings } from '../../../packages/orchestrator/src/provider-config.mjs';
 import { addCustomModel, downloadModel, listModels, removeModel } from '../../../packages/orchestrator/src/model-catalog.mjs';
+import { createMotionStudioTools, createSession, deleteSession, forkSession, listSessions, loadSession, runAgentTurn, saveSession } from '../../../packages/agent-harness/src/index.mjs';
 import { resolveCraftCommand } from '../../../packages/craft-mcp-client/src/index.mjs';
 import { renderStudioUiHtml } from './studio-ui.mjs';
 
@@ -17,12 +18,15 @@ const host = '127.0.0.1';
 const port = Number(process.env.MOTION_STUDIO_PORT || 47831);
 const configDir = process.env.MOTION_STUDIO_CONFIG_DIR || undefined;
 const modelsDir = process.env.MOTION_STUDIO_MODELS_DIR || undefined;
+const sessionsDir = process.env.MOTION_STUDIO_SESSIONS_DIR || undefined;
 const secretStore = createSecretStore(configDir ? { vaultDir: configDir } : undefined);
 const token = process.env.MOTION_STUDIO_TOKEN || await secretStore.getSecret('MOTION_STUDIO_TOKEN');
 const maxBody = 2 * 1024 * 1024;
 const PROJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
+const activeTurnControllers = new Map();
 
 const UI_HOME = renderStudioUiHtml({ initialView: 'overview' });
+const UI_CHAT = renderStudioUiHtml({ initialView: 'chat' });
 const UI_SETTINGS = renderStudioUiHtml({ initialView: 'providers' });
 const UI_MODELS = renderStudioUiHtml({ initialView: 'models' });
 
@@ -110,6 +114,7 @@ const server = createServer(async (req, res) => {
   const pathname = parsedUrl.pathname;
   if (req.method === 'GET' && pathname === '/health') return send(res, 200, { ok: true, service: 'motion-studio-local-runtime' });
   if (req.method === 'GET' && pathname === '/') return sendHtml(res, 200, UI_HOME);
+  if (req.method === 'GET' && pathname === '/chat') return sendHtml(res, 200, UI_CHAT);
   if (req.method === 'GET' && pathname === '/settings') return sendHtml(res, 200, UI_SETTINGS);
   if (req.method === 'GET' && pathname === '/models') return sendHtml(res, 200, UI_MODELS);
   if (!authorized(req.headers.authorization)) return send(res, 401, { error: 'Unauthorized' });
@@ -161,6 +166,113 @@ const server = createServer(async (req, res) => {
       const removeCustomEntry = parsedUrl.searchParams.get('entry') === 'true';
       await removeModel(rmModelMatch[1], { ...modelOpts, removeCustomEntry });
       return send(res, 200, await listModels(modelOpts));
+    }
+    const sessOpts = sessionsDir ? { sessionsDir } : {};
+    if (req.method === 'GET' && pathname === '/api/chat/sessions') {
+      return send(res, 200, { sessions: await listSessions(sessOpts) });
+    }
+    if (req.method === 'POST' && pathname === '/api/chat/sessions') {
+      const body = await readJson(req);
+      const llm = await resolveProviderSlotRuntime('llm', { ...(configDir ? { configDir } : {}), env: process.env, secretStore });
+      const created = await createSession({
+        title: body.title || 'New Motion Studio Chat',
+        mode: body.mode || 'build',
+        permissionMode: body.permissionMode || 'ask',
+        projectId: body.projectId || null,
+        provider: body.provider || llm.provider,
+        model: body.model || llm.model,
+        ...sessOpts
+      });
+      return send(res, 201, created);
+    }
+    const sessIdMatch = /^\/api\/chat\/sessions\/([a-zA-Z0-9_-]{4,80})$/.exec(pathname);
+    if (sessIdMatch && req.method === 'GET') {
+      return send(res, 200, await loadSession(sessIdMatch[1], sessOpts));
+    }
+    if (sessIdMatch && req.method === 'DELETE') {
+      activeTurnControllers.get(sessIdMatch[1])?.abort();
+      activeTurnControllers.delete(sessIdMatch[1]);
+      return send(res, 200, await deleteSession(sessIdMatch[1], sessOpts));
+    }
+    const forkMatch = /^\/api\/chat\/sessions\/([a-zA-Z0-9_-]{4,80})\/fork$/.exec(pathname);
+    if (forkMatch && req.method === 'POST') {
+      const body = await readJson(req);
+      return send(res, 201, await forkSession(forkMatch[1], { title: body.title || null, ...sessOpts }));
+    }
+    const cancelMatch = /^\/api\/chat\/sessions\/([a-zA-Z0-9_-]{4,80})\/cancel$/.exec(pathname);
+    if (cancelMatch && req.method === 'POST') {
+      const ctrl = activeTurnControllers.get(cancelMatch[1]);
+      if (ctrl) ctrl.abort();
+      return send(res, 200, { ok: true, cancelled: Boolean(ctrl) });
+    }
+    const turnMatch = /^\/api\/chat\/sessions\/([a-zA-Z0-9_-]{4,80})\/(message|approve)$/.exec(pathname);
+    if (turnMatch && req.method === 'POST') {
+      const sessionId = turnMatch[1];
+      const action = turnMatch[2];
+      const body = await readJson(req);
+      const session = await loadSession(sessionId, sessOpts);
+      if (body.mode === 'plan' || body.mode === 'build') session.mode = body.mode;
+      if (body.permissionMode === 'ask' || body.permissionMode === 'allow-workspace') session.permissionMode = body.permissionMode;
+      if (body.projectId !== undefined) session.projectId = body.projectId || null;
+      await saveSession(session, sessOpts);
+
+      const llmSlot = await resolveProviderSlotRuntime('llm', { ...(configDir ? { configDir } : {}), env: process.env, secretStore });
+      const summary = await getProviderSummary({ ...(configDir ? { configDir } : {}), env: process.env, secretStore });
+      const configuredSlots = summary.slots.map(s => ({ id: s.id, provider: s.provider, hasKey: Boolean(s.hasApiKey || s.hasAuthToken) }));
+      const tools = createMotionStudioTools({ projectsRoot: PROJECTS_ROOT, configDir, modelsDir, env: process.env, secretStore });
+      const wantsStream = String(req.headers.accept || '').includes('application/x-ndjson');
+      const ctrl = new AbortController();
+      activeTurnControllers.set(sessionId, ctrl);
+      const overrideProvider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : null;
+      const overrideBaseUrl = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : null;
+      const matchesSavedEndpoint = (!overrideProvider || overrideProvider === llmSlot.provider) && (!overrideBaseUrl || overrideBaseUrl === (llmSlot.baseUrl || ''));
+      const llmConfig = {
+        provider: overrideProvider || llmSlot.provider,
+        baseUrl: overrideBaseUrl || llmSlot.baseUrl || undefined,
+        model: body.model || llmSlot.model || undefined,
+        authMode: matchesSavedEndpoint ? llmSlot.authMode : 'auto',
+        apiKey: matchesSavedEndpoint ? llmSlot.apiKey : '',
+        authToken: matchesSavedEndpoint ? llmSlot.authToken : '',
+        stream: wantsStream
+      };
+
+      try {
+        if (wantsStream) {
+          res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+          const result = await runAgentTurn({
+            session,
+            ...(action === 'approve' ? { approvalDecision: body } : { userMessage: body.message }),
+            llmConfig,
+            tools,
+            configuredSlots,
+            ...sessOpts,
+            signal: ctrl.signal,
+            onEvent: evt => { res.write(JSON.stringify(evt) + '\n'); }
+          });
+          res.write(JSON.stringify({ type: 'snapshot', status: result.status, pendingApproval: result.pendingApproval, session: result.session }) + '\n');
+          res.end();
+          return;
+        }
+        const result = await runAgentTurn({
+          session,
+          ...(action === 'approve' ? { approvalDecision: body } : { userMessage: body.message }),
+          llmConfig,
+          tools,
+          configuredSlots,
+          ...sessOpts,
+          signal: ctrl.signal
+        });
+        return send(res, 200, result);
+      } catch (err) {
+        if (wantsStream && res.headersSent) {
+          res.write(JSON.stringify({ type: 'error', error: err.message }) + '\n');
+          res.end();
+          return;
+        }
+        throw err;
+      } finally {
+        if (activeTurnControllers.get(sessionId) === ctrl) activeTurnControllers.delete(sessionId);
+      }
     }
     if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
     const body = await readJson(req);

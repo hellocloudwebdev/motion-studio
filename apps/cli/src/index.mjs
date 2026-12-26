@@ -24,6 +24,8 @@ import { createSecretStore } from '../../../packages/orchestrator/src/secret-sto
 import { validateLocaleTag, validateNarrationDirection } from '../../../packages/speech-adapter/src/index.mjs';
 import { resolveFishAudioConfig } from '../../../packages/speech-adapter/src/fish-audio.mjs';
 import { generateProjectNarration, resolveFishSecretsFromStore } from '../../../packages/speech-adapter/src/narration.mjs';
+import { resolveProviderSlotRuntime, getProviderSummary } from '../../../packages/orchestrator/src/provider-config.mjs';
+import { createMotionStudioTools, createSession, loadSession, runAgentTurn } from '../../../packages/agent-harness/src/index.mjs';
 
 const [command, file, ...args] = process.argv.slice(2);
 const print = value => console.log(JSON.stringify(value, null, 2));
@@ -463,6 +465,33 @@ if (command === 'assets') {
     await writeFile(outFile, JSON.stringify(stats, null, 2) + '\n', 'utf8');
     console.error('Failure report written to ' + outFile);
   }
+} else if (command === 'chat') {
+  const promptParts = [];
+  const chatOptVals = new Set(['--session', '--mode', '--permission', '--project', '--provider', '--model', '--base-url']);
+  let skip = false;
+  for (const tok of [file, ...args]) {
+    if (!tok) continue;
+    if (skip) { skip = false; continue; }
+    if (tok.startsWith('--')) { if (chatOptVals.has(tok)) skip = true; continue; }
+    promptParts.push(tok);
+  }
+  const userMsg = promptParts.join(' ').trim();
+  if (!userMsg) throw new Error('Usage: motion-studio chat "<message>" [--session <id>] [--mode plan|build] [--permission ask|allow-workspace] [--project <id>] [--provider <name>] [--model <id>] [--base-url <url>]');
+  const secretStore = createSecretStore();
+  const llmSlot = await resolveProviderSlotRuntime('llm', { env: process.env, secretStore });
+  const summary = await getProviderSummary({ env: process.env, secretStore });
+  const sessionId = option('--session', null);
+  const session = sessionId ? await loadSession(sessionId) : await createSession({ mode: option('--mode', 'build'), permissionMode: option('--permission', 'ask'), projectId: option('--project', null), provider: option('--provider', llmSlot.provider), model: option('--model', llmSlot.model) });
+  if (option('--mode', null)) session.mode = option('--mode', 'build');
+  if (option('--permission', null)) session.permissionMode = option('--permission', 'ask');
+  const tools = createMotionStudioTools({ projectsRoot: path.resolve(process.cwd(), 'projects'), env: process.env, secretStore });
+  const result = await runAgentTurn({
+    session, userMessage: userMsg,
+    llmConfig: { provider: option('--provider', llmSlot.provider), baseUrl: option('--base-url', llmSlot.baseUrl || undefined), model: option('--model', llmSlot.model || undefined), authMode: llmSlot.authMode, apiKey: llmSlot.apiKey, authToken: llmSlot.authToken },
+    tools, configuredSlots: summary.slots.map(sl => ({ id: sl.id, provider: sl.provider, hasKey: Boolean(sl.hasApiKey || sl.hasAuthToken) }))
+  });
+  print({ sessionId: result.session.id, status: result.status, mode: result.session.mode, pendingApproval: result.pendingApproval, reply: result.assistantMessage?.content || '', steps: result.steps });
+  if (result.status === 'awaiting-approval') process.exitCode = 3;
 } else if (command === 'type-scale') {
   const width = Number(option('--width', '1920')), height = Number(option('--height', '1080'));
   print(calculateTypeScale({ width, height }));
@@ -476,5 +505,5 @@ if (command === 'assets') {
   print({ nodeMajor: Number(process.versions.node.split('.')[0]), minimumNodeMajor: 24, checks: results, craftMcpClient: '@motion-studio/craft-mcp-client', note: 'Run scripts/doctor.mjs for installed craft-tool (FilmCraft/EffectCraft) state.' });
   if (Number(process.versions.node.split('.')[0]) < 24) process.exitCode = 1;
 } else {
-  console.log('Motion Studio CLI 1.0.0-alpha.1\nCommands: produce <project.json>|--idea "<idea>" [--quality draft|standard|high] [--stems] [--no-repair] [--no-interchange] [--no-cache], plan "<video idea>" [--model openrouter/free] [--allow-web-search], narration-generate <project.json> [--speech-provider fish-audio|local] [--speech-transport api|mcp] [--speech-base-url <url>] [--speech-mcp-url <url>] [--speech-mcp-tool <name>] [--speech-auth-mode auto|api-key|bearer|none] [--speech-model <fish-audio-model-id>] [--speech-voice <id>] [--speech-speed <0.5-2>] [--locale en-US] [--pronunciation "Term=Phonetic"]…, render-threejs <project.json> <scene-id> [--project-root <directory>], render-effectcraft <project.json> <scene-id> [--project-root <directory>], assets scan|verify|probe|approve-rights|attach, media derive, editorial plan|validate, interchange export, interchange filmcraft <sequence.fcpxml> --project <out.fcproj>, compare-deliveries <deliveryDirA> <deliveryDirB>, report [--out failure-report.json], doctor, validate <project.json>, route <project.json>, qa <project.json>, graph <project.json>, preflight <project.json> --host-checks <host-checks.json>, compile <project.json>, render <project.json> [--quality draft|standard|high], render-mixed <project.json> [--quality draft] [--threads 2] [--project-root <dir>], repair <project.json> [--max-cycles N] [--no-targeted] [--quality draft] [--dry-run] [--project-root <dir>], deliver <project.json> <rendered.mp4> [--reflow] [--stems] [--quality draft|standard|high], qa-approve <project-with-qa.json> --actor <name>, type-scale --width 1920 --height 1080');
+  console.log('Motion Studio CLI 1.0.0-alpha.1\nCommands: chat "<message>" [--session <id>] [--mode plan|build] [--permission ask|allow-workspace] [--project <id>] [--provider <name>] [--model <id>] [--base-url <url>], produce <project.json>|--idea "<idea>" [--quality draft|standard|high] [--stems] [--no-repair] [--no-interchange] [--no-cache], plan "<video idea>" [--model openrouter/free] [--allow-web-search], narration-generate <project.json> [--speech-provider fish-audio|local] [--speech-transport api|mcp] [--speech-base-url <url>] [--speech-mcp-url <url>] [--speech-mcp-tool <name>] [--speech-auth-mode auto|api-key|bearer|none] [--speech-model <fish-audio-model-id>] [--speech-voice <id>] [--speech-speed <0.5-2>] [--locale en-US] [--pronunciation "Term=Phonetic"]…, render-threejs <project.json> <scene-id> [--project-root <directory>], render-effectcraft <project.json> <scene-id> [--project-root <directory>], assets scan|verify|probe|approve-rights|attach, media derive, editorial plan|validate, interchange export, interchange filmcraft <sequence.fcpxml> --project <out.fcproj>, compare-deliveries <deliveryDirA> <deliveryDirB>, report [--out failure-report.json], doctor, validate <project.json>, route <project.json>, qa <project.json>, graph <project.json>, preflight <project.json> --host-checks <host-checks.json>, compile <project.json>, render <project.json> [--quality draft|standard|high], render-mixed <project.json> [--quality draft] [--threads 2] [--project-root <dir>], repair <project.json> [--max-cycles N] [--no-targeted] [--quality draft] [--dry-run] [--project-root <dir>], deliver <project.json> <rendered.mp4> [--reflow] [--stems] [--quality draft|standard|high], qa-approve <project-with-qa.json> --actor <name>, type-scale --width 1920 --height 1080');
 }
