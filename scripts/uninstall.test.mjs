@@ -101,7 +101,7 @@ test('execution removes exactly the plan, preserves user state, and dry-run touc
     assert.equal(cursor.mcpServers['effectcraft'], undefined, 'our cursor key removed (2)');
     assert.equal(cursor.mcpServers['motion-studio-managed-1'], undefined, 'managed cursor key removed');
     assert.deepEqual(cursor.mcpServers['user-own-server'], { command: 'node', args: ['user-server.mjs'] }, 'user cursor key untouched');
-    assert.deepEqual(cliCalls.sort(), ['claude:effectcraft', 'claude:effectcraft-studio', 'claude:filmcraft', 'claude:filmcraft-studio', 'claude:motion-studio', 'codex:effectcraft', 'codex:effectcraft-studio', 'codex:filmcraft', 'codex:filmcraft-studio', 'codex:motion-studio']);
+    assert.deepEqual(cliCalls.sort(), ['claude:effectcraft', 'claude:effectcraft-studio', 'claude:filmcraft', 'claude:filmcraft-studio', 'claude:motion-studio', 'claude:motion-studio-effectcraft', 'claude:motion-studio-filmcraft', 'codex:effectcraft', 'codex:effectcraft-studio', 'codex:filmcraft', 'codex:filmcraft-studio', 'codex:motion-studio', 'codex:motion-studio-effectcraft', 'codex:motion-studio-filmcraft']);
     assert.equal(results.warnings.length, 2, 'exactly the record-shape warnings: ' + results.warnings.join('; '));
     // install.json removed last: it is in the plan but the fake config never had one — removal is force-safe.
   } finally { await rm(root, { recursive: true, force: true }); }

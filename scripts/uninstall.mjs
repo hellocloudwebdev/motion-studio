@@ -11,7 +11,9 @@ import os from 'node:os';
 import { readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
-const SERVER_NAMES = ['motion-studio', 'effectcraft', 'effectcraft-studio', 'filmcraft', 'filmcraft-studio'];
+// Includes legacy `effectcraft-studio` / `filmcraft-studio` names so upgrades
+// from earlier installs also remove old registrations cleanly.
+const SERVER_NAMES = ['motion-studio', 'effectcraft', 'motion-studio-effectcraft', 'effectcraft-studio', 'filmcraft', 'motion-studio-filmcraft', 'filmcraft-studio'];
 const SKILL_ROOTS = { claude: '.claude/skills', codex: '.agents/skills', codexLegacy: '.codex/skills', cursor: '.cursor/skills' };
 const AGENT_ROOT = '.claude/agents';
 
