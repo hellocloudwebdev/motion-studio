@@ -1,8 +1,11 @@
 name: Build Motion Studio Desktop
 
-# Builds the native Rust/Rune Motion Studio Desktop binary (OpenCode v2.6.7 fork,
-# MIT License) under opencode/packages/desktop/ on standard GitHub-hosted runners.
-# Trigger manually via workflow_dispatch or by pushing a `ms-v*` tag.
+# Builds and packages the native Rust/Rune Motion Studio Desktop app (OpenCode v2.6.7 fork,
+# MIT License) bundled with the updated motion-studio repository and motion-studio-kit.
+# Focused on Windows (x64) and macOS (arm64); Linux can be re-enabled later (the +x script
+# permissions fix is already on main at 45999261).
+#
+# Trigger manually via workflow_dispatch or push an `ms-v*` tag to publish a GitHub Release.
 
 on:
   workflow_dispatch:
@@ -24,7 +27,6 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: "0"
-  OPENCODE_RUNE_VERSION: "1.0.0-alpha.1"
   OPENCODE_RUNE_BUILD_CHANNEL: "dev"
   OPENCODE_RUNE_WINDOW_TITLE: "Motion Studio Desktop"
   OPENCODE_RUNE_BUNDLE_ID: "com.hellocloudwebdev.motion-studio-desktop"
@@ -32,7 +34,7 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.os }}-${{ matrix.arch }})
+    name: Package (${{ matrix.os }}-${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -41,10 +43,6 @@ jobs:
             arch: x64
             runner: windows-latest
             bin: opencode-desktop.exe
-          - os: linux
-            arch: x64
-            runner: ubuntu-latest
-            bin: opencode-desktop
           - os: macos
             arch: arm64
             runner: macos-latest
@@ -58,18 +56,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read repository version
+        id: meta
+        shell: bash
+        run: |
+          VER=$(tr -d '\r\n ' < VERSION)
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "OPENCODE_RUNE_VERSION=$VER" >> "$GITHUB_ENV"
+          echo "Version: $VER"
+
       - name: Install pinned Rust toolchain
         working-directory: opencode/packages/desktop
         shell: bash
         run: rustup toolchain install
-
-      - name: Install Linux native build dependencies
-        if: matrix.os == 'linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang cmake pkg-config nasm binutils zstd jq \
-            libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev
 
       - name: Build native Motion Studio Desktop binary
         working-directory: opencode/packages/desktop
@@ -79,22 +78,136 @@ jobs:
         run: |
           cargo build --locked -p opencode-desktop --profile "$BUILD_PROFILE"
 
-      - name: Stage binary, kit, and license notices
+      - name: Stage updated motion-studio repository archive
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/repo-stage/motion-studio"
+          git archive --format=tar HEAD -- . ':!opencode' ':!projects/*/renders' ':!projects/*/deliverables' ':!projects/*/engines' \
+            | tar -xf - -C "$RUNNER_TEMP/repo-stage/motion-studio"
+          test -f "$RUNNER_TEMP/repo-stage/motion-studio/package.json"
+          test -f "$RUNNER_TEMP/repo-stage/motion-studio/adapters/opencode/opencode.json"
+
+      - name: Package Windows x64 zip and installer script
+        if: matrix.os == 'windows'
+        shell: pwsh
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'release-quick' }}
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "MotionStudioDesktop-$VER-windows-x64"
+          $out = Join-Path $env:RUNNER_TEMP 'out'
+          New-Item -ItemType Directory -Force -Path $stage, $out | Out-Null
+          Copy-Item -Force "opencode/packages/desktop/target/$env:BUILD_PROFILE/opencode-desktop.exe" (Join-Path $stage 'Motion Studio Desktop.exe')
+          Copy-Item -Force 'opencode/packages/desktop/apps/desktop/assets/icon-dev/icon.ico' (Join-Path $stage 'icon.ico')
+          Copy-Item -Force 'opencode/motion-studio-kit/Install-MotionStudioDesktop.ps1' (Join-Path $stage 'Install-MotionStudioDesktop.ps1')
+          Copy-Item -Force 'opencode/motion-studio-kit/INSTALL-NOTES.md' (Join-Path $stage 'INSTALL-NOTES.md')
+          Copy-Item -Recurse -Force 'opencode/motion-studio-kit' (Join-Path $stage 'motion-studio-kit')
+          Copy-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'repo-stage/motion-studio') (Join-Path $stage 'motion-studio')
+          Copy-Item -Force 'opencode/LICENSE' (Join-Path $stage 'OPENCODE-LICENSE')
+          Copy-Item -Force 'opencode/packages/desktop/THIRD_PARTY_NOTICES.md' (Join-Path $stage 'THIRD_PARTY_NOTICES.md')
+
+          $zipName = "MotionStudioDesktop-$VER-windows-x64.zip"
+          $zipPath = Join-Path $out $zipName
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [IO.Compression.CompressionLevel]::Optimal, $true)
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Encoding ascii (Join-Path $out "$zipName.sha256")
+          Get-ChildItem $out | Format-Table Name, Length -AutoSize
+
+      - name: Package macOS arm64 .app, .dmg, and .zip
+        if: matrix.os == 'macos'
         shell: bash
         env:
           BUILD_PROFILE: ${{ inputs.profile || 'release-quick' }}
-          BIN_NAME: ${{ matrix.bin }}
+          VER: ${{ steps.meta.outputs.version }}
         run: |
-          OUT="$RUNNER_TEMP/motion-studio-desktop-${{ matrix.os }}-${{ matrix.arch }}"
-          mkdir -p "$OUT"
-          cp "opencode/packages/desktop/target/$BUILD_PROFILE/$BIN_NAME" "$OUT/"
-          cp -r opencode/motion-studio-kit "$OUT/"
-          cp opencode/LICENSE "$OUT/OPENCODE-LICENSE"
-          cp opencode/packages/desktop/THIRD_PARTY_NOTICES.md "$OUT/"
+          APP_NAME="Motion Studio Desktop"
+          BUNDLE_DIR="$RUNNER_TEMP/mac-stage/$APP_NAME.app"
+          DMG_STAGE="$RUNNER_TEMP/dmg-stage"
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$BUNDLE_DIR/Contents/MacOS" "$BUNDLE_DIR/Contents/Resources" "$DMG_STAGE" "$OUT"
 
-      - name: Upload Desktop artifact
+          cp "opencode/packages/desktop/target/$BUILD_PROFILE/opencode-desktop" "$BUNDLE_DIR/Contents/MacOS/$APP_NAME"
+          chmod +x "$BUNDLE_DIR/Contents/MacOS/$APP_NAME"
+          cp "opencode/packages/desktop/apps/desktop/assets/icon-dev/icon.icns" "$BUNDLE_DIR/Contents/Resources/icon.icns"
+          cp -R "opencode/motion-studio-kit" "$BUNDLE_DIR/Contents/Resources/motion-studio-kit"
+          cp -R "$RUNNER_TEMP/repo-stage/motion-studio" "$BUNDLE_DIR/Contents/Resources/motion-studio"
+          cp "opencode/LICENSE" "$BUNDLE_DIR/Contents/Resources/OPENCODE-LICENSE"
+          cp "opencode/packages/desktop/THIRD_PARTY_NOTICES.md" "$BUNDLE_DIR/Contents/Resources/THIRD_PARTY_NOTICES.md"
+
+          SHORT_VER="${VER%%-*}"
+          cat > "$BUNDLE_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>$APP_NAME</string>
+            <key>CFBundleDisplayName</key><string>$APP_NAME</string>
+            <key>CFBundleExecutable</key><string>$APP_NAME</string>
+            <key>CFBundleIdentifier</key><string>$OPENCODE_RUNE_BUNDLE_ID</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$SHORT_VER</string>
+            <key>CFBundleVersion</key><string>$VER</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>LSMinimumSystemVersion</key><string>13.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>CFBundleURLTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleURLName</key><string>$OPENCODE_RUNE_BUNDLE_ID</string>
+                <key>CFBundleURLSchemes</key><array><string>$OPENCODE_RUNE_URL_SCHEME</string></array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --sign - "$BUNDLE_DIR"
+          codesign --verify --verbose=2 "$BUNDLE_DIR"
+
+          ZIP_NAME="MotionStudioDesktop-$VER-macos-arm64.zip"
+          /usr/bin/ditto -c -k --norsrc --keepParent "$BUNDLE_DIR" "$OUT/$ZIP_NAME"
+
+          cp -R "$BUNDLE_DIR" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          cp "opencode/motion-studio-kit/INSTALL-NOTES.md" "$DMG_STAGE/INSTALL-NOTES.md"
+          DMG_NAME="MotionStudioDesktop-$VER-macos-arm64.dmg"
+          hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGE" -ov -format UDZO "$OUT/$DMG_NAME"
+
+          (cd "$OUT" && shasum -a 256 "$ZIP_NAME" "$DMG_NAME" > "macos-arm64.sha256")
+          ls -lh "$OUT"
+
+      - name: Upload Desktop package artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: motion-studio-desktop-${{ matrix.os }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/motion-studio-desktop-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out
           retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/ms-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+
+      - name: Combine checksums and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p release-files
+          find dist -type f \( -name '*.zip' -o -name '*.dmg' \) -exec cp {} release-files/ \;
+          cat dist/*/*.sha256 > release-files/SHA256SUMS.txt
+          ls -lh release-files
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" release-files/* --title "Motion Studio Desktop $TAG" --generate-notes --repo "${{ github.repository }}"
+          fi
