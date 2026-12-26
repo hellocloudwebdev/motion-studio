@@ -1,0 +1,13 @@
+#:schema ../plugin.schema.json
+id = "motion-studio"
+name = "Motion Studio"
+version = "1.0.0-alpha.1"
+contract = "1.23"
+description = "Check Motion Studio readiness, local craft engines, runtime health, and copy OpenCode V2 MCP config"
+entry = "init.js"
+os = ["windows", "macos", "linux"]
+capabilities = ["process", "network"]
+
+[[stores]]
+name = "config"
+scope = "global"
