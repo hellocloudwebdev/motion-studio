@@ -60,11 +60,12 @@ test('local runtime binds to loopback and authenticates actual API requests', as
   }
 });
 
-test('local runtime serves provider settings UI and manages auth-gated custom provider config + secrets', async () => {
+test('local runtime serves Motion Studio frontend UI, provider settings, and optional audio model manager', async () => {
   const port = await freePort(), token = 'local-runtime-test-token-0123456789abcdef';
   const cfgDir = await mkdtemp(path.join(os.tmpdir(), 'ms-runtime-cfg-'));
+  const modelsDir = await mkdtemp(path.join(os.tmpdir(), 'ms-runtime-models-'));
   const child = spawn(process.execPath, [entry], {
-    env: { ...process.env, MOTION_STUDIO_PORT: String(port), MOTION_STUDIO_TOKEN: token, MOTION_STUDIO_CONFIG_DIR: cfgDir },
+    env: { ...process.env, MOTION_STUDIO_PORT: String(port), MOTION_STUDIO_TOKEN: token, MOTION_STUDIO_CONFIG_DIR: cfgDir, MOTION_STUDIO_MODELS_DIR: modelsDir },
     shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
   });
   try {
@@ -73,8 +74,15 @@ test('local runtime serves provider settings UI and manages auth-gated custom pr
     const htmlRes = await fetch(origin + '/settings');
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
-    assert.match(html, /Provider Settings/);
+    assert.match(html, /Motion Studio/);
+    assert.match(html, /Audio Models/);
+    assert.match(html, /IR Workbench/);
     assert.ok(!html.includes(token), 'HTML shell must never embed the runtime token');
+
+    const overviewRes = await fetch(origin + '/api/overview', { headers: { authorization: 'Bearer ' + token } });
+    assert.equal(overviewRes.status, 200);
+    const overview = await overviewRes.json();
+    assert.ok(Array.isArray(overview.projects));
 
     const unauth = await fetch(origin + '/api/providers');
     assert.equal(unauth.status, 401);
@@ -101,9 +109,31 @@ test('local runtime serves provider settings UI and manages auth-gated custom pr
     });
     assert.equal(deleted.status, 200);
     assert.equal((await deleted.json()).slots.find(s => s.id === 'video-gen').hasApiKey, false);
+
+    // Optional audio/music models catalog (Kokoro not installed by default)
+    const modelsRes = await fetch(origin + '/api/models', { headers: { authorization: 'Bearer ' + token } });
+    assert.equal(modelsRes.status, 200);
+    const modelsJson = await modelsRes.json();
+    assert.equal(modelsJson.models.find(m => m.id === 'kokoro-82m-filmcraft').installedByDefault, false);
+
+    const addModel = await fetch(origin + '/api/models', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'custom-beat', name: 'Custom Beat', category: 'music', downloadUrl: 'https://example.com/beat.onnx' })
+    });
+    assert.equal(addModel.status, 201);
+    assert.ok((await addModel.json()).models.some(m => m.id === 'custom-beat'));
+
+    const rmModel = await fetch(origin + '/api/models/custom-beat?entry=true', {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + token }
+    });
+    assert.equal(rmModel.status, 200);
+    assert.ok(!(await rmModel.json()).models.some(m => m.id === 'custom-beat'));
   } finally {
     child.kill();
     await once(child, 'exit').catch(() => {});
     await rm(cfgDir, { recursive: true, force: true });
+    await rm(modelsDir, { recursive: true, force: true });
   }
 });
