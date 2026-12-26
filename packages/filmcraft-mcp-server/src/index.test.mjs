@@ -42,7 +42,8 @@ const EXPECTED_TOOLS = [
   'filmcraft.export_captions',
   'filmcraft.export_frame',
   'filmcraft.detect_scene_cuts',
-  'filmcraft.speed_clip'
+  'filmcraft.speed_clip',
+  'filmcraft.list_export_presets'
 ];
 
 const MUTATING_TOOLS = [
@@ -74,7 +75,8 @@ const READ_ONLY_TOOLS = [
   'filmcraft.inspect_mixer',
   'filmcraft.list_tts_voices',
   'filmcraft.export_captions',
-  'filmcraft.export_frame'
+  'filmcraft.export_frame',
+  'filmcraft.list_export_presets'
 ];
 
 // Fixed approval timestamp: 2023-11-14, far in the past, so approvals created
@@ -115,12 +117,12 @@ function projectFixture() {
   };
 }
 
-test('registers exactly the twenty-seven filmcraft tools under one server name', async () => {
+test('registers exactly the twenty-eight filmcraft tools under one server name', async () => {
   await withClient(async client => {
     const tools = await client.listTools();
     const names = tools.tools.map(tool => tool.name);
-    assert.equal(names.length, 27, 'exactly twenty-seven tools are registered');
-    assert.equal(new Set(names).size, 27, 'no duplicate tool names');
+    assert.equal(names.length, 28, 'exactly twenty-eight tools are registered');
+    assert.equal(new Set(names).size, 28, 'no duplicate tool names');
     assert.deepEqual([...names].sort(), [...EXPECTED_TOOLS].sort());
     // Read-only planning tools must not demand approval fields in their schema.
     const plan = tools.tools.find(tool => tool.name === 'filmcraft.plan_editorial_assembly');
@@ -137,7 +139,7 @@ test('registers exactly the twenty-seven filmcraft tools under one server name',
     }
     // The export surface is the approved subset of the CLI formats.
     const exportFormat = tools.tools.find(tool => tool.name === 'filmcraft.export_master').inputSchema.properties.format;
-    assert.deepEqual([...(exportFormat.enum ?? [])].sort(), ['h264', 'hevc', 'prores', 'dnxhr', 'png', 'wav'].sort());
+    assert.deepEqual([...(exportFormat.enum ?? [])].sort(), ['h264', 'hevc', 'prores', 'dnxhr', 'apv', 'mjpeg', 'mxf-op1a', 'mxf-opatom', 'png', 'wav', 'aac', 'mp3'].sort());
     // Caption export formats match the CLI's caption writer surface.
     const captionFormat = tools.tools.find(tool => tool.name === 'filmcraft.export_captions').inputSchema.properties.format;
     assert.deepEqual([...(captionFormat.enum ?? [])].sort(), ['srt', 'vtt', 'scc', 'mcc', 'stl', 'ttml', 'dfxp'].sort());
@@ -321,7 +323,7 @@ test('http mode serves the MCP surface on 127.0.0.1 and enforces the optional to
     const listed = await mcpPost(base, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, 'secret-test-token');
     assert.equal(listed.status, 200);
     const names = (listed.json?.result?.tools || []).map(tool => tool.name);
-    assert.equal(names.length, 27);
+    assert.equal(names.length, 28);
     assert.deepEqual([...names].sort(), [...EXPECTED_TOOLS].sort());
 
     const called = await mcpPost(base, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'filmcraft.plan_editorial_assembly', arguments: { project: projectFixture() } } }, 'secret-test-token');
@@ -350,7 +352,7 @@ test('http mode without a configured token needs no header', async () => {
     assert.equal(initialized.json?.result?.serverInfo?.name, 'motion-studio-filmcraft');
     const listed = await mcpPost(base, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
     assert.equal(listed.status, 200);
-    assert.equal((listed.json?.result?.tools || []).length, 27);
+    assert.equal((listed.json?.result?.tools || []).length, 28);
   } finally {
     child.kill();
     await new Promise(resolve => child.once('exit', resolve));
@@ -915,4 +917,17 @@ test('live inspect_mixer reports strips and clipModes without touching the proje
       assert.equal((await stat(projectPath)).size, before, 'the project file was never modified');
     });
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('live list_export_presets returns FilmCraft export presets with optional filtering', { skip: CLI_AVAILABLE ? false : 'filmcraft-cli is required on the host.' }, async () => {
+  await withClient(async client => {
+    const all = await callToolJson(client, 'filmcraft.list_export_presets', { limit: 10 });
+    assert.equal(all.isError, false, all.text);
+    assert.ok(all.parsed.total >= 10, 'expected built-in export presets');
+    assert.equal(all.parsed.count, 10);
+    assert.ok(typeof all.parsed.presets[0].name === 'string' && typeof all.parsed.presets[0].format === 'string');
+    const filtered = await callToolJson(client, 'filmcraft.list_export_presets', { query: 'H.264' });
+    assert.equal(filtered.isError, false, filtered.text);
+    assert.ok(filtered.parsed.total >= 1 && filtered.parsed.total <= all.parsed.total);
+  });
 });

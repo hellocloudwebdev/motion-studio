@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createCraftOperationApproval, resolveCraftCommand, validateCraftOperationApproval, verifyEffectCraftConnection } from '../../craft-mcp-client/src/index.mjs';
-import { parseJsonObjects, planEffectCraftScene, renderEffectCraftScene } from '../../effectcraft-adapter/src/index.mjs';
+import { listEffectCatalog, parseJsonObjects, planEffectCraftScene, renderEffectCraftScene } from '../../effectcraft-adapter/src/index.mjs';
 import { inspectMedia, probeMedia } from '../../ffmpeg/src/index.mjs';
 import { validateProject } from '../../core/src/index.mjs';
 
@@ -221,18 +221,20 @@ function projectPaths(id) {
 export function buildEffectCraftServer() {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
 
-  server.tool('effectcraft.check_engine', 'Resolve the effectcraft-cli executable and verify the headless EffectCraft MCP connection. Read-only. Fails closed with install guidance when the engine is missing.', {
-  }, async () => {
+  server.tool('effectcraft.check_engine', 'Resolve the effectcraft-cli executable and verify the headless EffectCraft MCP connection (auto-passing --headless and optional --automation-read-root / --automation-write-root confinement when supported). Read-only. Fails closed with install guidance when the engine is missing.', {
+    readRoots: z.array(z.string().min(1)).optional(),
+    writeRoots: z.array(z.string().min(1)).optional()
+  }, async ({ readRoots, writeRoots }) => {
     const command = await resolveCommand();
     let version = null;
     try { version = (await runEffectCraftCli(command, ['--version'], { timeoutMs: 15000 })).stdout.trim() || null; } catch { /* version probe is best-effort; connection verification reports the hard failure */ }
     let connection;
     try {
-      connection = await verifyEffectCraftConnection({ command, args: ['mcp'] });
+      connection = await verifyEffectCraftConnection({ command, readRoots, writeRoots });
     } catch (error) {
       throw new Error('effectcraft-cli MCP connection failed (' + (command || 'effectcraft-cli') + '): ' + error.message + ' Install EffectCraft from https://github.com/storytold/effectcraft/releases or https://getartcraft.com, or point the EFFECTCRAFT_CLI environment variable at the effectcraft-cli executable.');
     }
-    return jsonText({ command, version, connection: { serverConnected: connection.serverConnected, toolCount: connection.toolCount, tools: connection.tools } });
+    return jsonText({ command, version, connection: { serverConnected: connection.serverConnected, toolCount: connection.toolCount, tools: connection.tools, launchArgs: connection.launchArgs, capabilities: connection.capabilities } });
   });
 
   server.tool('effectcraft.list_commands', 'List the EffectCraft command surface (id, label, menu, params doc, shortcut) via `commands --json`, optionally filtered by substring (--filter) or to enabled-only. Read-only.', {
@@ -836,6 +838,18 @@ export function buildEffectCraftServer() {
         };
       }
     });
+  });
+
+  server.tool('effectcraft.list_effects', 'List the live EffectCraft effect catalog via `exec effect.list --json` (308 effects on 0.24.1), with optional query, category, gpuOnly, and limit filters. Read-only.', {
+    query: z.string().min(1).max(120).optional(),
+    category: z.string().min(1).max(120).optional(),
+    gpuOnly: z.boolean().default(false),
+    limit: z.number().int().min(1).max(1000).default(350),
+    timeoutMs: timeoutSchema
+  }, async ({ query, category, gpuOnly, limit, timeoutMs }) => {
+    const command = await resolveCommand();
+    const effects = await listEffectCatalog({ command, query, category, gpuOnly, timeoutMs });
+    return jsonText({ command, query: query ?? null, category: category ?? null, gpuOnly, total: effects.length, count: Math.min(effects.length, limit), effects: effects.slice(0, limit) });
   });
 
   server.tool('effectcraft.list_fonts', 'List the engine font catalog (text.fonts, headless-safe) with an optional substring query: families, styles and origin (bundled/system/user). Read-only.', {

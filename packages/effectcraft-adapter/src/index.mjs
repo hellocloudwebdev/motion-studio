@@ -166,9 +166,10 @@ function expressionStepsFor(expressions, layerName, issues, sceneId) {
 }
 
 // Dynamic live effect-catalog discovery: queries the user's installed
-// effectcraft-cli directly instead of hardcoding a stale effect list.
-export async function listEffectCatalog({ command, timeoutMs = 30_000, signal } = {}) {
-  const candidates = command ? [command] : craftCommandCandidates('effectcraft');
+// effectcraft-cli directly via `exec effect.list --json` (verified returning
+// 308 effects on 0.24.1; there is no top-level `effects` CLI subcommand).
+export async function listEffectCatalog({ command, query, category, gpuOnly = false, timeoutMs = 30_000, signal } = {}) {
+  const candidates = command ? [command] : craftCommandCandidates({ app: 'effectcraft' });
   let resolved = null;
   for (const candidate of candidates) {
     if (existsSync(candidate)) { resolved = candidate; break; }
@@ -176,16 +177,28 @@ export async function listEffectCatalog({ command, timeoutMs = 30_000, signal } 
   if (!resolved && command) resolved = command;
   if (!resolved) throw new Error('effectcraft-cli was not found on this host; set EFFECTCRAFT_CLI or install EffectCraft.');
   const result = await new Promise((resolve, reject) => {
-    const child = spawn(resolved, ['effects', '--json'], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
+    const child = spawn(resolved, ['exec', 'effect.list', '--json'], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
     const timer = setTimeout(() => { child.kill(); reject(new Error('EffectCraft effect catalog query timed out.')); }, timeoutMs);
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout += chunk; });
     child.stderr.on('data', chunk => { stderr += chunk; });
     child.once('error', err => { clearTimeout(timer); reject(err); });
-    child.once('close', code => { clearTimeout(timer); code === 0 ? resolve({ stdout, stderr }) : reject(new Error('effectcraft-cli effects exited ' + code + ': ' + stderr.slice(-600))); });
+    child.once('close', code => { clearTimeout(timer); code === 0 ? resolve({ stdout, stderr }) : reject(new Error('effectcraft-cli exec effect.list exited ' + code + ': ' + stderr.slice(-600))); });
   });
-  return JSON.parse(result.stdout);
+  const parsed = JSON.parse(result.stdout);
+  let effects = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.effects) ? parsed.effects : null);
+  if (!effects) throw new Error('effectcraft-cli exec effect.list --json did not return an effect array.');
+  if (typeof query === 'string' && query.trim()) {
+    const needle = query.trim().toLowerCase();
+    effects = effects.filter(fx => [fx?.id, fx?.name, fx?.category].some(field => typeof field === 'string' && field.toLowerCase().includes(needle)));
+  }
+  if (typeof category === 'string' && category.trim()) {
+    const catNeedle = category.trim().toLowerCase();
+    effects = effects.filter(fx => typeof fx?.category === 'string' && fx.category.toLowerCase() === catNeedle);
+  }
+  if (gpuOnly) effects = effects.filter(fx => fx?.gpu === true);
+  return effects;
 }
 
 // Pure, deterministic planner: Canonical Video IR scene -> EffectCraft engine

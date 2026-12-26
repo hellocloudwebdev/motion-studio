@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { access } from 'node:fs/promises';
 import { readdirSync } from 'node:fs';
@@ -107,9 +108,57 @@ export async function resolveCraftCommand({ app, env = process.env, platform = p
   return app + '-cli' + (platform === 'win32' ? '.exe' : '');
 }
 
-export function craftMcpArgs(app) {
+const CAPABILITY_CACHE = new Map();
+
+// Probe the installed CLI's --help text once per executable so newer upstream
+// binaries automatically get `--headless` (plain `mcp` on EffectCraft v0.27+
+// and FilmCraft v0.21+ auto-attaches to an open GUI window) and file
+// confinement flags (`--automation-read-root` / `--automation-write-root`)
+// without breaking older binaries that do not advertise them yet.
+export function parseCraftCliCapabilities(helpText = '') {
+  const text = String(helpText);
+  return {
+    headless: /--headless\b/.test(text),
+    automationReadRoot: /--automation-read-root\b/.test(text),
+    automationWriteRoot: /--automation-write-root\b/.test(text),
+    autosave: /--autosave\b/.test(text),
+    allowMissing: /--allow-missing\b/.test(text),
+    allowMissingEffects: /--allow-missing-effects\b/.test(text),
+    listPresets: /--list-presets\b/.test(text),
+    templateRender: /--template\b/.test(text),
+    whenClosed: /--when-closed\b/.test(text)
+  };
+}
+
+export function detectCraftCliCapabilities(executable, { refresh = false, runner = null } = {}) {
+  if (!executable || typeof executable !== 'string') return parseCraftCliCapabilities('');
+  if (!refresh && !runner && CAPABILITY_CACHE.has(executable)) return CAPABILITY_CACHE.get(executable);
+  const res = runner
+    ? runner(executable, ['--help'])
+    : spawnSync(executable, ['--help'], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const text = res ? String(res.stdout || '') + '\n' + String(res.stderr || '') : '';
+  const caps = parseCraftCliCapabilities(text);
+  if (!runner) CAPABILITY_CACHE.set(executable, caps);
+  return caps;
+}
+
+function validateConfinementRoots(roots, label) {
+  if (!roots) return [];
+  if (!Array.isArray(roots)) throw new Error(label + ' must be an array of directory paths.');
+  return roots.map(entry => {
+    if (typeof entry !== 'string' || !entry.trim() || /[\0\r\n]/.test(entry)) throw new Error(label + ' entries must be non-empty paths without control characters.');
+    return path.resolve(entry);
+  });
+}
+
+export function craftMcpArgs(app, { headless = false, autosave = false, readRoots, writeRoots } = {}) {
   if (!CRAFT_APPS.has(app)) throw new Error('app must be effectcraft or filmcraft.');
-  return ['mcp'];
+  const args = ['mcp'];
+  if (headless) args.push('--headless');
+  if (autosave && app === 'effectcraft') args.push('--autosave');
+  for (const dir of validateConfinementRoots(readRoots, 'readRoots')) args.push('--automation-read-root', dir);
+  for (const dir of validateConfinementRoots(writeRoots, 'writeRoots')) args.push('--automation-write-root', dir);
+  return args;
 }
 
 // The craft tools ship no documented read-only/eval env switches (unlike the
@@ -119,12 +168,19 @@ export function createCraftMcpEnvironment({ baseEnv = process.env } = {}) {
   return { ...baseEnv };
 }
 
-export async function connectCraftMcp({ app, allowEdits = false, command, args, env = process.env, clientName = 'motion-studio', version = '0.6.0-alpha.1' } = {}) {
+export async function connectCraftMcp({ app, allowEdits = false, command, args, headless = true, autosave = false, readRoots, writeRoots, capabilities = null, env = process.env, clientName = 'motion-studio', version = '0.6.0-alpha.1' } = {}) {
   if (!CRAFT_APPS.has(app)) throw new Error('app must be effectcraft or filmcraft.');
   const executable = command ?? await resolveCraftCommand({ app, env });
+  const detectedCaps = capabilities ?? (args ? parseCraftCliCapabilities('') : detectCraftCliCapabilities(executable));
+  const resolvedArgs = args ?? craftMcpArgs(app, {
+    headless: Boolean(headless && detectedCaps.headless),
+    autosave: Boolean(autosave && detectedCaps.autosave),
+    readRoots: detectedCaps.automationReadRoot ? readRoots : undefined,
+    writeRoots: detectedCaps.automationWriteRoot ? writeRoots : undefined
+  });
   const transport = new StdioClientTransport({
     command: executable,
-    args: args ?? craftMcpArgs(app),
+    args: resolvedArgs,
     env: createCraftMcpEnvironment({ baseEnv: env }),
     stderr: 'pipe'
   });
@@ -134,6 +190,8 @@ export async function connectCraftMcp({ app, allowEdits = false, command, args, 
     app,
     client,
     transport,
+    launchArgs: resolvedArgs,
+    capabilities: detectedCaps,
     async listTools() { return client.listTools(); },
     async callTool(name, args = {}, options = {}) {
       if (allowEdits) {
@@ -148,14 +206,22 @@ export async function connectCraftMcp({ app, allowEdits = false, command, args, 
 
 // Connection verification stays tool-name-agnostic on purpose: both craft
 // CLIs are alpha and their tool surface evolves, so verification asserts a
-// live server advertising at least one tool, plus records the surface.
+// live server advertising at least one tool, plus records the surface and
+// detected upstream CLI capabilities (headless, confinement, presets, etc.).
 export async function verifyCraftConnection({ app, ...options } = {}) {
   const connection = await connectCraftMcp({ ...options, app, allowEdits: false });
   try {
     const tools = await connection.listTools();
     const names = (tools.tools || []).map(tool => tool.name);
     if (!names.length) throw new Error('The ' + app + ' MCP server is connected but advertises no tools.');
-    return { serverConnected: true, app, toolCount: names.length, tools: names };
+    return {
+      serverConnected: true,
+      app,
+      toolCount: names.length,
+      tools: names,
+      launchArgs: connection.launchArgs,
+      capabilities: connection.capabilities
+    };
   } finally { await connection.close(); }
 }
 

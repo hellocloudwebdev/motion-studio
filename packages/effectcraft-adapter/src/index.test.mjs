@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { planEffectCraftScene, renderEffectCraftScene, resolveEffectCraftCommand } from './index.mjs';
+import { listEffectCatalog, planEffectCraftScene, renderEffectCraftScene, resolveEffectCraftCommand } from './index.mjs';
 
 function projectFixture({ preset = 'fade-up', assets = [], layers = null } = {}) {
   return {
@@ -329,4 +329,15 @@ test('planEffectCraftScene accepts allowlisted extended expression namespaces an
   });
   const planBad = planEffectCraftScene(bad, 'scene-01');
   assert.ok(planBad.issues.some(i => i.code === 'EFFECTCRAFT_EXPRESSION_PATH_UNSUPPORTED'));
+});
+
+test('live listEffectCatalog queries effectcraft-cli exec effect.list --json and filters results', { skip: await effectcraftAvailable() ? false : 'effectcraft-cli is required on the host.' }, async () => {
+  const all = await listEffectCatalog();
+  assert.ok(Array.isArray(all) && all.length >= 100, 'expected full live effect catalog array');
+  assert.ok(all.every(fx => typeof fx.id === 'string' && typeof fx.name === 'string'));
+  const filtered = await listEffectCatalog({ query: 'blur', gpuOnly: true });
+  assert.ok(filtered.length >= 1 && filtered.length < all.length);
+  assert.ok(filtered.every(fx => fx.gpu === true));
+  const byCategory = await listEffectCatalog({ category: all[0].category });
+  assert.ok(byCategory.length >= 1 && byCategory.every(fx => fx.category === all[0].category));
 });

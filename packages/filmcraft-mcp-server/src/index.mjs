@@ -25,7 +25,8 @@ const SERVER_NAME = 'motion-studio-filmcraft';
 const SERVER_VERSION = '1.0.0-alpha.1';
 const DEFAULT_TIMEOUT_MS = 120000;
 const MAX_TIMEOUT_MS = 600000;
-const EXPORT_FORMATS = ['h264', 'hevc', 'prores', 'dnxhr', 'png', 'wav'];
+const EXPORT_FORMATS = ['h264', 'hevc', 'prores', 'dnxhr', 'apv', 'mjpeg', 'mxf-op1a', 'mxf-opatom', 'png', 'wav', 'aac', 'mp3'];
+const AUDIO_ONLY_EXPORT_FORMATS = new Set(['wav', 'aac', 'mp3']);
 const HTTP_HOST = '127.0.0.1';
 const HTTP_PATH = '/mcp';
 const TOKEN_HEADER = 'x-motion-studio-token';
@@ -283,13 +284,13 @@ export function buildFilmcraftServer() {
     try { version = (await runFilmcraftCli(command, ['--version'], { timeoutMs: 15000 })).stdout.trim() || null; } catch { /* version probe is best-effort; connection verification reports the hard failure */ }
     let connection;
     try {
-      // The 0.20.x CLI launches MCP as `filmcraft-cli mcp` — a leading `--`
-      // would demote mcp to a positional and drop later flags.
-      connection = await verifyFilmcraftConnection({ command, args: ['mcp'] });
+      // Auto-detects --headless on newer upstream FilmCraft CLIs while
+      // keeping bare `filmcraft-cli mcp` on 0.20.x (no leading `--`).
+      connection = await verifyFilmcraftConnection({ command });
     } catch (error) {
       throw new Error('filmcraft-cli MCP connection failed (' + (command || 'filmcraft-cli') + '): ' + error.message + ' Install FilmCraft from https://github.com/storytold/filmcraft/releases or https://getartcraft.com, or point the FILMCRAFT_CLI environment variable at the filmcraft-cli executable.');
     }
-    return jsonText({ command, version, connection: { serverConnected: connection.serverConnected, toolCount: connection.toolCount, tools: connection.tools } });
+    return jsonText({ command, version, connection: { serverConnected: connection.serverConnected, toolCount: connection.toolCount, tools: connection.tools, launchArgs: connection.launchArgs, capabilities: connection.capabilities } });
   });
 
   server.tool('filmcraft.list_commands', 'List the FilmCraft command surface (id, label, menu, shortcut, params doc) via `commands --json`, optionally filtered by substring. Read-only.', {
@@ -970,7 +971,20 @@ export function buildFilmcraftServer() {
     }
   });
 
-  server.tool('filmcraft.export_master', 'Export the active sequence of a saved FilmCraft project (h264|hevc|prores|dnxhr|png|wav) and independently verify the artifact with FFprobe plus a sha256 receipt. Offline media fails closed with the offline list — --allow-offline is never passed.', {
+  server.tool('filmcraft.list_export_presets', 'List built-in and user FilmCraft export presets via `export --list-presets [query]` (name, category, format, extension, description). Read-only.', {
+    query: z.string().min(1).max(120).optional(),
+    limit: z.number().int().min(1).max(500).default(100),
+    timeoutMs: timeoutSchema
+  }, async ({ query, limit, timeoutMs }) => {
+    const command = await resolveCommand();
+    const args = ['export', '--list-presets'];
+    if (query) args.push(query);
+    const presets = extractJsonResult((await runFilmcraftCli(command, args, { timeoutMs })).stdout, 'filmcraft-cli export --list-presets');
+    if (!Array.isArray(presets)) throw new Error('filmcraft-cli export --list-presets did not return a JSON array.');
+    return jsonText({ command, query: query ?? null, total: presets.length, count: Math.min(presets.length, limit), presets: presets.slice(0, limit) });
+  });
+
+  server.tool('filmcraft.export_master', 'Export the active sequence of a saved FilmCraft project (' + EXPORT_FORMATS.join('|') + ') and independently verify the artifact with FFprobe plus a sha256 receipt. Offline media fails closed with the offline list — --allow-offline is never passed.', {
     projectPath: z.string().min(1),
     outputPath: z.string().min(1),
     format: z.enum(EXPORT_FORMATS).default('h264'),
@@ -1022,11 +1036,11 @@ export function buildFilmcraftServer() {
     // closed with named context instead of a bare spawn error.
     let media, verification;
     try {
-      if (format === 'wav') {
+      if (AUDIO_ONLY_EXPORT_FORMATS.has(format)) {
         media = await probeMediaStreams(resolvedOutput);
         const failures = [];
-        if (!media.hasAudio) failures.push({ code: 'MEDIA_AUDIO_MISSING', message: 'The wav master has no audio stream.' });
-        if (!(media.durationSeconds > 0)) failures.push({ code: 'MEDIA_DURATION_INVALID', message: 'The wav master has no probeable duration.' });
+        if (!media.hasAudio) failures.push({ code: 'MEDIA_AUDIO_MISSING', message: 'The ' + format + ' master has no audio stream.' });
+        if (!(media.durationSeconds > 0)) failures.push({ code: 'MEDIA_DURATION_INVALID', message: 'The ' + format + ' master has no probeable duration.' });
         verification = { passed: failures.length === 0, failures, mode: 'audio-only' };
       } else {
         media = await probeMedia(resolvedOutput);
