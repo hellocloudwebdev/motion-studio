@@ -10,7 +10,7 @@ This public repository also embeds the customized **OpenCode (Rune) Desktop & co
 - **`opencode/packages/desktop/`** — native Rust/Rune GPU desktop client with the built-in **`motion-studio`** plugin (`packages/desktop/plugins/motion-studio/`, zero Rust forks needed; `/motion` slash command, doctor readiness, loopback runtime health, and V2 `mcp.servers` copy).
 - **`opencode/motion-studio-kit/`** — OpenCode V2 `opencode.jsonc` template, 15 agent role files, and 9 skills.
 - **`opencode/packages/`** — complete OpenCode TypeScript/Bun/Rust engine (`core`, `server`, `ai`, `ai-rs`, `cli`, `cli-rs`, `ui`, `theme`, `plugin`, `sdk`).
-- **`.github/workflows/build-desktop.yml`** — builds branded **Motion Studio Desktop** binaries (`windows-latest`, `ubuntu-latest`, `macos-latest`) via GitHub Actions (`workflow_dispatch` or `ms-v*` tags).
+- **`.github/workflows/build-desktop.yml`** — builds & packages **Motion Studio Desktop** for **Windows x64** (`.zip` + `Install-MotionStudioDesktop.ps1` + bundled updated `motion-studio/` repo) and **macOS arm64** (ad-hoc signed `.app` inside `.dmg` + `.zip` + bundled updated `motion-studio/` repo) via GitHub Actions (`workflow_dispatch`), and publishes GitHub Releases on `ms-v*` tags (`SHA256SUMS.txt`). Linux builds are paused for now.
 - **`adapters/opencode/`** — standalone V2 MCP adapter config for connecting stock OpenCode Desktop/CLI as well.
 
 ## Install on a new PC
