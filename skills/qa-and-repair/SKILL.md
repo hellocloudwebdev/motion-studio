@@ -1,13 +1,12 @@
 ---
 name: qa-and-repair
-description: Run technical, typography, visual and creative quality gates and coordinate bounded repairs.
+description: Run deterministic QA, advisory critics, 6-op CAS patching, bounded repair loops, and delivery integrity comparisons.
 ---
+
 # QA and repair
 
-- Validate IR structure, frame rate, duration, media references and delivery targets.
-- Inspect font availability, glyph coverage, overflow, hierarchy and safe areas.
-- Inspect black frames, flicker, transitions, timing, audio clipping and synchronization.
-- Record each defect with category, severity, scene ID, frame range, repair owner and retest requirement.
-- Repair only affected components where possible.
-- Enforce bounded retries; escalate unresolved critical defects to a human reviewer.
-- Do not mark delivery complete without a verified final export.
+- **Deterministic gates first:** validate IR, frame rate, duration, asset SHA-256 checksums (`requireAssetChecksums`), bounds/alignment/clipping/spacing-overlap, transitions, `CONTRAST_LOW`, `BALANCE_SKEWED`, `FLICKER_FLASH_DETECTED`, `AUDIO_CLIPPING`, `AUDIO_PEAK_AT_MAX`, `AUDIO_SILENCE_SEGMENT`, `AUDIO_SYNC_MISMATCH`, and `verifyEngineOutputMetadata` + `verifyArtifactLineage`.
+- **Advisory critics (`canOverrideDeterministicGates: false`):** visual and creative critics (severity capped at medium) write `creative-critique.json` and never bypass deterministic failures.
+- **Structured defects & bounded repair:** emit defects with code (76-code registry), severity, scene ID, frame range, repair owner, and retest target. Apply 6-op CAS patches (`packages/core/src/patch.mjs`, `±6 dB` audio budget, `maxCycles=2` default / ceiling `3` in `configs/quality-gates.json`).
+- Use scoped HyperFrames `--composition` rerenders and `scheduler.mjs` checkpoints when repairing; escalate unresolved critical defects to a human reviewer.
+- **Delivery verification:** confirm structured artifacts (`provenance/source-hashes.json`, `evidence/export-verification.json`, optional `project/handoff.fcpxml` & `assets/derivatives/`), SHA-256 manifest, and reproducible rebuilds via `compare-deliveries`. Never mark delivery accepted without independent export inspection and human sign-off for speech/captions/mix/multimodal QA.

@@ -1,0 +1,18 @@
+{
+  "id": "opencode-rune-desktop-reference",
+  "kind": "design",
+  "title": "OpenCode v2.6.7 (Rune) Desktop & Plugin Contract 1.23",
+  "creator": "Anomaly / OpenCode",
+  "source": "https://github.com/anomalyco/opencode",
+  "retrievedAt": "2026-12-26T00:00:00Z",
+  "usageStatus": "reference-only",
+  "techniques": [
+    "Embed built-in GPU plugins under `opencode/packages/desktop/plugins/<id>/` (auto-precompiled to `.psbc` by `embed_plugins.rs`)",
+    "Use `@opencode/ui` props (`px`/`py`, `scrollY`) and `Toast.Show({ title, variant })` matching contract 1.23",
+    "Keep `prebaked_en.json` FNV-1a 64-bit hash synced and pass 14/14 `scripts/guardrails/run.mjs` checks",
+    "Use OpenCode V2 MCP schema: `mcp.servers.<name>` with `type: local`, `command: [...]`, and `disabled: true`",
+    "Build branded Desktop packages on GitHub Actions (`release-quick`, `OPENCODE_RUNE_WINDOW_TITLE`, `OPENCODE_RUNE_BUNDLE_ID`, `OPENCODE_RUNE_URL_SCHEME`)"
+  ],
+  "tags": ["opencode", "rune", "desktop", "rust", "plugins", "mcp"],
+  "notes": "MIT License preserved in `opencode/LICENSE` and `THIRD_PARTY_NOTICES.md`. Plain `cargo build --release` warns ~10 GB RAM; use GitHub Actions `build-desktop.yml` (Windows x64 + macOS arm64 focus)."
+}

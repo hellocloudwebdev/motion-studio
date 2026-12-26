@@ -1,0 +1,140 @@
+{
+  "schemaVersion": "1.0.0",
+  "project": {
+    "id": "mixed-2d3d-starter",
+    "name": "Mixed 2D + 3D + EffectCraft Starter",
+    "objective": "An 8-second 1920x1080 multi-engine starter routing typography to HyperFrames, 3D geometry to Blender, and specialist VFX to EffectCraft.",
+    "frameRate": { "numerator": 30, "denominator": 1 },
+    "canvas": { "width": 1920, "height": 1080, "pixelAspectRatio": 1, "safeAreaPercent": 5 },
+    "totalDurationFrames": 240,
+    "colorSpace": "Rec.709",
+    "revision": 1
+  },
+  "creative": {
+    "concept": "Pair crisp 2D motion graphics with a Blender 3D hero beat and an EffectCraft specialist comp.",
+    "audience": "Motion Studio producers testing multi-engine routing",
+    "message": "Every engine owns what it does best under one Canonical Video IR.",
+    "mood": ["technical", "clean", "cinematic"],
+    "visualDirection": "Dark navy canvas with cyan and emerald accents across four 2-second beats."
+  },
+  "brand": {
+    "colors": { "background": "#0A1020", "surface": "#12203B", "accent": "#38BDF8", "accent2": "#34D399", "text": "#F8FAFC" },
+    "fonts": { "display": "Arial", "body": "Arial" }
+  },
+  "assets": [],
+  "scenes": [
+    {
+      "id": "s1-intro",
+      "name": "2D HyperFrames intro",
+      "startFrame": 0,
+      "durationFrames": 60,
+      "intent": "Open with crisp programmatic typography.",
+      "layers": [
+        {
+          "id": "s1-bg",
+          "kind": "shape",
+          "engineHint": "hyperframes",
+          "transform": { "x": 0, "y": 0, "width": 1920, "height": 1080 },
+          "style": { "backgroundColor": "#0A1020", "opacity": 1 }
+        },
+        {
+          "id": "s1-title",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "content": { "text": "One IR. Every Engine." },
+          "typography": { "family": "Arial", "sizePx": 96, "weight": 800, "lineHeight": 1.05, "alignment": "center", "safeArea": true },
+          "transform": { "x": 160, "y": 420, "width": 1600, "height": 180 },
+          "style": { "color": "#F8FAFC" },
+          "motion": { "preset": "fade-up", "durationFrames": 18 }
+        }
+      ]
+    },
+    {
+      "id": "s2-blender-hero",
+      "name": "3D Blender hero beat",
+      "startFrame": 60,
+      "durationFrames": 60,
+      "intent": "Render a bounded 3D product hero shot in Blender (EEVEE, --threads 2).",
+      "layers": [
+        {
+          "id": "s2-cube",
+          "kind": "3d",
+          "engineHint": "blender",
+          "content": { "primitive": "cube", "label": "Hero product block" },
+          "transform": { "x": 0, "y": 0, "width": 1920, "height": 1080 },
+          "style": { "color": "#38BDF8" }
+        }
+      ]
+    },
+    {
+      "id": "s3-effectcraft-comp",
+      "name": "EffectCraft specialist comp",
+      "startFrame": 120,
+      "durationFrames": 60,
+      "intent": "Apply specialist compositing/effects via motion-studio-effectcraft before FilmCraft assembly.",
+      "layers": [
+        {
+          "id": "s3-bg",
+          "kind": "shape",
+          "engineHint": "effectcraft",
+          "transform": { "x": 0, "y": 0, "width": 1920, "height": 1080 },
+          "style": { "backgroundColor": "#12203B", "opacity": 1 }
+        },
+        {
+          "id": "s3-callout",
+          "kind": "text",
+          "engineHint": "effectcraft",
+          "content": { "text": "308 Live Effects" },
+          "typography": { "family": "Arial", "sizePx": 84, "weight": 700, "lineHeight": 1.1, "alignment": "center", "safeArea": true },
+          "transform": { "x": 200, "y": 440, "width": 1520, "height": 150 },
+          "style": { "color": "#34D399" }
+        }
+      ]
+    },
+    {
+      "id": "s4-cta",
+      "name": "Closing card",
+      "startFrame": 180,
+      "durationFrames": 60,
+      "intent": "Finish cleanly with FilmCraft-ready CTA card.",
+      "layers": [
+        {
+          "id": "s4-bg",
+          "kind": "shape",
+          "engineHint": "hyperframes",
+          "transform": { "x": 0, "y": 0, "width": 1920, "height": 1080 },
+          "style": { "backgroundColor": "#0A1020", "opacity": 1 }
+        },
+        {
+          "id": "s4-title",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "content": { "text": "Assembled in FilmCraft" },
+          "typography": { "family": "Arial", "sizePx": 76, "weight": 700, "lineHeight": 1.1, "alignment": "center", "safeArea": true },
+          "transform": { "x": 180, "y": 450, "width": 1560, "height": 140 },
+          "style": { "color": "#F8FAFC" }
+        }
+      ]
+    }
+  ],
+  "captions": [
+    { "startFrame": 6, "endFrame": 54, "text": "One IR. Every engine." },
+    { "startFrame": 66, "endFrame": 114, "text": "3D geometry rendered in Blender." },
+    { "startFrame": 126, "endFrame": 174, "text": "Specialist compositing in EffectCraft." },
+    { "startFrame": 186, "endFrame": 234, "text": "Final assembly in FilmCraft." }
+  ],
+  "delivery": {
+    "primaryTargetId": "master-16x9",
+    "targets": [
+      {
+        "id": "master-16x9",
+        "format": "mp4",
+        "width": 1920,
+        "height": 1080,
+        "frameRate": { "numerator": 30, "denominator": 1 },
+        "videoCodec": "h264",
+        "audioCodec": "aac"
+      }
+    ]
+  }
+}

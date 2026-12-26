@@ -1,0 +1,18 @@
+{
+  "id": "ffmpeg-finishing-reference",
+  "kind": "tutorial",
+  "title": "FFmpeg/FFprobe 9.0.2 Post, Finishing & Verification",
+  "creator": "FFmpeg / Motion Studio",
+  "source": "https://ffmpeg.org/documentation.html",
+  "retrievedAt": "2026-12-26T00:00:00Z",
+  "usageStatus": "reference-only",
+  "techniques": [
+    "Composite multi-engine RGBA PNG sequences with `renderSolidBase` and `compositeEngineLayers`",
+    "Apply bounded color finishing via `buildColorGradeFilter` (`brightness`, `contrast`, `saturation`, `gamma`, `.cube`/`.3dl` LUTs, `sharpen`, `vignette`)",
+    "Burn in styled subtitles via `libass` `force_style` with script/font checks",
+    "Export verified audio stems and M&E mixdowns via `exportAudioStems` (`deliver --stems`)",
+    "Verify final outputs with FFprobe (`pixFmt`, `colorSpace`, `hasAlpha`, sample rate, channels) and `verifyArtifactLineage`"
+  ],
+  "tags": ["ffmpeg", "ffprobe", "libass", "color-grading", "stems", "qa"],
+  "notes": "Local build verified: FFmpeg/FFprobe 9.0.2 with `libass`. Always invoke with fixed argv (`shell: false`)."
+}
