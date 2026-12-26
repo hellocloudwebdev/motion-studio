@@ -18,6 +18,15 @@ on:
         options:
           - release-quick
           - release-thin
+      platform:
+        description: Platforms to build and package
+        required: false
+        default: both
+        type: choice
+        options:
+          - both
+          - windows
+          - macos
   push:
     tags:
       - "ms-v*"
@@ -47,6 +56,10 @@ jobs:
             arch: arm64
             runner: macos-latest
             bin: opencode-desktop
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.platform == 'both' ||
+      inputs.platform == matrix.os
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
 
@@ -65,6 +78,21 @@ jobs:
           echo "OPENCODE_RUNE_VERSION=$VER" >> "$GITHUB_ENV"
           echo "Version: $VER"
 
+      # Stage before Cargo build so any archive issue fails in seconds instead of after 30+ min.
+      # Use relative paths so Windows Git Bash tar never interprets a `D:` drive letter as a remote host.
+      - name: Stage updated motion-studio repository archive
+        shell: bash
+        run: |
+          rm -rf _ms_repo_stage _ms_repo.tar
+          mkdir -p _ms_repo_stage/motion-studio
+          git archive --format=tar -o _ms_repo.tar HEAD -- . ':!opencode' ':!projects/*/renders' ':!projects/*/deliverables' ':!projects/*/engines'
+          tar -xf _ms_repo.tar -C _ms_repo_stage/motion-studio
+          rm -f _ms_repo.tar
+          test -f _ms_repo_stage/motion-studio/package.json
+          test -f _ms_repo_stage/motion-studio/adapters/opencode/opencode.json
+          test -f _ms_repo_stage/motion-studio/AGENTS.md
+          test -f _ms_repo_stage/motion-studio/templates/vertical-short/project.json
+
       - name: Install pinned Rust toolchain
         working-directory: opencode/packages/desktop
         shell: bash
@@ -77,15 +105,6 @@ jobs:
           BUILD_PROFILE: ${{ inputs.profile || 'release-quick' }}
         run: |
           cargo build --locked -p opencode-desktop --profile "$BUILD_PROFILE"
-
-      - name: Stage updated motion-studio repository archive
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/repo-stage/motion-studio"
-          git archive --format=tar HEAD -- . ':!opencode' ':!projects/*/renders' ':!projects/*/deliverables' ':!projects/*/engines' \
-            | tar -xf - -C "$RUNNER_TEMP/repo-stage/motion-studio"
-          test -f "$RUNNER_TEMP/repo-stage/motion-studio/package.json"
-          test -f "$RUNNER_TEMP/repo-stage/motion-studio/adapters/opencode/opencode.json"
 
       - name: Package Windows x64 zip and installer script
         if: matrix.os == 'windows'
@@ -102,7 +121,7 @@ jobs:
           Copy-Item -Force 'opencode/motion-studio-kit/Install-MotionStudioDesktop.ps1' (Join-Path $stage 'Install-MotionStudioDesktop.ps1')
           Copy-Item -Force 'opencode/motion-studio-kit/INSTALL-NOTES.md' (Join-Path $stage 'INSTALL-NOTES.md')
           Copy-Item -Recurse -Force 'opencode/motion-studio-kit' (Join-Path $stage 'motion-studio-kit')
-          Copy-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'repo-stage/motion-studio') (Join-Path $stage 'motion-studio')
+          Copy-Item -Recurse -Force '_ms_repo_stage\motion-studio' (Join-Path $stage 'motion-studio')
           Copy-Item -Force 'opencode/LICENSE' (Join-Path $stage 'OPENCODE-LICENSE')
           Copy-Item -Force 'opencode/packages/desktop/THIRD_PARTY_NOTICES.md' (Join-Path $stage 'THIRD_PARTY_NOTICES.md')
 
@@ -131,7 +150,7 @@ jobs:
           chmod +x "$BUNDLE_DIR/Contents/MacOS/$APP_NAME"
           cp "opencode/packages/desktop/apps/desktop/assets/icon-dev/icon.icns" "$BUNDLE_DIR/Contents/Resources/icon.icns"
           cp -R "opencode/motion-studio-kit" "$BUNDLE_DIR/Contents/Resources/motion-studio-kit"
-          cp -R "$RUNNER_TEMP/repo-stage/motion-studio" "$BUNDLE_DIR/Contents/Resources/motion-studio"
+          cp -R "_ms_repo_stage/motion-studio" "$BUNDLE_DIR/Contents/Resources/motion-studio"
           cp "opencode/LICENSE" "$BUNDLE_DIR/Contents/Resources/OPENCODE-LICENSE"
           cp "opencode/packages/desktop/THIRD_PARTY_NOTICES.md" "$BUNDLE_DIR/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
