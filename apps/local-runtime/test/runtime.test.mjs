@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 const entry = path.resolve('apps/local-runtime/src/server.mjs');
@@ -55,5 +57,53 @@ test('local runtime binds to loopback and authenticates actual API requests', as
   } finally {
     child.kill();
     await once(child, 'exit').catch(() => {});
+  }
+});
+
+test('local runtime serves provider settings UI and manages auth-gated custom provider config + secrets', async () => {
+  const port = await freePort(), token = 'local-runtime-test-token-0123456789abcdef';
+  const cfgDir = await mkdtemp(path.join(os.tmpdir(), 'ms-runtime-cfg-'));
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, MOTION_STUDIO_PORT: String(port), MOTION_STUDIO_TOKEN: token, MOTION_STUDIO_CONFIG_DIR: cfgDir },
+    shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+  });
+  try {
+    await waitForReady(child);
+    const origin = 'http://127.0.0.1:' + port;
+    const htmlRes = await fetch(origin + '/settings');
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.match(html, /Provider Settings/);
+    assert.ok(!html.includes(token), 'HTML shell must never embed the runtime token');
+
+    const unauth = await fetch(origin + '/api/providers');
+    assert.equal(unauth.status, 401);
+
+    const initial = await fetch(origin + '/api/providers', { headers: { authorization: 'Bearer ' + token } });
+    assert.equal(initial.status, 200);
+    const initialJson = await initial.json();
+    assert.equal(initialJson.slots.length, 7);
+
+    const updated = await fetch(origin + '/api/providers', {
+      method: 'PUT',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ slots: { 'video-gen': { provider: 'custom', enabled: true, baseUrl: 'http://127.0.0.1:9001/video', apiKey: 'ui-secret-value' } } })
+    });
+    assert.equal(updated.status, 200);
+    const updatedText = await updated.text();
+    assert.ok(!updatedText.includes('ui-secret-value'), 'API must never echo secrets back');
+    const updatedJson = JSON.parse(updatedText);
+    assert.equal(updatedJson.slots.find(s => s.id === 'video-gen').hasApiKey, true);
+
+    const deleted = await fetch(origin + '/api/providers/video-gen/secret?kind=all', {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + token }
+    });
+    assert.equal(deleted.status, 200);
+    assert.equal((await deleted.json()).slots.find(s => s.id === 'video-gen').hasApiKey, false);
+  } finally {
+    child.kill();
+    await once(child, 'exit').catch(() => {});
+    await rm(cfgDir, { recursive: true, force: true });
   }
 });
