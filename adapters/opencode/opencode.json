@@ -1,0 +1,27 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "motion-studio": {
+        "type": "local",
+        "command": ["node", "<MOTION_STUDIO_INSTALL>/scripts/mcp-launcher.mjs"]
+      },
+      "effectcraft": {
+        "type": "local",
+        "command": ["node", "<MOTION_STUDIO_INSTALL>/scripts/craft-mcp-launcher.mjs", "effectcraft"]
+      },
+      "motion-studio-effectcraft": {
+        "type": "local",
+        "command": ["node", "<MOTION_STUDIO_INSTALL>/scripts/craft-studio-mcp-launcher.mjs", "effectcraft"]
+      },
+      "filmcraft": {
+        "type": "local",
+        "command": ["node", "<MOTION_STUDIO_INSTALL>/scripts/craft-mcp-launcher.mjs", "filmcraft"]
+      },
+      "motion-studio-filmcraft": {
+        "type": "local",
+        "command": ["node", "<MOTION_STUDIO_INSTALL>/scripts/craft-studio-mcp-launcher.mjs", "filmcraft"]
+      }
+    }
+  }
+}

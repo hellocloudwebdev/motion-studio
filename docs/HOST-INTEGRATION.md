@@ -51,6 +51,10 @@ The installer copies skills to `~/.agents/skills` and legacy `~/.codex/skills`, 
 
 The installer copies skills to `~/.cursor/skills` and merges the five MCP entries into `~/.cursor/mcp.json`. Conflicting user entries are preserved under their original names; Motion Studio selects a managed alternate key.
 
+## OpenCode (V2 CLI & Rune Desktop)
+
+Copy `adapters/opencode/opencode.json` to `~/.config/opencode/opencode.json` (or a project's `opencode.json`) and replace `<MOTION_STUDIO_INSTALL>` with your install path. OpenCode V2 places stdio servers under `mcp.servers.<name>` with `"type": "local"` and `"command": [...]`. Optionally copy `agents/*.md` to `~/.config/opencode/agent/` and `skills/*` to `~/.config/opencode/skills/`, then verify with `opencode mcp list`. See `adapters/opencode/README.md` for details on using both stock OpenCode Desktop and the customized Motion Studio Desktop fork (`opencode-studio`).
+
 ## Z Code and DeepSeek-compatible harnesses
 
 Generic stdio MCP JSON is written under the Motion Studio user config directory at `adapters/zcode.mcp.json` and `adapters/deepseek.mcp.json`. Import that configuration into the host's MCP settings and restart the host.
