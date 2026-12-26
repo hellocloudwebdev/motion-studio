@@ -10,7 +10,7 @@ import { createServer as createHttpServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createCraftOperationApproval, resolveCraftCommand, validateCraftOperationApproval, verifyEffectCraftConnection } from '../../craft-mcp-client/src/index.mjs';
+import { createCraftOperationApproval, detectCraftCliCapabilities, resolveCraftCommand, validateCraftOperationApproval, verifyEffectCraftConnection } from '../../craft-mcp-client/src/index.mjs';
 import { listEffectCatalog, parseJsonObjects, planEffectCraftScene, renderEffectCraftScene } from '../../effectcraft-adapter/src/index.mjs';
 import { inspectMedia, probeMedia } from '../../ffmpeg/src/index.mjs';
 import { validateProject } from '../../core/src/index.mjs';
@@ -838,6 +838,53 @@ export function buildEffectCraftServer() {
         };
       }
     });
+  });
+
+  server.tool('effectcraft.render_template', 'Render an EffectCraft .ectemplate instance (--template with optional JSON values) and independently verify the artifact with FFprobe (or PNG check for format png) plus a sha256 receipt. Uses --allow-missing-effects only when explicitly enabled and supported by the CLI. Fail-closed: isError when unverified.', {
+    templatePath: z.string().min(1),
+    outputPath: z.string().min(1),
+    values: z.record(z.string(), z.unknown()).optional(),
+    format: z.enum([...RENDER_FORMATS, 'png']).default('h264'),
+    allowMissingEffects: z.boolean().default(false),
+    timeoutMs: timeoutSchema
+  }, async ({ templatePath, outputPath, values, format, allowMissingEffects, timeoutMs }) => {
+    const command = await resolveCommand();
+    const resolvedTemplate = requireExistingFile(templatePath, 'The .ectemplate path');
+    if (path.extname(resolvedTemplate).toLowerCase() !== '.ectemplate') throw new Error('templatePath must point to a .ectemplate file.');
+    const resolvedOutput = validateOutputPath(outputPath, 'The template output path');
+    const caps = detectCraftCliCapabilities(command);
+    if (!caps.templateRender) throw new Error('Installed effectcraft-cli does not advertise --template rendering support.');
+    if (allowMissingEffects && !caps.allowMissingEffects) throw new Error('Installed effectcraft-cli does not support --allow-missing-effects.');
+    await mkdir(path.dirname(resolvedOutput), { recursive: true });
+    let tempDir = null;
+    try {
+      const args = format === 'png'
+        ? ['render-frame', '--template', resolvedTemplate, '--out', resolvedOutput]
+        : ['render', '--template', resolvedTemplate, '--out', resolvedOutput, '--format', format];
+      if (values && Object.keys(values).length) {
+        tempDir = await mkdtemp(path.join(os.tmpdir(), 'motion-ec-template-'));
+        const valuesPath = path.join(tempDir, 'values.json');
+        await writeFile(valuesPath, JSON.stringify(values, null, 2) + '\n', 'utf8');
+        args.push('--values', valuesPath);
+      }
+      if (allowMissingEffects && format !== 'png') args.push('--allow-missing-effects');
+      await runEffectCraftCli(command, args, { timeoutMs });
+    } finally {
+      if (tempDir) await rm(tempDir, { recursive: true, force: true });
+    }
+    const info = await stat(resolvedOutput);
+    if (!info.isFile() || info.size === 0) throw new Error('effectcraft-cli template render reported success but the artifact is missing or empty: ' + resolvedOutput);
+    const sha256 = await sha256File(resolvedOutput);
+    if (format === 'png') {
+      return jsonText({ ok: true, templatePath: resolvedTemplate, outputPath: resolvedOutput, format, artifact: { path: resolvedOutput, byteSize: info.size, sha256 }, verified: true });
+    }
+    const media = await probeMedia(resolvedOutput);
+    const inspected = inspectMedia(media, {});
+    const passed = Boolean(media.videoCodec && media.width > 0 && media.height > 0 && media.durationSeconds > 0 && inspected.passed);
+    return {
+      ...jsonText({ ok: passed, templatePath: resolvedTemplate, outputPath: resolvedOutput, format, artifact: { path: resolvedOutput, byteSize: info.size, sha256, media }, verification: { passed, failures: inspected.failures }, verified: passed }),
+      isError: !passed
+    };
   });
 
   server.tool('effectcraft.list_effects', 'List the live EffectCraft effect catalog via `exec effect.list --json` (308 effects on 0.24.1), with optional query, category, gpuOnly, and limit filters. Read-only.', {

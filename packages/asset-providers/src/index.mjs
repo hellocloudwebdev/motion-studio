@@ -7,5 +7,6 @@ export {
 } from './openrouter-image.mjs';
 export { generateVideoClip, buildVideoClipPlan, DEFAULT_VIDEO_PALETTE, VIDEO_CLIP_TERMS } from './generate-video-clip.mjs';
 export { searchStockVideos, downloadStockVideo, assertValidStockQuery, STOCK_TERMS_NOTE } from './stock-provider.mjs';
+export { searchStockImages, generateCustomImage, generateCustomVideo, searchCustomWeb } from './custom-providers.mjs';
 export { attachProviderReceipt, PROVIDER_CAPABILITIES, GENERATED_ASSET_TERMS, GENERATED_ASSET_LICENSE } from './provider-receipt.mjs';
 export { inside } from './runtime.mjs';

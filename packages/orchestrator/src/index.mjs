@@ -3,6 +3,13 @@ import { authorizeProductionStage } from './host-readiness.mjs';
 export { loadQualityGates } from './quality-gates.mjs';
 export { defaultRunState, loadRunState, saveRunState, runStatePath, invalidateOnInputChange, computeRepairCyclesFromLedger } from './run-state.mjs';
 export { createSecretStore } from './secret-store.mjs';
+export {
+  PROVIDER_SLOTS, getProviderSlot, validateProviderUrl, loadProviderConfig, normalizeSlotPatch,
+  getProviderSummary, saveProviderSettings, deleteProviderSecret, resolveProviderSlotRuntime
+} from './provider-config.mjs';
+export {
+  DEFAULT_MODEL_CATALOG, assertValidModelId, loadModelState, listModels, addCustomModel, downloadModel, removeModel
+} from './model-catalog.mjs';
 export { assessHostResources, createCheckpoint, loadLatestCheckpoint, pruneCheckpoints, runCancellableTask } from './scheduler.mjs';
 export { runProductionPipeline, loadProjectFile } from './produce.mjs';
 
