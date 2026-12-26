@@ -13,7 +13,7 @@
     "servers/*"
   ],
   "scripts": {
-    "test": "node --test packages apps servers scripts",
+    "test": "node --test \"packages/**/*.test.mjs\" \"apps/**/*.test.mjs\" \"servers/**/*.test.mjs\" \"scripts/**/*.test.mjs\"",
     "studio": "node apps/cli/src/index.mjs",
     "intake": "node apps/cli/src/intake.mjs",
     "mcp": "node servers/mcp-server/src/index.mjs",
