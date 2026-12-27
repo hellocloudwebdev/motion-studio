@@ -12,7 +12,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $sourceDir = $PSScriptRoot
-$exeName = 'Motion Studio Desktop.exe'
+$exeName = if (Test-Path -LiteralPath (Join-Path $sourceDir 'opencode-desktop.exe')) { 'opencode-desktop.exe' } else { 'Motion Studio Desktop.exe' }
 $sourceExe = Join-Path $sourceDir $exeName
 if (-not (Test-Path -LiteralPath $sourceExe)) {
     throw "Expected '$exeName' next to this script ($sourceDir)."
