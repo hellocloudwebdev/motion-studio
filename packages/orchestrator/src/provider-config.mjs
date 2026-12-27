@@ -20,9 +20,9 @@ export const PROVIDER_SLOTS = [
   {
     id: 'llm',
     group: 'ai',
-    label: 'AI Planning & Critique',
-    description: 'Drives brief, direction, script, storyboard, and optional model critique stages.',
-    providers: ['openrouter', 'custom'],
+    label: 'AI Planning, Chat & Agent Harness',
+    description: 'Powers the built-in Motion Studio chat harness, brief/direction/script stages, and optional critique.',
+    providers: ['openrouter', 'anthropic', 'openai-compatible', 'ollama', 'lm-studio', 'custom'],
     defaultProvider: 'openrouter',
     defaultBaseUrl: 'https://openrouter.ai/api/v1',
     defaultModel: 'openrouter/free',

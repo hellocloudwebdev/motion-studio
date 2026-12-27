@@ -1,17 +1,17 @@
 # Motion Studio — Agent Instructions
 
-Unified **public** repo: Motion Studio v`1.0.0-alpha.1` (Node 24+ video production system) + embedded **OpenCode v2.6.7** (MIT, Rust/Rune Desktop & core under `opencode/`). Read `docs/ARCHITECTURE.md` and `docs/VIDEO-IR.md` before changing production contracts.
+Unified **public** repo: Motion Studio v`1.0.0-alpha.1` (Node 24+ video production system, first-party agent harness `packages/agent-harness/`, and own Electron desktop app `apps/desktop/`) + reference OpenCode v2.6.7 under `opencode/` (see `docs/OPENCODE-ANALYSIS.md`). Read `docs/ARCHITECTURE.md` and `docs/VIDEO-IR.md` before changing production contracts.
 
 ## Repository Map
 | Path | Purpose |
 |------|---------|
-| `packages/` | 23 Node 24 packages (`core`, `creative-pipeline`, `hyperframes-adapter`, `effectcraft-adapter`, `effectcraft-mcp-server`, `filmcraft-mcp-server`, `blender-adapter`, `threejs-adapter`, `ffmpeg`, `speech-adapter`, `asset-providers`, `editorial-interchange`, `delivery-manager`, `repair-executor`, `orchestrator`, etc.) |
-| `apps/cli/`, `apps/local-runtime/` | CLI (`produce`, `narration-generate`, `render`, `render-mixed`, `repair`, `deliver`, `doctor`) & loopback Studio UI (`/`, `/settings`, `/models`) |
+| `packages/` | 24 Node 24 packages (`agent-harness`, `core`, `creative-pipeline`, `hyperframes-adapter`, `effectcraft-adapter`, `effectcraft-mcp-server`, `filmcraft-mcp-server`, `blender-adapter`, `threejs-adapter`, `ffmpeg`, `speech-adapter`, `asset-providers`, `editorial-interchange`, `delivery-manager`, `repair-executor`, `orchestrator`, etc.) |
+| `apps/cli/`, `apps/local-runtime/`, `apps/desktop/` | CLI (`produce`, `chat`, `narration-generate`, `render`, `render-mixed`, `repair`, `deliver`, `doctor`), loopback runtime + unified Studio UI (`apps/local-runtime/public/`), and own **Motion Studio** Electron 45 desktop shell (`apps/desktop/`, bundles Node 24) |
 | `servers/mcp-server/` | Main stdio MCP server (`motion-studio`, 41 tools) |
 | `adapters/opencode/` | OpenCode V2 `mcp.servers` config template & guide (`opencode/motion-studio-kit/` mirrors kit) |
 | `agents/`, `skills/` | 15 agent role files & 9 reusable production skills |
 | `opencode/` | Embedded OpenCode v2.6.7 (MIT; keep `opencode/LICENSE` & `THIRD_PARTY_NOTICES.md`). Built-in desktop GPU plugin at `opencode/packages/desktop/plugins/motion-studio/` |
-| `.github/workflows/` | `ci.yml` (3-OS Node 24 tests) & `build-desktop.yml` (Windows x64 `.zip`/installer + macOS arm64 `.app`/`.dmg`/`.zip` with clean `git archive` of repo; Linux paused) |
+| `.github/workflows/` | `ci.yml` (3-OS Node 24 tests), `build-motion-studio-app.yml` (primary **Motion Studio** Win x64 + macOS arm64 Electron installers), & legacy `build-desktop.yml` (OpenCode Rune reference) |
 
 ## Non-Negotiable Rules
 - **Canonical Video IR** is the sole source of truth: preserve `schemaVersion`, integer frame timing, IDs, provenance, and output contracts. Never edit `.ecproj`/`.fcproj` as binary data.

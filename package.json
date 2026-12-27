@@ -9,7 +9,8 @@
   },
   "workspaces": [
     "packages/*",
-    "apps/*",
+    "apps/cli",
+    "apps/local-runtime",
     "servers/*"
   ],
   "scripts": {
