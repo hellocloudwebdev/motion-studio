@@ -46,6 +46,8 @@ const maxBody = 2 * 1024 * 1024;
 const PROJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{3,79}$/;
 const activeTurnControllers = new Map();
+let cachedConfiguredSlots = null;
+const invalidateConfiguredSlots = () => { cachedConfiguredSlots = null; };
 
 const MIME_BY_EXT = {
   '.html': 'text/html; charset=utf-8',
@@ -546,6 +548,7 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'PUT' && pathname === '/api/providers') {
       const body = await readJson(req);
+      invalidateConfiguredSlots();
       return send(res, 200, await saveProviderSettings(body, providerOpts));
     }
     const testMatch = /^\/api\/providers\/([a-z0-9-]+)\/test$/.exec(pathname);
@@ -575,6 +578,7 @@ const server = createServer(async (req, res) => {
     const deleteMatch = /^\/api\/providers\/([a-z0-9-]+)\/secret$/.exec(pathname);
     if (req.method === 'DELETE' && deleteMatch) {
       const kind = parsedUrl.searchParams.get('kind') || 'all';
+      invalidateConfiguredSlots();
       return send(res, 200, await deleteProviderSecret(deleteMatch[1], kind, providerOpts));
     }
 
@@ -701,9 +705,28 @@ const server = createServer(async (req, res) => {
       if (body.projectId !== undefined) session.projectId = body.projectId || null;
       await saveSession(session, sessOpts);
 
+      const wantsStream = String(req.headers.accept || '').includes('application/x-ndjson');
+      if (wantsStream) {
+        res.writeHead(200, {
+          'content-type': 'application/x-ndjson; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+          'x-accel-buffering': 'no',
+          'connection': 'keep-alive'
+        });
+        res.flushHeaders?.();
+        res.write(JSON.stringify({ type: 'turn_ack', sessionId, startedAt: Date.now() }) + '\n');
+      }
+
       const llmSlot = await resolveProviderSlotRuntime('llm', providerOpts);
-      const summary = await getProviderSummary(providerOpts);
-      const configuredSlots = summary.slots.map(s => ({ id: s.id, provider: s.provider, hasKey: Boolean(s.hasApiKey || s.hasAuthToken) }));
+      if (!cachedConfiguredSlots || Date.now() - cachedConfiguredSlots.at > 60_000) {
+        const summary = await getProviderSummary(providerOpts);
+        cachedConfiguredSlots = {
+          at: Date.now(),
+          slots: summary.slots.map(s => ({ id: s.id, provider: s.provider, hasKey: Boolean(s.hasApiKey || s.hasAuthToken) }))
+        };
+      }
+      const configuredSlots = cachedConfiguredSlots.slots;
       const tools = createMotionStudioTools({
         projectsRoot: PROJECTS_ROOT,
         configDir,
@@ -713,7 +736,6 @@ const server = createServer(async (req, res) => {
         doctorRunner: runDoctorCheck
       });
       const skillNames = await listSkillNames();
-      const wantsStream = String(req.headers.accept || '').includes('application/x-ndjson');
       const ctrl = new AbortController();
       activeTurnControllers.set(sessionId, ctrl);
 
@@ -732,11 +754,6 @@ const server = createServer(async (req, res) => {
 
       try {
         if (wantsStream) {
-          res.writeHead(200, {
-            'content-type': 'application/x-ndjson; charset=utf-8',
-            'cache-control': 'no-store',
-            'x-content-type-options': 'nosniff'
-          });
           const result = await runAgentTurn({
             session,
             ...(action === 'approve' ? { approvalDecision: body } : { userMessage: body.message }),
