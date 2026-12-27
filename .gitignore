@@ -20,5 +20,4 @@ projects/**/temp/
 # Local scratch workspace (agent run logs, probes)
 work/
 editorial-handoff.json
-opencode/**/target/
-opencode/**/node_modules/
+apps/desktop/dist/

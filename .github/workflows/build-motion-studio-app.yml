@@ -1,0 +1,62 @@
+name: Build Motion Studio App
+
+# Builds and packages our own native Motion Studio Desktop app (apps/desktop,
+# Electron 44 with bundled Node 24 runtime, first-party agent harness, live
+# HTML5 <video>/WebGL/HyperFrames preview, IR workbench, and craft-only pipeline).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build (${{ matrix.os }}-${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            arch: x64
+            runner: windows-latest
+            script: dist:win
+          - os: macos
+            arch: arm64
+            runner: macos-latest
+            script: dist:mac
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install production runtime dependencies
+        run: npm ci --omit=dev --no-audit --no-fund
+
+      - name: Install desktop shell dependencies
+        working-directory: apps/desktop
+        run: npm install --no-audit --no-fund && node node_modules/electron/install.js
+
+      - name: Package Motion Studio
+        working-directory: apps/desktop
+        run: npm run ${{ matrix.script }}
+
+      - name: Upload packaged app
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: motion-studio-app-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            apps/desktop/dist/*.exe
+            apps/desktop/dist/*.zip
+            apps/desktop/dist/*.dmg
+            apps/desktop/dist/*.blockmap
+          retention-days: 30

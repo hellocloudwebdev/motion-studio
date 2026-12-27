@@ -1,0 +1,83 @@
+{
+  "name": "@motion-studio/desktop",
+  "version": "1.0.0-alpha.1",
+  "private": true,
+  "description": "Motion Studio native desktop app — own agent harness, video preview, IR workbench, and craft-only production pipeline.",
+  "type": "module",
+  "main": "src/main.mjs",
+  "author": "Motion Studio",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win nsis zip --x64",
+    "dist:mac": "electron-builder --mac dmg zip --arm64"
+  },
+  "devDependencies": {
+    "electron": "44.4.3",
+    "electron-builder": "^26.1.0"
+  },
+  "build": {
+    "appId": "com.hellocloudwebdev.motion-studio",
+    "productName": "Motion Studio",
+    "artifactName": "MotionStudio-${version}-${os}-${arch}.${ext}",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../..",
+        "to": "motion-studio",
+        "filter": [
+          "VERSION",
+          "package.json",
+          "package-lock.json",
+          "AGENTS.md",
+          "node_modules/**/*",
+          "apps/local-runtime/**/*",
+          "apps/cli/**/*",
+          "packages/**/*",
+          "servers/**/*",
+          "scripts/**/*",
+          "templates/**/*",
+          "skills/**/*",
+          "agents/**/*",
+          "references/**/*",
+          "!**/*.test.mjs",
+          "!**/test/**",
+          "!projects/**",
+          "!renders/**",
+          "!deliverables/**"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "zip"
+      ],
+      "icon": "assets/icon.ico"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Motion Studio",
+      "uninstallDisplayName": "Motion Studio"
+    },
+    "mac": {
+      "category": "public.app-category.video",
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "assets/icon.png",
+      "identity": null
+    }
+  }
+}
