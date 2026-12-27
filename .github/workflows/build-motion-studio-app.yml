@@ -6,9 +6,6 @@ name: Build Motion Studio App
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "app-v*"
 
 permissions:
   contents: read

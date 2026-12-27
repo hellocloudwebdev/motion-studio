@@ -49,7 +49,6 @@
           "references/**/*",
           "!**/*.test.mjs",
           "!**/test/**",
-          "!opencode/**",
           "!projects/**",
           "!renders/**",
           "!deliverables/**"
