@@ -93,17 +93,21 @@ jobs:
         run: |
           cargo build --locked -p opencode-desktop --profile "$BUILD_PROFILE"
 
-      - name: Package Windows x64 zip and installer script
+      - name: Package Windows x64 single-click setup.exe and portable zip
         if: matrix.os == 'windows'
         shell: pwsh
         env:
           BUILD_PROFILE: ${{ inputs.profile || 'release-quick' }}
           VER: ${{ steps.meta.outputs.version }}
         run: |
-          $stage = Join-Path $env:RUNNER_TEMP "MotionStudioDesktop-$VER-windows-x64"
+          $stage = Join-Path $env:RUNNER_TEMP "MotionStudioDesktop-$env:VER-windows-x64"
           $out = Join-Path $env:RUNNER_TEMP 'out'
+          Remove-Item -Recurse -Force $stage, $out -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage, $out | Out-Null
-          Copy-Item -Force "opencode/packages/desktop/target/$env:BUILD_PROFILE/opencode-desktop.exe" (Join-Path $stage 'Motion Studio Desktop.exe')
+
+          # opencode-rune-setup expects win_install::EXE ("opencode-desktop.exe") at archive root.
+          Copy-Item -Force "opencode/packages/desktop/target/$env:BUILD_PROFILE/opencode-desktop.exe" (Join-Path $stage 'opencode-desktop.exe')
+          Copy-Item -Force 'opencode/packages/desktop/apps/desktop/assets/icon-dev/art-512.png' (Join-Path $stage 'notification-icon.png')
           Copy-Item -Force 'opencode/packages/desktop/apps/desktop/assets/icon-dev/icon.ico' (Join-Path $stage 'icon.ico')
           Copy-Item -Force 'opencode/motion-studio-kit/Install-MotionStudioDesktop.ps1' (Join-Path $stage 'Install-MotionStudioDesktop.ps1')
           Copy-Item -Force 'opencode/motion-studio-kit/INSTALL-NOTES.md' (Join-Path $stage 'INSTALL-NOTES.md')
@@ -112,12 +116,39 @@ jobs:
           Copy-Item -Force 'opencode/LICENSE' (Join-Path $stage 'OPENCODE-LICENSE')
           Copy-Item -Force 'opencode/packages/desktop/THIRD_PARTY_NOTICES.md' (Join-Path $stage 'THIRD_PARTY_NOTICES.md')
 
-          $zipName = "MotionStudioDesktop-$VER-windows-x64.zip"
+          # 1. Portable ZIP fallback
+          $zipName = "MotionStudioDesktop-$env:VER-windows-x64.zip"
           $zipPath = Join-Path $out $zipName
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [IO.Compression.CompressionLevel]::Optimal, $true)
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
-          "$hash  $zipName" | Set-Content -Encoding ascii (Join-Path $out "$zipName.sha256")
+
+          # 2. Native single-click Rust installer (no admin required) embedding .tar.zst payload
+          $tarZst = Join-Path $env:RUNNER_TEMP "MotionStudioDesktop-$env:VER-windows-x64.tar.zst"
+          Remove-Item -Force $tarZst -ErrorAction SilentlyContinue
+          $entries = @(Get-ChildItem -LiteralPath $stage | Sort-Object Name | ForEach-Object Name)
+          & "$env:SystemRoot\System32\tar.exe" --format paxr --zstd --options 'zstd:compression-level=3,zstd:threads=0' -cf $tarZst -C $stage -- @entries
+          if ($LASTEXITCODE -ne 0) { throw "creating $tarZst failed" }
+
+          $env:OPENCODE_RUNE_SETUP_PAYLOAD = $tarZst
+          Push-Location 'opencode/packages/desktop'
+          try {
+            cargo build --locked -p opencode-rune-setup --profile $env:BUILD_PROFILE
+            if ($LASTEXITCODE -ne 0) { throw 'cargo build opencode-rune-setup failed' }
+          } finally {
+            Pop-Location
+            Remove-Item Env:OPENCODE_RUNE_SETUP_PAYLOAD -ErrorAction SilentlyContinue
+          }
+          $setupName = "MotionStudioDesktop-$env:VER-windows-x64-setup.exe"
+          $setupPath = Join-Path $out $setupName
+          Copy-Item -Force "opencode/packages/desktop/target/$env:BUILD_PROFILE/opencode-rune-setup.exe" $setupPath
+
+          # Write SHA-256 checksums for both artifacts
+          $lines = @()
+          foreach ($pair in @(@($setupPath, $setupName), @($zipPath, $zipName))) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $pair[0]).Hash.ToLowerInvariant()
+            $lines += "$h  $($pair[1])"
+          }
+          $lines | Set-Content -Encoding ascii (Join-Path $out 'windows-x64.sha256')
           Get-ChildItem $out | Format-Table Name, Length -AutoSize
 
       - name: Package macOS arm64 .app, .dmg, and .zip
@@ -209,7 +240,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           mkdir -p release-files
-          find dist -type f \( -name '*.zip' -o -name '*.dmg' \) -exec cp {} release-files/ \;
+          find dist -type f \( -name '*.zip' -o -name '*.dmg' -o -name '*.exe' \) -exec cp {} release-files/ \;
           cat dist/*/*.sha256 > release-files/SHA256SUMS.txt
           ls -lh release-files
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
