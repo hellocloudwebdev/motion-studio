@@ -150,11 +150,11 @@ function createWindow(origin) {
     height: 900,
     minWidth: 920,
     minHeight: 620,
-    backgroundColor: '#09090b',
+    backgroundColor: '#0d0d0f',
     show: false,
     ...(existsSync(ICON_PATH) ? { icon: ICON_PATH } : {}),
     ...(process.platform === 'win32'
-      ? { titleBarStyle: 'hidden', titleBarOverlay: { color: '#0e0e11', symbolColor: '#a1a1aa', height: 44 } }
+      ? { titleBarStyle: 'hidden', titleBarOverlay: { color: '#0d0d0f', symbolColor: '#a1a1aa', height: 40 } }
       : process.platform === 'darwin'
         ? { titleBarStyle: 'hiddenInset' }
         : {}),

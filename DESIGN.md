@@ -1,30 +1,26 @@
-# Motion Studio — Design System
+# Motion Studio — Design System (Codex-Inspired Command Center)
 
-Mode: **Operate** (professional video production & AI agent desktop studio).
-Aesthetic: Calibrated neutral carbon grading suite — color-accurate dark neutrals, single-pixel translucent dividers, restrained white primary actions, and a single surgical sky accent strictly for the playhead, focus ring, and active selection.
+Mode: **Operate** (spacious AI agent command center + collapsible live video preview & timeline).
+Aesthetic: Inspired by the calm, airy, thread-first grammar of the Codex desktop app — full-height neutral sidebar grouped by project, generous centered conversation canvas with a floating rounded composer, whisper-quiet inline tool traces, and a sleek slide-out right **Preview / IR / Files / QA** drawer when needed. Supports **Dark** (default) and **Light** appearances.
 
-## Color Tokens
-- `--bg`: `#09090b` (stage surroundings, deep canvas)
-- `--rail`: `#0e0e11` (titlebar, sidebar, settings nav, agent panel)
-- `--surface`: `#141417` (cards, inputs, composer dock, dialogs)
-- `--surface-2`: `#1c1c20` (hover fills, user messages, subtle buttons)
-- `--surface-3`: `#26262b` (active segments, pressed fills)
-- `--line`: `rgba(255, 255, 255, 0.07)` (structural hairlines)
-- `--line-strong`: `rgba(255, 255, 255, 0.13)` (focused borders, popovers)
-- `--text`: `#f4f4f5` (primary text, primary button fill with `#09090b` ink)
-- `--text-2`: `#a1a1aa` (secondary labels)
-- `--text-3`: `#82828c` (tertiary hints & placeholders, ≥ 4.8:1 contrast)
-- `--accent`: `#38bdf8` (playhead needle, focus ring, active timeline clip indicator only)
-- Semantic dots/badges: `--ok` `#34d399`, `--warn` `#fbbf24`, `--err` `#f87171`
+## Color Tokens (Dark Default)
+- `--canvas`: `#0d0d0f` (main thread & drag header)
+- `--sidebar`: `#121215` (full-height left navigation & project tree)
+- `--elevated`: `#18181b` (floating composer, dialogs, preview drawer)
+- `--hover`: `#202025` (active nav item, user prompt pill, subtle controls)
+- `--line`: `rgba(255, 255, 255, 0.065)` (single-pixel hairlines)
+- `--line-strong`: `rgba(255, 255, 255, 0.12)` (composer edge, popovers)
+- `--text`: `#f4f4f5` (primary text & circular send / primary button fill with `#0d0d0f` ink)
+- `--text-2`: `#a1a1aa` (secondary labels, tool summaries)
+- `--text-3`: `#83838d` (hints & placeholders, ≥ 4.8:1 contrast)
+- `--accent`: `#38bdf8` (playhead needle & active selection highlight only)
+- Semantic dots: `--ok` `#34d399`, `--warn` `#fbbf24`, `--err` `#f87171`
 
-## Layout Grammar
-- `44px` seamless desktop titlebar (`motion-studio` mark + 4 primary tabs: `Studio`, `Projects`, `IR`, `Settings` + `Ctrl K` search pill).
-- **`Studio` view:** Left collapsible rail (`240px`, search + chats + project swatches) | Center hero **Canvas Preview Stage + Transport Bar + Multi-Track Timeline / Files / QA Dock** | Right drag-resizable **Agent Copilot** (`380px`, range `300–560px`).
-- **`Projects` view:** Searchable aspect-ratio **Grid** (default) / **Table** toggle with real `brand.colors` preview frames.
-- **`Settings` view:** Two-pane master-detail (`Providers`, `Audio Models`, `Engines & System`) — one focused slot visible at a time.
-- **`IR` view:** Split editor + tabbed output (`Validation`, `Routing`, `QA`).
+## Light Tokens (`[data-theme="light"]`)
+- `--canvas`: `#fbfbfb`, `--sidebar`: `#f3f3f4`, `--elevated`: `#ffffff`, `--hover`: `#e8e8ec`, `--line`: `rgba(0,0,0,0.08)`, `--text`: `#111113`, `--text-2`: `#52525b`, `--text-3`: `#686872`.
 
-## Typography & Interaction
-- UI: `'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif` (fixed scale, `-0.012em` headings).
-- Code/Timecode/Hashes/IDs only: `'Cascadia Code', ui-monospace, Consolas, monospace`, `tabular-nums`.
-- Keyboard-first: `Ctrl+K` command palette, `Ctrl+N` new chat, `Space` play/pause preview (outside inputs), IME-safe `Enter` submit, `Esc` closes native `<dialog>`.
+## Structural Grammar
+- **Full-height left sidebar (`256px`):** Brand + collapse button, top actions (`New thread`, `Projects`, `IR editor`, `Settings`), **Projects** accordion grouping threads directly under each project folder with inline `+`, bottom status pill (engines + theme toggle).
+- **No heavy full-width topbar:** Contextual `40px` drag header spans the main area only (thread title + right segmented pills: `Preview`, `IR`, `Files`, `QA` + `Ctrl+K`).
+- **Empty thread hero (Codex pattern):** Centered mark + `"What shall we build?"` + inline active project pill + floating `18px`-radius composer centered in open space (docks smoothly to bottom once messages exist).
+- **Collapsible right inspector (`440px`, drag-resizable `340–720px`):** Live `<canvas>` / Range `<video>` stage, transport, proportional `V1 Scenes` + `Layers` timeline, inline IR editor, artifacts, and QA defects.
