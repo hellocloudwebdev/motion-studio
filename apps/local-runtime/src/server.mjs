@@ -77,8 +77,8 @@ const VIEW_ROUTES = {
   '/chat': 'studio',
   '/projects': 'projects',
   '/workbench': 'workbench',
-  '/settings': 'providers',
-  '/providers': 'providers',
+  '/settings': 'settings',
+  '/providers': 'settings',
   '/models': 'models'
 };
 
@@ -235,6 +235,9 @@ async function listProjectsSummary() {
       const fps = proj?.project?.frameRate;
       const frames = Number(proj?.project?.totalDurationFrames) || 0;
       const durationSeconds = fps?.numerator > 0 && fps?.denominator > 0 ? frames * fps.denominator / fps.numerator : null;
+      const firstScene = Array.isArray(proj?.scenes) ? proj.scenes[0] : null;
+      const firstTextLayer = Array.isArray(firstScene?.layers) ? firstScene.layers.find(l => l?.kind === 'text' && (l?.content?.text || typeof l?.content === 'string')) : null;
+      const firstText = firstTextLayer ? (typeof firstTextLayer.content === 'string' ? firstTextLayer.content : firstTextLayer.content?.text || '') : '';
       items.push({
         id: entry.name,
         name: proj?.project?.name || entry.name,
@@ -243,7 +246,10 @@ async function listProjectsSummary() {
         sceneCount: Array.isArray(proj?.scenes) ? proj.scenes.length : 0,
         totalDurationFrames: frames,
         durationSeconds,
-        deliveryStatus
+        deliveryStatus,
+        brandColors: proj?.brand?.colors || null,
+        previewTitle: String(firstText || firstScene?.name || proj?.project?.name || entry.name).slice(0, 64),
+        engines: [...new Set((proj?.scenes || []).flatMap(s => (s.layers || []).map(l => l?.engineHint).filter(Boolean)))]
       });
     } catch {}
   }
