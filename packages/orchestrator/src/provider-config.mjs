@@ -254,13 +254,21 @@ export function normalizeSlotPatch(slotId, patch = {}) {
   return out;
 }
 
-async function resolveSecretPresence(secretNames, { env, secretStore }) {
+async function resolveSecretPresence(secretNames, { env, secretStore, vaultFirst = true }) {
+  if (vaultFirst && typeof secretStore?.getSecret === 'function') {
+    for (const secretName of secretNames) {
+      const val = await secretStore.getSecret(secretName);
+      if (typeof val === 'string' && val.trim().length > 0) {
+        return { configured: true, source: secretStore.backend || 'secret-store', secretName };
+      }
+    }
+  }
   for (const envName of secretNames) {
     if (typeof env?.[envName] === 'string' && env[envName].trim().length > 0) {
       return { configured: true, source: 'env', secretName: envName };
     }
   }
-  if (typeof secretStore?.getSecret === 'function') {
+  if (!vaultFirst && typeof secretStore?.getSecret === 'function') {
     for (const secretName of secretNames) {
       const val = await secretStore.getSecret(secretName);
       if (typeof val === 'string' && val.trim().length > 0) {
@@ -271,14 +279,35 @@ async function resolveSecretPresence(secretNames, { env, secretStore }) {
   return { configured: false, source: null, secretName: secretNames[0] || null };
 }
 
+function secretNamesForSlot(meta, provider) {
+  if (meta.id === 'llm' && provider && provider !== 'openrouter') {
+    const provKey = 'LLM_' + String(provider).toUpperCase().replace(/[^A-Z0-9]+/g, '_') + '_API_KEY';
+    return {
+      apiKeySecret: provKey,
+      envApiKeyFallback: [provKey, 'LLM_API_KEY'],
+      vaultApiKeyFallback: [provKey, 'LLM_API_KEY', meta.apiKeySecret]
+    };
+  }
+  return {
+    apiKeySecret: meta.apiKeySecret,
+    envApiKeyFallback: meta.envApiKeyFallback,
+    vaultApiKeyFallback: meta.envApiKeyFallback
+  };
+}
+
 export async function getProviderSummary({ configDir = DEFAULT_CONFIG_DIR(), env = process.env, secretStore = null } = {}) {
   const store = secretStore || createSecretStore({ vaultDir: configDir, env });
   const config = await loadProviderConfig({ configDir });
   const slots = [];
   for (const meta of PROVIDER_SLOTS) {
     const saved = config.slots[meta.id] || {};
-    const apiKeyStatus = await resolveSecretPresence(meta.envApiKeyFallback, { env, secretStore: store });
-    const tokenStatus = await resolveSecretPresence([meta.authTokenSecret], { env, secretStore: store });
+    const activeProvider = saved.provider || meta.defaultProvider;
+    const keyMeta = secretNamesForSlot(meta, activeProvider);
+    // Prefer keys explicitly saved in the local secret store over inherited env,
+    // and never fall back to env.OPENROUTER_API_KEY for non-OpenRouter LLM providers.
+    const apiKeyVault = await resolveSecretPresence(keyMeta.vaultApiKeyFallback, { env: {}, secretStore: store, vaultFirst: true });
+    const apiKeyStatus = apiKeyVault.configured ? apiKeyVault : await resolveSecretPresence(keyMeta.envApiKeyFallback, { env, secretStore: null, vaultFirst: false });
+    const tokenStatus = await resolveSecretPresence([meta.authTokenSecret], { env, secretStore: store, vaultFirst: true });
     slots.push({
       id: meta.id,
       group: meta.group,
@@ -288,7 +317,7 @@ export async function getProviderSummary({ configDir = DEFAULT_CONFIG_DIR(), env
       supportsTransport: meta.supportsTransport,
       supportsVoice: meta.supportsVoice,
       supportsOptIn: meta.supportsOptIn,
-      provider: saved.provider || meta.defaultProvider,
+      provider: activeProvider,
       baseUrl: saved.baseUrl !== undefined ? saved.baseUrl : (env[meta.envBaseUrl] || meta.defaultBaseUrl),
       model: saved.model !== undefined ? saved.model : (env[meta.envModel] || meta.defaultModel),
       authMode: saved.authMode || (meta.id === 'audio' ? (env.FISH_AUDIO_AUTH_MODE || 'auto') : 'auto'),
@@ -299,7 +328,7 @@ export async function getProviderSummary({ configDir = DEFAULT_CONFIG_DIR(), env
         mcpTool: saved.mcpTool !== undefined ? saved.mcpTool : (env.FISH_AUDIO_MCP_TOOL || 'text_to_speech')
       } : {}),
       ...(meta.supportsVoice ? { voiceId: saved.voiceId !== undefined ? saved.voiceId : (env.FISH_AUDIO_VOICE_ID || '') } : {}),
-      apiKeySecretName: meta.apiKeySecret,
+      apiKeySecretName: keyMeta.apiKeySecret,
       authTokenSecretName: meta.authTokenSecret,
       hasApiKey: apiKeyStatus.configured,
       apiKeySource: apiKeyStatus.source,
@@ -325,7 +354,8 @@ export async function saveProviderSettings(updates, { configDir = DEFAULT_CONFIG
     const cleaned = normalizeSlotPatch(slotId, rawPatch);
     nextSlots[slotId] = { ...(nextSlots[slotId] || {}), ...cleaned };
     if (typeof rawPatch.apiKey === 'string' && rawPatch.apiKey.trim()) {
-      await store.setSecret(meta.apiKeySecret, rawPatch.apiKey.trim());
+      const keyMeta = secretNamesForSlot(meta, nextSlots[slotId].provider || meta.defaultProvider);
+      await store.setSecret(keyMeta.apiKeySecret, rawPatch.apiKey.trim());
     }
     if (typeof rawPatch.authToken === 'string' && rawPatch.authToken.trim()) {
       await store.setSecret(meta.authTokenSecret, rawPatch.authToken.trim());
@@ -347,7 +377,13 @@ export async function deleteProviderSecret(slotId, kind = 'apiKey', { configDir 
     throw new Error('Secret kind must be "apiKey", "authToken", or "all".');
   }
   const store = secretStore || createSecretStore({ vaultDir: configDir, env });
-  if (kind === 'apiKey' || kind === 'all') await store.deleteSecret(meta.apiKeySecret);
+  if (kind === 'apiKey' || kind === 'all') {
+    const current = await loadProviderConfig({ configDir });
+    const activeProvider = current.slots[slotId]?.provider || meta.defaultProvider;
+    const keyMeta = secretNamesForSlot(meta, activeProvider);
+    await store.deleteSecret(keyMeta.apiKeySecret);
+    if (keyMeta.apiKeySecret !== meta.apiKeySecret) await store.deleteSecret(meta.apiKeySecret);
+  }
   if (kind === 'authToken' || kind === 'all') await store.deleteSecret(meta.authTokenSecret);
   return getProviderSummary({ configDir, env, secretStore: store });
 }
@@ -357,8 +393,11 @@ export async function resolveProviderSlotRuntime(slotId, { configDir = DEFAULT_C
   const store = secretStore || createSecretStore({ vaultDir: configDir, env });
   const config = await loadProviderConfig({ configDir });
   const saved = config.slots[slotId] || {};
-  const apiKeyStatus = await resolveSecretPresence(meta.envApiKeyFallback, { env, secretStore: store });
-  const tokenStatus = await resolveSecretPresence([meta.authTokenSecret], { env, secretStore: store });
+  const activeProvider = saved.provider || meta.defaultProvider;
+  const keyMeta = secretNamesForSlot(meta, activeProvider);
+  const apiKeyVault = await resolveSecretPresence(keyMeta.vaultApiKeyFallback, { env: {}, secretStore: store, vaultFirst: true });
+  const apiKeyStatus = apiKeyVault.configured ? apiKeyVault : await resolveSecretPresence(keyMeta.envApiKeyFallback, { env, secretStore: null, vaultFirst: false });
+  const tokenStatus = await resolveSecretPresence([meta.authTokenSecret], { env, secretStore: store, vaultFirst: true });
   const apiKey = apiKeyStatus.configured
     ? (apiKeyStatus.source === 'env' ? env[apiKeyStatus.secretName] : await store.getSecret(apiKeyStatus.secretName))
     : undefined;

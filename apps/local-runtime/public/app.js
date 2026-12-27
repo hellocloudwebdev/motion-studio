@@ -59,7 +59,8 @@
     streaming: false,
     streamText: '',
     streamReasoning: '',
-    streamTools: []
+    streamTools: [],
+    lastError: null
   };
 
   const shell = document.getElementById('app');
@@ -487,7 +488,7 @@
   }
 
   async function runStream(url, payload) {
-    state.streaming = true; state.streamText = ''; state.streamReasoning = ''; state.streamTools = [];
+    state.streaming = true; state.streamText = ''; state.streamReasoning = ''; state.streamTools = []; state.lastError = null;
     syncChrome(); render(); scrollEnd();
     try {
       const res = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json', Accept: 'application/x-ndjson' }, body: JSON.stringify(payload) });
@@ -506,13 +507,13 @@
           else if (evt.type === 'reasoning_delta') { state.streamReasoning += evt.delta || ''; updateLive(); }
           else if (evt.type === 'tool_running') { state.streamTools.push({ id: evt.toolCallId, name: evt.name, status: 'running' }); updateLive(); }
           else if (evt.type === 'tool_result') { const t = state.streamTools.find(x => x.id === evt.toolCallId); if (t) { t.status = evt.denied ? 'denied' : (evt.ok ? 'ok' : 'error'); t.durationMs = evt.durationMs; } updateLive(); }
-          else if (evt.type === 'error') toast(evt.error || 'Turn failed.', 'err');
+          else if (evt.type === 'error') { state.lastError = evt.error || 'Agent turn failed.'; toast(state.lastError, 'err'); }
           else if (evt.type === 'snapshot' && evt.session) { state.activeSession = evt.session; state.activeSessionId = evt.session.id; }
         }
       }
       await refreshSessions();
       if (state.activeProjectId) { const a = await api('GET', '/api/projects/' + encodeURIComponent(state.activeProjectId) + '/artifacts').catch(() => null); if (a) state.activeArtifacts = a.artifacts || []; }
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { state.lastError = err.message; toast(err.message, 'err'); }
     finally { state.streaming = false; state.streamText = ''; state.streamReasoning = ''; state.streamTools = []; syncChrome(); render(); scrollEnd(); }
   }
 
@@ -686,6 +687,12 @@
         ]));
       }
       if (state.streaming) inner.appendChild(el('div', { id: 'live-slot' }, buildLiveNode()));
+      if (state.lastError && !state.streaming) {
+        inner.appendChild(el('div', { class: 'approval-card', style: 'border-color:rgba(248,113,113,0.45)' }, [
+          el('div', { class: 'approval-head', style: 'color:var(--err)' }, [el('span', { text: 'LLM request failed' }), el('button', { type: 'button', class: 'btn small', text: 'Open Settings', onclick: () => { state.view = 'settings'; state.settingsTab = 'llm'; syncChrome(); render(); } })]),
+          el('div', { class: 'muted', style: 'font-size:12.5px', text: state.lastError })
+        ]));
+      }
       pane.append(el('div', { class: 'thread-scroll', id: 'thread-scroll' }, inner), el('div', { class: 'composer-dock' }, el('div', { class: 'composer-dock-inner' }, buildComposer())));
     }
 
@@ -863,14 +870,23 @@
     const pSel = el('select', {}, slot.providers.map(p => el('option', { value: p, text: p, selected: p === slot.provider })));
     const aSel = el('select', {}, ['auto', 'api-key', 'bearer', 'none'].map(m => el('option', { value: m, text: m, selected: m === slot.authMode })));
     const base = el('input', { type: 'url', class: 'mono', value: slot.baseUrl || '', placeholder: 'https://...' });
-    const mod = el('input', { type: 'text', class: 'mono', value: slot.model || '', placeholder: 'Model ID' });
+    const modListId = slot.id === 'llm' ? 'llm-model-datalist' : null;
+    const mod = el('input', { type: 'text', class: 'mono', value: slot.model || '', placeholder: 'Model ID', ...(modListId ? { list: modListId } : {}) });
+    const modDatalist = modListId ? el('datalist', { id: modListId }, state.llmModels.map(m => el('option', { value: m.id, text: m.label || m.id }))) : null;
     const key = el('input', { type: 'password', autocomplete: 'off', placeholder: slot.hasApiKey ? 'Stored — enter to replace' : 'API key' });
     const tok = el('input', { type: 'password', autocomplete: 'off', placeholder: slot.hasAuthToken ? 'Stored — enter to replace' : 'Bearer token' });
     const grid = el('div', { class: 'form-grid' }, [
       el('div', { class: 'field' }, [el('label', { text: 'Provider' }), pSel]),
       el('div', { class: 'field' }, [el('label', { text: 'Auth mode' }), aSel]),
       el('div', { class: 'field full' }, [el('label', { text: 'Base URL' }), base]),
-      el('div', { class: 'field full' }, [el('label', { text: 'Model' }), mod]),
+      el('div', { class: 'field full' }, [el('label', {}, ['Model ID', slot.id === 'llm' ? el('button', { type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:1px 6px;border-radius:4px', text: 'Load live models', onclick: async () => {
+        try {
+          const r = await api('GET', '/api/chat/models');
+          state.llmModels = r.models || [];
+          renderSettings();
+          toast(r.models?.length ? `Loaded ${r.models.length} live models.` : (r.warning || 'No models returned.'), r.models?.length ? 'ok' : '');
+        } catch (e) { toast(e.message, 'err'); }
+      } }) : null]), mod, modDatalist]),
       el('div', { class: 'field' }, [el('label', {}, ['API Key', el('span', { class: 'mono dim', text: slot.apiKeySecretName })]), key]),
       el('div', { class: 'field' }, [el('label', {}, ['Bearer Token', el('span', { class: 'mono dim', text: slot.authTokenSecretName })]), tok])
     ]);
