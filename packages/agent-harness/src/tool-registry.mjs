@@ -15,9 +15,11 @@ import { renderMixedProject } from '../../render-manager/src/mixed-render.mjs';
 import { runRepairLoop } from '../../repair-executor/src/index.mjs';
 import { generateProjectNarration } from '../../speech-adapter/src/narration.mjs';
 import { listModels } from '../../orchestrator/src/model-catalog.mjs';
+import { callMcpServerTool, listMcpServers, probeMcpServer } from '../../orchestrator/src/mcp-hub.mjs';
 import { getProviderSummary, resolveProviderSlotRuntime } from '../../orchestrator/src/provider-config.mjs';
 import { runProductionPipeline } from '../../orchestrator/src/produce.mjs';
 import { createSecretStore } from '../../orchestrator/src/secret-store.mjs';
+import { getSkill, listSkills } from './skills-manager.mjs';
 
 // First-party Motion Studio tool registry for the built-in agent harness.
 // Every tool declares an explicit risk level ('read', 'write', 'render',
@@ -62,6 +64,8 @@ async function writeFileAtomic(target, content, options = {}) {
 
 export function createMotionStudioTools({
   projectsRoot = path.resolve(process.cwd(), 'projects'),
+  skillsRoot = path.resolve(projectsRoot, '..', 'skills'),
+  repoRoot = path.resolve(projectsRoot, '..'),
   configDir,
   modelsDir,
   env = process.env,
@@ -431,6 +435,41 @@ export function createMotionStudioTools({
         if (!cfg.enabled) throw new Error('web-search is disabled. Enable it in Settings -> Providers & Keys.');
         return searchCustomWeb(query, { baseUrl: cfg.baseUrl, authMode: cfg.authMode, apiKey: cfg.apiKey, authToken: cfg.authToken, maxResults, env });
       }
+    },
+    {
+      name: 'list_skills',
+      risk: 'read',
+      description: 'List Motion Studio skills with descriptions.',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({ skills: await listSkills({ skillsRoot }) })
+    },
+    {
+      name: 'get_skill',
+      risk: 'read',
+      description: 'Read one Motion Studio skill SKILL.md.',
+      parameters: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } },
+      execute: async ({ id }) => getSkill(id, { skillsRoot })
+    },
+    {
+      name: 'list_mcp_servers',
+      risk: 'read',
+      description: 'List connected MCP servers (EffectCraft, FilmCraft, and custom external software servers).',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => listMcpServers({ configDir, repoRoot, env, secretStore: store })
+    },
+    {
+      name: 'list_mcp_tools',
+      risk: 'read',
+      description: 'Connect to one configured MCP server and list its live tools.',
+      parameters: { type: 'object', required: ['serverId'], properties: { serverId: { type: 'string' } } },
+      execute: async ({ serverId }) => probeMcpServer(serverId, { configDir, repoRoot, projectsRoot, env, secretStore: store })
+    },
+    {
+      name: 'call_mcp_tool',
+      risk: 'mcp-write',
+      description: 'Call a tool on any enabled MCP server (EffectCraft, FilmCraft, or external software). Requires approval.',
+      parameters: { type: 'object', required: ['serverId', 'toolName'], properties: { serverId: { type: 'string' }, toolName: { type: 'string' }, arguments: { type: 'object' } } },
+      execute: async ({ serverId, toolName, arguments: toolArgs = {} }) => callMcpServerTool(serverId, toolName, toolArgs, { configDir, repoRoot, projectsRoot, env, secretStore: store })
     }
   ];
 

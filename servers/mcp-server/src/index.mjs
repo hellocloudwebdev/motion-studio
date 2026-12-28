@@ -1,13 +1,18 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { validateProject, routeScenes, runProjectQA, calculateTypeScale } from '../../../packages/core/src/index.mjs';
 import { buildExecutionGraph, validateExecutionGraph } from '../../../packages/orchestrator/src/index.mjs';
 import { evaluateHostReadiness, authorizeProductionStage } from '../../../packages/orchestrator/src/host-readiness.mjs';
 import { createSecretStore } from '../../../packages/orchestrator/src/secret-store.mjs';
+import { runProductionPipeline } from '../../../packages/orchestrator/src/produce.mjs';
+import { callMcpServerTool, listMcpServers, probeMcpServer } from '../../../packages/orchestrator/src/mcp-hub.mjs';
+import { createSkill, deleteSkill, getSkill, listSkills, updateSkill } from '../../../packages/agent-harness/src/skills-manager.mjs';
 import { generateProjectNarration } from '../../../packages/speech-adapter/src/narration.mjs';
 import { renderHyperFramesProject } from '../../../packages/render-manager/src/index.mjs';
 import { renderMixedProject } from '../../../packages/render-manager/src/mixed-render.mjs';
@@ -28,6 +33,10 @@ import { createEditorialAssembly, validateEditorialAssembly } from '../../../pac
 import { exportEditorialInterchange } from '../../../packages/editorial-interchange/src/index.mjs';
 import { createProductionBrief, buildCreativeWorkflow, validateProductionBrief, validatePlanningArtifacts, compilePlanningArtifacts } from '../../../packages/production-planning/src/index.mjs';
 
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const PROJECTS_ROOT = path.resolve(process.env.MOTION_STUDIO_PROJECTS_DIR || path.join(REPO_ROOT, 'projects'));
+const SKILLS_ROOT = path.resolve(process.env.MOTION_STUDIO_SKILLS_DIR || path.join(REPO_ROOT, 'skills'));
+const CONFIG_DIR = process.env.MOTION_STUDIO_CONFIG_DIR || undefined;
 const server = new McpServer({ name: 'motion-studio', version: '1.0.0-alpha.1' });
 const projectSchema = z.record(z.string(), z.unknown());
 const engineList = z.array(z.enum(['hyperframes', 'effectcraft', 'blender', 'threejs', 'ffmpeg'])).optional();
@@ -38,10 +47,30 @@ function rationalFrameRate(fps) {
 }
 function projectPaths(id) {
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) throw new Error('projectId must contain only letters, numbers, underscores or hyphens.');
-  const projectsRoot = path.resolve(process.cwd(), 'projects'), root = path.resolve(projectsRoot, id);
+  const projectsRoot = PROJECTS_ROOT, root = path.resolve(projectsRoot, id);
   const relative = path.relative(projectsRoot, root);
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('Project path escaped the projects directory.');
   return { root, source: path.join(root, 'project.json'), engine: path.join(root, 'engines', 'hyperframes'), renders: path.join(root, 'renders'), delivery: path.join(root, 'deliverables') };
+}
+async function writeFileAtomic(target, content) {
+  const tmp = target + '.tmp-' + process.pid + '-' + randomBytes(6).toString('hex');
+  try { await writeFile(tmp, content, { encoding: 'utf8', flag: 'wx' }); await rename(tmp, target); }
+  catch (err) { await rm(tmp, { force: true }).catch(() => {}); throw err; }
+}
+function runDoctorJson() {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(REPO_ROOT, 'scripts/doctor.mjs')], { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let out = '', err = '';
+    const timer = setTimeout(() => { child.kill(); reject(new Error('doctor timed out')); }, 30_000);
+    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
+    child.stdout.on('data', c => { out += c; }); child.stderr.on('data', c => { err += c; });
+    child.on('error', e => { clearTimeout(timer); reject(e); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code !== 0 && !out.trim()) return reject(new Error(err.trim() || ('doctor exited ' + code)));
+      try { resolve(JSON.parse(out)); } catch (e) { reject(e); }
+    });
+  });
 }
 
 server.tool('video.create_project_template', 'Return a starter Canonical Video IR project. Fill the creative brief and assets before production.', {
@@ -324,4 +353,142 @@ server.tool('video.compare_delivery_packages', 'Verify integrity of two delivery
   return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: !result.reproducible };
 });
 server.tool('video.calculate_type_scale', 'Calculate a responsive starting typography scale for a canvas.', { width: z.number().int().positive(), height: z.number().int().positive() }, async ({ width, height }) => ({ content: [{ type: 'text', text: JSON.stringify(calculateTypeScale({ width, height }), null, 2) }] }));
+
+// ---- Project management, doctor, one-shot produce, skills CRUD, and MCP Hub bridge ----
+server.tool('video.doctor', 'Inspect installed local engines (Node, FFmpeg, FFprobe, HyperFrames, EffectCraft, FilmCraft, Blender) and missing requirements.', {}, async () => ({
+  content: [{ type: 'text', text: JSON.stringify(await runDoctorJson(), null, 2) }]
+}));
+server.tool('video.list_projects', 'List local Motion Studio projects under the configured projects root.', {}, async () => {
+  const entries = await readdir(PROJECTS_ROOT, { withFileTypes: true }).catch(() => []);
+  const projects = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^[a-zA-Z0-9_-]{1,80}$/.test(entry.name)) continue;
+    try {
+      const proj = JSON.parse(await readFile(path.join(PROJECTS_ROOT, entry.name, 'project.json'), 'utf8'));
+      projects.push({ id: entry.name, name: proj?.project?.name || entry.name, revision: proj?.project?.revision ?? null, scenes: Array.isArray(proj?.scenes) ? proj.scenes.length : 0, totalDurationFrames: proj?.project?.totalDurationFrames ?? null });
+    } catch {}
+  }
+  return { content: [{ type: 'text', text: JSON.stringify({ projectsRoot: PROJECTS_ROOT, projects }, null, 2) }] };
+});
+server.tool('video.get_project', 'Read one stored Canonical Video IR project.json.', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
+}, async ({ projectId }) => {
+  const paths = projectPaths(projectId);
+  return { content: [{ type: 'text', text: await readFile(paths.source, 'utf8') }] };
+});
+server.tool('video.save_project', 'Validate and atomically save a Canonical Video IR project.json (monotonic revision bump + optional expectedRevision CAS).', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), project: projectSchema, expectedRevision: z.number().int().min(0).optional()
+}, async ({ projectId, project, expectedRevision }) => {
+  const paths = projectPaths(projectId);
+  let currentRev = null;
+  try {
+    const existing = JSON.parse(await readFile(paths.source, 'utf8'));
+    if (Number.isInteger(existing?.project?.revision)) currentRev = existing.project.revision;
+  } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  if (expectedRevision !== undefined && (currentRev ?? 0) !== expectedRevision) {
+    return { isError: true, content: [{ type: 'text', text: JSON.stringify({ saved: false, conflict: true, currentRevision: currentRev, expectedRevision }, null, 2) }] };
+  }
+  const next = structuredClone(project);
+  next.project = next.project && typeof next.project === 'object' ? next.project : {};
+  if (next.project.id !== undefined && next.project.id !== projectId) throw new Error('project.project.id must match projectId.');
+  next.project.id = projectId;
+  const incoming = Number.isInteger(next.project.revision) ? next.project.revision : null;
+  next.project.revision = currentRev !== null ? (incoming !== null && incoming > currentRev ? incoming : currentRev + 1) : Math.max(1, incoming ?? 1);
+  const validation = validateProject(next);
+  if (!validation.valid) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ saved: false, validation }, null, 2) }] };
+  await mkdir(paths.root, { recursive: true });
+  await writeFileAtomic(paths.source, JSON.stringify(next, null, 2) + '\n');
+  return { content: [{ type: 'text', text: JSON.stringify({ saved: true, projectId, revision: next.project.revision, validation }, null, 2) }] };
+});
+server.tool('video.rename_project', 'Rename or update metadata (name, objective) on a stored project atomically.', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), name: z.string().min(1).max(160).optional(), objective: z.string().max(1000).optional()
+}, async ({ projectId, name, objective }) => {
+  const paths = projectPaths(projectId);
+  const proj = JSON.parse(await readFile(paths.source, 'utf8'));
+  proj.project = proj.project && typeof proj.project === 'object' ? proj.project : { id: projectId };
+  if (name !== undefined) proj.project.name = name.trim();
+  if (objective !== undefined) proj.project.objective = objective.trim();
+  proj.project.revision = (Number.isInteger(proj.project.revision) ? proj.project.revision : 0) + 1;
+  const validation = validateProject(proj);
+  if (!validation.valid) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ saved: false, validation }, null, 2) }] };
+  await writeFileAtomic(paths.source, JSON.stringify(proj, null, 2) + '\n');
+  return { content: [{ type: 'text', text: JSON.stringify({ saved: true, projectId, name: proj.project.name, revision: proj.project.revision }, null, 2) }] };
+});
+server.tool('video.delete_project', 'Delete a stored project folder inside the configured projects root.', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
+}, async ({ projectId }) => {
+  const paths = projectPaths(projectId);
+  const realRoot = await realpath(PROJECTS_ROOT);
+  const realTarget = await realpath(paths.root);
+  const rel = path.relative(realRoot, realTarget);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('Resolved project path escaped projects root.');
+  await rm(realTarget, { recursive: true, force: true });
+  return { content: [{ type: 'text', text: JSON.stringify({ ok: true, projectId, deleted: true }, null, 2) }] };
+});
+server.tool('video.list_project_artifacts', 'List renders and deliverables inside one stored project.', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
+}, async ({ projectId }) => {
+  const paths = projectPaths(projectId);
+  const walk = async (sub, depth = 0) => {
+    const entries = await readdir(path.join(paths.root, sub), { withFileTypes: true }).catch(() => []);
+    const out = [];
+    for (const e of entries) {
+      const rel = path.posix.join(sub, e.name);
+      if (e.isDirectory() && depth < 2) out.push(...(await walk(rel, depth + 1)));
+      else if (e.isFile()) out.push(rel);
+    }
+    return out;
+  };
+  return { content: [{ type: 'text', text: JSON.stringify({ projectId, renders: await walk('renders'), deliverables: await walk('deliverables') }, null, 2) }] };
+});
+server.tool('video.produce', 'Run the one-shot end-to-end production pipeline (validate/route/QA -> render -> optional repair -> editorial FCPXML -> delivery).', {
+  projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), quality: z.enum(['draft', 'standard', 'high']).default('draft'),
+  autoRepair: z.boolean().default(true), exportStems: z.boolean().default(false)
+}, async ({ projectId, quality, autoRepair, exportStems }) => {
+  const paths = projectPaths(projectId), project = JSON.parse(await readFile(paths.source, 'utf8'));
+  const result = await runProductionPipeline({
+    project, projectFile: paths.source, projectRoot: paths.root, quality, autoRepair, exportStems,
+    deps: {
+      renderHyperFrames: renderHyperFramesProject, renderMixed: renderMixedProject,
+      runRepair: ({ projectFile: pf, projectRoot: pr, quality: q }) => runRepairLoop({ projectFile: pf, projectRoot: pr, quality: q }),
+      createEditorialAssembly, exportEditorialInterchange, buildDeliveryPackage, audioInputsFromProject, discoverEngineProjects
+    }
+  });
+  return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: !result.ok };
+});
+server.tool('video.list_skills', 'List all Motion Studio agent skills stored in skills/.', {}, async () => ({
+  content: [{ type: 'text', text: JSON.stringify({ skills: await listSkills({ skillsRoot: SKILLS_ROOT }) }, null, 2) }]
+}));
+server.tool('video.get_skill', 'Read one Motion Studio skill SKILL.md.', {
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]{1,63}$/)
+}, async ({ id }) => ({
+  content: [{ type: 'text', text: JSON.stringify(await getSkill(id, { skillsRoot: SKILLS_ROOT }), null, 2) }]
+}));
+server.tool('video.save_skill', 'Create or update a Motion Studio skill SKILL.md.', {
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]{1,63}$/), name: z.string().max(120).optional(), description: z.string().max(500).optional(), body: z.string().max(100_000)
+}, async ({ id, name, description, body }) => {
+  let saved;
+  try { saved = await updateSkill(id, { name, description, body }, { skillsRoot: SKILLS_ROOT }); }
+  catch (e) { if (e.code === 'ENOENT') saved = await createSkill({ id, name, description, body }, { skillsRoot: SKILLS_ROOT }); else throw e; }
+  return { content: [{ type: 'text', text: JSON.stringify(saved, null, 2) }] };
+});
+server.tool('video.delete_skill', 'Delete a Motion Studio skill folder.', {
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]{1,63}$/)
+}, async ({ id }) => ({
+  content: [{ type: 'text', text: JSON.stringify(await deleteSkill(id, { skillsRoot: SKILLS_ROOT }), null, 2) }]
+}));
+server.tool('video.list_mcp_servers', 'List connected external software/engine MCP servers configured in Motion Studio (EffectCraft, FilmCraft, and custom servers).', {}, async () => ({
+  content: [{ type: 'text', text: JSON.stringify(await listMcpServers({ configDir: CONFIG_DIR, repoRoot: REPO_ROOT }), null, 2) }]
+}));
+server.tool('video.list_mcp_tools', 'Connect to one configured MCP server (e.g. effectcraft, filmcraft, or a custom server) and list its live tools.', {
+  serverId: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,39}$/)
+}, async ({ serverId }) => ({
+  content: [{ type: 'text', text: JSON.stringify(await probeMcpServer(serverId, { configDir: CONFIG_DIR, repoRoot: REPO_ROOT, projectsRoot: PROJECTS_ROOT }), null, 2) }]
+}));
+server.tool('video.call_mcp_tool', 'Invoke a tool on any enabled MCP server registered in Motion Studio (EffectCraft, FilmCraft, or external software).', {
+  serverId: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,39}$/), toolName: z.string().min(1).max(160), arguments: z.record(z.string(), z.unknown()).default({})
+}, async ({ serverId, toolName, arguments: toolArgs }) => {
+  const result = await callMcpServerTool(serverId, toolName, toolArgs, { configDir: CONFIG_DIR, repoRoot: REPO_ROOT, projectsRoot: PROJECTS_ROOT });
+  return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: Boolean(result?.isError) };
+});
 await server.connect(new StdioServerTransport());
