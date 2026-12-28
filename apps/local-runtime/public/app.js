@@ -58,8 +58,15 @@
     workbenchOut: null,
     streaming: false,
     streamText: '',
+    streamShown: '',
     streamReasoning: '',
     streamTools: [],
+    streamStartedAt: 0,
+    streamTickTimer: null,
+    streamDrainTimer: null,
+    streamDoneReceived: false,
+    optimisticUser: null,
+    lastDurationByMsg: new Map(),
     lastError: null
   };
 
@@ -457,7 +464,8 @@
     if (state.activeSession) return state.activeSession;
     const res = await api('POST', '/api/chat/sessions', { projectId: state.activeProjectId || null, mode: 'build', permissionMode: 'ask' });
     state.activeSession = res.session; state.activeSessionId = res.session.id;
-    await refreshSessions(); return res.session;
+    refreshSessions().catch(() => {});
+    return res.session;
   }
   async function refreshSessions() { state.sessions = (await api('GET', '/api/chat/sessions')).sessions || []; }
 
@@ -487,9 +495,95 @@
     return false;
   }
 
-  async function runStream(url, payload) {
-    state.streaming = true; state.streamText = ''; state.streamReasoning = ''; state.streamTools = []; state.lastError = null;
+  function splitThinkTags(raw) {
+    let think = '', visible = '', s = String(raw || '');
+    while (true) {
+      const start = s.indexOf('<think>');
+      if (start < 0) { visible += s; break; }
+      visible += s.slice(0, start);
+      const end = s.indexOf('</think>', start + 7);
+      if (end < 0) { think += s.slice(start + 7); break; }
+      think += s.slice(start + 7, end);
+      s = s.slice(end + 8);
+    }
+    return { think, visible };
+  }
+
+  function clearStreamTimers() {
+    if (state.streamTickTimer) { clearInterval(state.streamTickTimer); state.streamTickTimer = null; }
+    if (state.streamDrainTimer) { clearInterval(state.streamDrainTimer); state.streamDrainTimer = null; }
+  }
+
+  function startStreamVisuals() {
+    clearStreamTimers();
+    state.streamTickTimer = setInterval(() => {
+      if (!state.streaming) return;
+      const elT = document.getElementById('live-elapsed');
+      if (elT) elT.textContent = ((Date.now() - state.streamStartedAt) / 1000).toFixed(1) + 's';
+    }, 100);
+    let lastReasonLen = 0;
+    const pump = () => {
+      if (!state.streaming) return;
+      const { think, visible } = splitThinkTags(state.streamText);
+      const mergedReason = state.streamReasoning || think;
+      let dirty = false;
+      if (mergedReason.length !== lastReasonLen) {
+        lastReasonLen = mergedReason.length;
+        dirty = true;
+      }
+      if (visible.length > state.streamShown.length) {
+        const remaining = visible.length - state.streamShown.length;
+        // Progressive smooth reveal so buffered SSE proxies stream smoothly even when OS reduces decorative motion.
+        const step = Math.max(2, Math.min(28, Math.ceil(remaining / 10)));
+        state.streamShown = visible.slice(0, state.streamShown.length + step);
+        dirty = true;
+      }
+      if (dirty) updateLive(mergedReason);
+      if (state.streamDoneReceived && state.streamShown.length >= visible.length) {
+        finishStreamVisuals();
+      }
+    };
+    state.streamDrainTimer = setInterval(pump, 24);
+  }
+
+  let pendingFinalize = null;
+  function finishStreamVisuals() {
+    clearStreamTimers();
+    const done = pendingFinalize; pendingFinalize = null;
+    state.streaming = false;
+    state.optimisticUser = null;
+    state.streamDoneReceived = false;
+    if (done?.session) {
+      const elapsedSec = ((Date.now() - state.streamStartedAt) / 1000).toFixed(1);
+      const lastAi = done.session.messages?.findLast(m => m.role === 'assistant');
+      if (lastAi?.createdAt) state.lastDurationByMsg.set(lastAi.createdAt, { elapsedSec, hasTools: Boolean(state.streamTools.length) });
+      state.activeSession = done.session;
+      state.activeSessionId = done.session.id;
+    }
+    state.streamText = ''; state.streamShown = ''; state.streamReasoning = ''; state.streamTools = [];
     syncChrome(); render(); scrollEnd();
+  }
+
+  function beginStreamUi(optimisticText) {
+    clearStreamTimers();
+    pendingFinalize = null;
+    state.streaming = true;
+    state.streamDoneReceived = false;
+    state.streamStartedAt = Date.now();
+    state.streamText = '';
+    state.streamShown = '';
+    state.streamReasoning = '';
+    state.streamTools = [];
+    state.optimisticUser = optimisticText;
+    state.lastError = null;
+    syncChrome(); render(); scrollEnd();
+    startStreamVisuals();
+  }
+
+  async function runStream(url, payload, { optimisticText = null, alreadyStarted = false } = {}) {
+    if (!alreadyStarted) beginStreamUi(optimisticText);
+
+    let snapshotSession = null;
     try {
       const res = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json', Accept: 'application/x-ndjson' }, body: JSON.stringify(payload) });
       if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || `HTTP ${res.status}`); }
@@ -503,27 +597,48 @@
           const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
           if (!line) continue;
           let evt; try { evt = JSON.parse(line); } catch { continue; }
-          if (evt.type === 'assistant_delta') { state.streamText += evt.delta || ''; updateLive(); }
+          if (evt.type === 'assistant_delta') { state.streamText += evt.delta || ''; }
           else if (evt.type === 'reasoning_delta') { state.streamReasoning += evt.delta || ''; updateLive(); }
           else if (evt.type === 'tool_running') { state.streamTools.push({ id: evt.toolCallId, name: evt.name, status: 'running' }); updateLive(); }
           else if (evt.type === 'tool_result') { const t = state.streamTools.find(x => x.id === evt.toolCallId); if (t) { t.status = evt.denied ? 'denied' : (evt.ok ? 'ok' : 'error'); t.durationMs = evt.durationMs; } updateLive(); }
           else if (evt.type === 'error') { state.lastError = evt.error || 'Agent turn failed.'; toast(state.lastError, 'err'); }
-          else if (evt.type === 'snapshot' && evt.session) { state.activeSession = evt.session; state.activeSessionId = evt.session.id; }
+          else if (evt.type === 'snapshot' && evt.session) { snapshotSession = evt.session; }
         }
       }
       await refreshSessions();
       if (state.activeProjectId) { const a = await api('GET', '/api/projects/' + encodeURIComponent(state.activeProjectId) + '/artifacts').catch(() => null); if (a) state.activeArtifacts = a.artifacts || []; }
-    } catch (err) { state.lastError = err.message; toast(err.message, 'err'); }
-    finally { state.streaming = false; state.streamText = ''; state.streamReasoning = ''; state.streamTools = []; syncChrome(); render(); scrollEnd(); }
+      pendingFinalize = { session: snapshotSession };
+      state.streamDoneReceived = true;
+      const { visible } = splitThinkTags(state.streamText);
+      if (state.streamShown.length >= visible.length) finishStreamVisuals();
+    } catch (err) {
+      state.lastError = err.message;
+      toast(err.message, 'err');
+      pendingFinalize = { session: snapshotSession };
+      finishStreamVisuals();
+    }
   }
 
   async function sendMessage(text) {
     const trimmed = String(text || '').trim(); if (!trimmed) return;
     if (trimmed.startsWith('/') && !state.streaming && await handleSlash(trimmed)) return;
-    const s = await ensureSession();
-    if (state.streaming) { await api('POST', '/api/chat/sessions/' + encodeURIComponent(s.id) + '/steer', { text: trimmed, delivery: 'steer' }); toast('Steering note queued.', 'ok'); return; }
+    if (state.streaming) {
+      const s = await ensureSession();
+      await api('POST', '/api/chat/sessions/' + encodeURIComponent(s.id) + '/steer', { text: trimmed, delivery: 'steer' });
+      toast('Steering note queued.', 'ok'); return;
+    }
+    beginStreamUi(trimmed);
+    let s;
+    try {
+      s = await ensureSession();
+    } catch (err) {
+      state.lastError = err.message;
+      toast(err.message, 'err');
+      finishStreamVisuals();
+      return;
+    }
     const llm = state.providers?.slots?.find(x => x.id === 'llm');
-    await runStream('/api/chat/sessions/' + encodeURIComponent(s.id) + '/message', { message: trimmed, mode: s.mode, permissionMode: s.permissionMode, projectId: state.activeProjectId || null, model: s.model || llm?.model || undefined });
+    await runStream('/api/chat/sessions/' + encodeURIComponent(s.id) + '/message', { message: trimmed, mode: s.mode, permissionMode: s.permissionMode, projectId: state.activeProjectId || null, model: s.model || llm?.model || undefined }, { optimisticText: trimmed, alreadyStarted: true });
   }
   async function approve(decision, allowScope = 'once', feedback = '') {
     const p = state.activeSession?.pendingApproval; if (!p) return;
@@ -531,14 +646,39 @@
   }
 
   function scrollEnd() { requestAnimationFrame(() => { const b = document.getElementById('thread-scroll'); if (b) b.scrollTop = b.scrollHeight; }); }
-  function updateLive() { const s = document.getElementById('live-slot'); if (s) { s.replaceChildren(buildLiveNode()); scrollEnd(); } }
-  function buildLiveNode() {
-    const kids = [];
-    if (state.streamReasoning) kids.push(el('details', { class: 'trace-row', open: true }, [el('summary', { text: 'Thinking…' }), el('div', { class: 'trace-body', text: state.streamReasoning })]));
-    for (const t of state.streamTools) {
-      kids.push(el('div', { class: 'trace-row' }, el('summary', {}, [el('span', { class: 'dot ' + (t.status === 'ok' ? 'ok' : t.status === 'running' ? '' : 'err') }), el('span', { class: 'mono', text: t.name }), el('span', { class: 'dim', text: t.status === 'running' ? 'running…' : `${t.durationMs || 0}ms` })])));
+  function updateLive(reasonOverride) { const s = document.getElementById('live-slot'); if (s) { s.replaceChildren(buildLiveNode(reasonOverride)); scrollEnd(); } }
+  function buildLiveNode(reasonOverride) {
+    const parsed = splitThinkTags(state.streamText);
+    const reasoning = reasonOverride !== undefined ? reasonOverride : (state.streamReasoning || parsed.think);
+    const elapsed = ((Date.now() - state.streamStartedAt) / 1000).toFixed(1) + 's';
+    const runningTool = state.streamTools.find(t => t.status === 'running');
+    const statusLabel = runningTool ? `Running ${runningTool.name}` : (state.streamShown ? 'Writing' : 'Thinking');
+    const kids = [
+      el('div', { class: 'live-status' }, [
+        el('span', { class: 'think-pulse', 'aria-hidden': 'true' }),
+        el('span', { class: 'think-shimmer', text: statusLabel }),
+        el('span', { class: 'live-elapsed', id: 'live-elapsed', text: elapsed })
+      ])
+    ];
+    if (reasoning) {
+      kids.push(el('details', { class: 'think-card', open: !state.streamShown }, [
+        el('summary', {}, [el('span', { text: state.streamShown ? 'Thought process' : 'Thinking…' })]),
+        el('div', { class: 'think-card-body', text: reasoning })
+      ]));
     }
-    if (state.streamText) { const p = el('div', { class: 'ai-prose' }); p.appendChild(renderMd(state.streamText)); kids.push(p); }
+    for (const t of state.streamTools) {
+      kids.push(el('div', { class: 'tool-live-row' }, [
+        el('span', { class: t.status === 'running' ? 'think-pulse' : ('dot ' + (t.status === 'ok' ? 'ok' : 'err')) }),
+        el('span', { class: 'mono', text: t.name }),
+        el('span', { class: 'dim', text: t.status === 'running' ? 'working…' : `${t.status}${t.durationMs ? ' · ' + t.durationMs + 'ms' : ''}` })
+      ]));
+    }
+    if (state.streamShown) {
+      const p = el('div', { class: 'ai-prose' });
+      p.appendChild(renderMd(state.streamShown));
+      p.appendChild(el('span', { class: 'stream-cursor', 'aria-hidden': 'true' }));
+      kids.push(p);
+    }
     return el('div', { class: 'msg-ai' }, kids);
   }
 
@@ -658,7 +798,17 @@
         if (m.role === 'user') inner.appendChild(el('div', { class: 'msg-user', text: m.content || '' }));
         else if (m.role === 'assistant') {
           const kids = [];
-          if (m.reasoning) kids.push(el('details', { class: 'trace-row' }, [el('summary', { text: 'Thought process' }), el('div', { class: 'trace-body', text: m.reasoning })]));
+          const splitRes = splitThinkTags(m.content || '');
+          const reasonText = m.reasoning || splitRes.think;
+          const durMeta = m.createdAt ? state.lastDurationByMsg.get(m.createdAt) : null;
+          if (reasonText) {
+            kids.push(el('details', { class: 'think-card' }, [
+              el('summary', { text: durMeta ? `Thought for ${durMeta.elapsedSec}s` : 'Thought process' }),
+              el('div', { class: 'think-card-body', text: reasonText })
+            ]));
+          } else if (durMeta) {
+            kids.push(el('div', { class: 'dim', style: 'font-size:12px', text: `${durMeta.hasTools ? 'Worked' : 'Thought'} for ${durMeta.elapsedSec}s` }));
+          }
           for (const tc of m.toolCalls || []) {
             const tr = toolMap.get(tc.id); const meta = tr?.meta || {};
             const st = !tr ? 'pending' : (meta.denied ? 'denied' : meta.ok === false ? 'error' : 'ok');
@@ -667,10 +817,11 @@
               el('div', { class: 'trace-body', text: JSON.stringify(tc.args ?? {}, null, 2) + (tr ? '\n\n' + tr.content : '') })
             ]));
           }
-          if (m.content) { const p = el('div', { class: 'ai-prose' }); p.appendChild(renderMd(m.content)); kids.push(p); }
+          if (splitRes.visible) { const p = el('div', { class: 'ai-prose' }); p.appendChild(renderMd(splitRes.visible)); kids.push(p); }
           inner.appendChild(el('div', { class: 'msg-ai' }, kids));
         }
       }
+      if (state.optimisticUser) inner.appendChild(el('div', { class: 'msg-user', text: state.optimisticUser }));
       if (s?.pendingApproval && !state.streaming) {
         const p = s.pendingApproval;
         const fb = el('input', { type: 'text', placeholder: 'Optional guidance if denying…' });

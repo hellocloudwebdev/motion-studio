@@ -46,6 +46,15 @@ const maxBody = 2 * 1024 * 1024;
 const PROJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{3,79}$/;
 const activeTurnControllers = new Map();
+let cachedConfiguredSlots = null;
+const cacheConfiguredSlots = summary => {
+  cachedConfiguredSlots = {
+    at: Date.now(),
+    slots: summary.slots.map(s => ({ id: s.id, provider: s.provider, hasKey: Boolean(s.hasApiKey || s.hasAuthToken) }))
+  };
+  return cachedConfiguredSlots.slots;
+};
+const invalidateConfiguredSlots = () => { cachedConfiguredSlots = null; };
 
 const MIME_BY_EXT = {
   '.html': 'text/html; charset=utf-8',
@@ -542,11 +551,15 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/providers') {
-      return send(res, 200, await getProviderSummary(providerOpts));
+      const summary = await getProviderSummary(providerOpts);
+      cacheConfiguredSlots(summary);
+      return send(res, 200, summary);
     }
     if (req.method === 'PUT' && pathname === '/api/providers') {
       const body = await readJson(req);
-      return send(res, 200, await saveProviderSettings(body, providerOpts));
+      const saved = await saveProviderSettings(body, providerOpts);
+      invalidateConfiguredSlots();
+      return send(res, 200, saved);
     }
     const testMatch = /^\/api\/providers\/([a-z0-9-]+)\/test$/.exec(pathname);
     if (req.method === 'POST' && testMatch) {
@@ -575,7 +588,9 @@ const server = createServer(async (req, res) => {
     const deleteMatch = /^\/api\/providers\/([a-z0-9-]+)\/secret$/.exec(pathname);
     if (req.method === 'DELETE' && deleteMatch) {
       const kind = parsedUrl.searchParams.get('kind') || 'all';
-      return send(res, 200, await deleteProviderSecret(deleteMatch[1], kind, providerOpts));
+      const deleted = await deleteProviderSecret(deleteMatch[1], kind, providerOpts);
+      invalidateConfiguredSlots();
+      return send(res, 200, deleted);
     }
 
     if (req.method === 'GET' && pathname === '/api/models') {
@@ -701,42 +716,52 @@ const server = createServer(async (req, res) => {
       if (body.projectId !== undefined) session.projectId = body.projectId || null;
       await saveSession(session, sessOpts);
 
-      const llmSlot = await resolveProviderSlotRuntime('llm', providerOpts);
-      const summary = await getProviderSummary(providerOpts);
-      const configuredSlots = summary.slots.map(s => ({ id: s.id, provider: s.provider, hasKey: Boolean(s.hasApiKey || s.hasAuthToken) }));
-      const tools = createMotionStudioTools({
-        projectsRoot: PROJECTS_ROOT,
-        configDir,
-        modelsDir,
-        env: process.env,
-        secretStore,
-        doctorRunner: runDoctorCheck
-      });
-      const skillNames = await listSkillNames();
       const wantsStream = String(req.headers.accept || '').includes('application/x-ndjson');
-      const ctrl = new AbortController();
-      activeTurnControllers.set(sessionId, ctrl);
+      if (wantsStream) {
+        res.writeHead(200, {
+          'content-type': 'application/x-ndjson; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+          'x-accel-buffering': 'no',
+          'connection': 'keep-alive'
+        });
+        res.flushHeaders?.();
+        res.write(JSON.stringify({ type: 'turn_ack', sessionId, startedAt: Date.now() }) + '\n');
+      }
 
-      const overrideProvider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : null;
-      const overrideBaseUrl = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : null;
-      const matchesSavedEndpoint = (!overrideProvider || overrideProvider === llmSlot.provider) && (!overrideBaseUrl || overrideBaseUrl === (llmSlot.baseUrl || ''));
-      const llmConfig = {
-        provider: overrideProvider || llmSlot.provider,
-        baseUrl: overrideBaseUrl || llmSlot.baseUrl || undefined,
-        model: body.model || llmSlot.model || undefined,
-        authMode: matchesSavedEndpoint ? llmSlot.authMode : 'auto',
-        apiKey: matchesSavedEndpoint ? llmSlot.apiKey : '',
-        authToken: matchesSavedEndpoint ? llmSlot.authToken : '',
-        stream: wantsStream
-      };
-
+      let ctrl = null;
       try {
+        const llmSlot = await resolveProviderSlotRuntime('llm', providerOpts);
+        if (!cachedConfiguredSlots || Date.now() - cachedConfiguredSlots.at > 60_000) {
+          cacheConfiguredSlots(await getProviderSummary(providerOpts));
+        }
+        const configuredSlots = cachedConfiguredSlots.slots;
+        const tools = createMotionStudioTools({
+          projectsRoot: PROJECTS_ROOT,
+          configDir,
+          modelsDir,
+          env: process.env,
+          secretStore,
+          doctorRunner: runDoctorCheck
+        });
+        const skillNames = await listSkillNames();
+        ctrl = new AbortController();
+        activeTurnControllers.set(sessionId, ctrl);
+
+        const overrideProvider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : null;
+        const overrideBaseUrl = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : null;
+        const matchesSavedEndpoint = (!overrideProvider || overrideProvider === llmSlot.provider) && (!overrideBaseUrl || overrideBaseUrl === (llmSlot.baseUrl || ''));
+        const llmConfig = {
+          provider: overrideProvider || llmSlot.provider,
+          baseUrl: overrideBaseUrl || llmSlot.baseUrl || undefined,
+          model: body.model || llmSlot.model || undefined,
+          authMode: matchesSavedEndpoint ? llmSlot.authMode : 'auto',
+          apiKey: matchesSavedEndpoint ? llmSlot.apiKey : '',
+          authToken: matchesSavedEndpoint ? llmSlot.authToken : '',
+          stream: wantsStream
+        };
+
         if (wantsStream) {
-          res.writeHead(200, {
-            'content-type': 'application/x-ndjson; charset=utf-8',
-            'cache-control': 'no-store',
-            'x-content-type-options': 'nosniff'
-          });
           const result = await runAgentTurn({
             session,
             ...(action === 'approve' ? { approvalDecision: body } : { userMessage: body.message }),
@@ -771,7 +796,7 @@ const server = createServer(async (req, res) => {
         }
         throw err;
       } finally {
-        if (activeTurnControllers.get(sessionId) === ctrl) activeTurnControllers.delete(sessionId);
+        if (ctrl && activeTurnControllers.get(sessionId) === ctrl) activeTurnControllers.delete(sessionId);
       }
     }
 

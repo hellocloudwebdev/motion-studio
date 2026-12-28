@@ -410,6 +410,60 @@ body[data-theme="light"] .composer:focus-within { border-color: rgba(0, 0, 0, 0.
   white-space: pre-wrap; word-break: break-word; max-block-size: 220px; overflow: auto;
 }
 
+/* ---- ChatGPT-Style Live Thinking, Shimmer & Streaming Cursor ---- */
+.live-status {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: 13px; font-weight: 500; color: var(--text-2);
+  padding: 2px 0;
+}
+.think-pulse {
+  inline-size: 8px; block-size: 8px; border-radius: 50%;
+  background: var(--text);
+  animation: ms-pulse 1.25s ease-in-out infinite;
+  flex-shrink: 0;
+}
+.think-shimmer {
+  background: linear-gradient(90deg, var(--text-3) 0%, var(--text) 48%, var(--text-3) 96%);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: ms-shimmer 1.65s linear infinite;
+}
+.live-elapsed { font: 11.5px/1 var(--font-mono); font-variant-numeric: tabular-nums; color: var(--text-3); }
+.think-card {
+  border: 1px solid var(--line); border-radius: 10px; background: var(--sidebar); overflow: hidden;
+}
+.think-card summary {
+  list-style: none; padding: 8px 12px; cursor: pointer; user-select: none;
+  display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2);
+}
+.think-card summary::-webkit-details-marker { display: none; }
+.think-card summary:hover { color: var(--text); }
+.think-card-body {
+  padding: 8px 12px 10px; border-top: 1px solid var(--line);
+  font-size: 12.5px; line-height: 1.55; color: var(--text-3);
+  white-space: pre-wrap; max-block-size: 220px; overflow-y: auto;
+}
+.stream-cursor {
+  display: inline-block; inline-size: 7px; block-size: 14px;
+  border-radius: 2px; background: var(--text); vertical-align: -2px;
+  margin-inline-start: 2px; animation: ms-blink 0.9s steps(2, start) infinite;
+}
+.tool-live-row {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 5px 10px; border-radius: 8px;
+  background: var(--sidebar); border: 1px solid var(--line);
+  font-size: 12px; color: var(--text-2); width: fit-content;
+}
+@keyframes ms-shimmer { from { background-position: 160% 0; } to { background-position: -60% 0; } }
+@keyframes ms-pulse { 0%, 100% { opacity: 0.35; transform: scale(0.85); } 50% { opacity: 1; transform: scale(1.1); } }
+@keyframes ms-blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .think-pulse, .think-shimmer, .stream-cursor { animation: none; }
+  .think-shimmer { color: var(--text-2); background: none; }
+}
+
 .approval-card {
   border: 1px solid rgba(251, 191, 36, 0.35); border-radius: 14px;
   background: var(--elevated); padding: 14px 16px;
