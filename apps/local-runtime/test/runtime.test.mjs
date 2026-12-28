@@ -497,6 +497,20 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     const failSnap = failLines.find(l => l.type === 'snapshot');
     assert.equal(failSnap.status, 'failed');
     assert.ok(typeof failSnap.error === 'string' && failSnap.error.length > 0);
+
+    // ---- Settings info endpoint returns safe metadata without leaking secrets ----
+    const infoRes = await fetch(origin + '/api/settings/info', { headers: auth });
+    assert.equal(infoRes.status, 200);
+    const infoText = await infoRes.text();
+    assert.equal(infoText.includes(token), false, 'settings/info must never echo runtime token');
+    assert.equal(infoText.includes('test-key'), false, 'settings/info must never echo provider secrets');
+    const info = JSON.parse(infoText);
+    assert.equal(info.host, '127.0.0.1');
+    assert.ok(info.paths?.projectsRoot && info.paths?.configDir && info.paths?.modelsDir && info.paths?.sessionsDir);
+    assert.ok(Array.isArray(info.mcpServers) && info.mcpServers.length === 3);
+    assert.equal(info.policies?.craftOnlyStack, true);
+    assert.equal(info.policies?.maxRenderWorkersDefault, 1);
+    assert.ok(Array.isArray(info.slashCommands) && info.slashCommands.length > 0);
     assert.ok(failSnap.session.messages.some(m => m.role === 'user' && m.content === 'fail-test please'));
   } finally {
     child.kill();

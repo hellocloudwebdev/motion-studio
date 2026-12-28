@@ -23,6 +23,30 @@
 
   const SIDEBAR_W_KEY = 'ms_sidebar_w';
   const DRAWER_W_KEY = 'ms_drawer_w';
+  const PREFS_KEY = 'ms_prefs';
+  const DEFAULT_PREFS = {
+    defaultMode: 'build',
+    defaultPerm: 'ask',
+    streamPace: 'smooth',
+    safeGuidesDefault: false,
+    defaultProjectLayout: 'grid'
+  };
+  function loadPrefs() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+      return {
+        defaultMode: raw.defaultMode === 'plan' ? 'plan' : 'build',
+        defaultPerm: raw.defaultPerm === 'allow-workspace' ? 'allow-workspace' : 'ask',
+        streamPace: ['smooth', 'fast', 'instant'].includes(raw.streamPace) ? raw.streamPace : 'smooth',
+        safeGuidesDefault: Boolean(raw.safeGuidesDefault),
+        defaultProjectLayout: raw.defaultProjectLayout === 'table' ? 'table' : 'grid'
+      };
+    } catch { return { ...DEFAULT_PREFS }; }
+  }
+  function savePrefs() {
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(state.prefs)); } catch {}
+  }
+  const prefs = loadPrefs();
   const clampNumber = (value, min, max, fallback) => {
     if (value === null || value === undefined || value === '') return fallback;
     const n = Number(value);
@@ -32,7 +56,11 @@
   const state = {
     token: desktop ? '' : (sessionStorage.getItem(TOKEN_KEY) || ''),
     view: initialRaw === 'models' || initialRaw === 'providers' ? 'settings' : initialRaw,
-    settingsTab: initialRaw === 'models' ? 'models' : 'llm',
+    lastNonSettingsView: 'studio',
+    settingsTab: initialRaw === 'models' ? 'models' : (initialRaw === 'providers' ? 'llm' : 'general'),
+    prefs,
+    settingsInfo: null,
+    settingsInfoError: null,
     sidebarOpen: true,
     sidebarW: clampNumber(localStorage.getItem(SIDEBAR_W_KEY), 200, 420, 256),
     drawerTab: null, // null = serene centered Codex canvas; 'preview' | 'files' | 'qa'
@@ -48,8 +76,8 @@
     cmdIndex: 0,
     expandedProjects: new Set(),
     projectQuery: '',
-    projectLayout: 'grid',
-    safeGuides: false,
+    projectLayout: prefs.defaultProjectLayout,
+    safeGuides: prefs.safeGuidesDefault,
     playFrame: 0,
     playing: false,
     rafId: null,
@@ -102,6 +130,7 @@
   const headerProjPill = document.getElementById('header-proj-pill');
   const drawerPills = document.getElementById('drawer-pills');
   const authStatusBtn = document.getElementById('auth-status-btn');
+  const settingsCloseBtn = document.getElementById('settings-close-btn');
   const sbStatusDot = document.getElementById('sb-status-dot');
   const sbStatusText = document.getElementById('sb-status-text');
   const root = document.getElementById('workspace-root');
@@ -905,6 +934,7 @@
     }
     const isStudio = state.view === 'studio';
     drawerPills.hidden = !isStudio || !state.token;
+    if (settingsCloseBtn) settingsCloseBtn.hidden = state.view !== 'settings';
     for (const p of drawerPills.querySelectorAll('[data-drawer]')) {
       p.setAttribute('aria-pressed', String(state.drawerTab === p.dataset.drawer));
     }
@@ -1132,7 +1162,7 @@
       s = null; // thread already has history for another project: start a fresh one bound to this project
     }
     if (s) return s;
-    const res = await api('POST', '/api/chat/sessions', { projectId: want, mode: 'build', permissionMode: 'ask' });
+    const res = await api('POST', '/api/chat/sessions', { projectId: want, mode: state.prefs.defaultMode, permissionMode: state.prefs.defaultPerm });
     state.activeSession = res.session; state.activeSessionId = res.session.id;
     refreshSessions().catch(() => {}); syncChrome(); return res.session;
   }
@@ -1208,8 +1238,13 @@
       }
       if (visible.length > state.streamShown.length) {
         const remaining = visible.length - state.streamShown.length;
+        const pace = state.prefs.streamPace;
         // Progressive smooth reveal using interval so buffered SSE bursts stay smooth under reduced-motion and unfocused windows.
-        const step = Math.max(2, Math.min(28, Math.ceil(remaining / 10)));
+        const step = pace === 'instant'
+          ? remaining
+          : pace === 'fast'
+            ? Math.max(6, Math.min(64, Math.ceil(remaining / 4)))
+            : Math.max(2, Math.min(28, Math.ceil(remaining / 10)));
         state.streamShown = visible.slice(0, state.streamShown.length + step);
         dirty = true;
       }
@@ -1601,8 +1636,8 @@
       runAction(() => sendMessage(v))();
     });
 
-    const curMode = s?.mode || 'build';
-    const curPerm = s?.permissionMode || 'ask';
+    const curMode = s?.mode || state.prefs.defaultMode;
+    const curPerm = s?.permissionMode || state.prefs.defaultPerm;
     const llmSlot = state.providers?.slots?.find(x => x.id === 'llm');
     const modelOpts = state.llmModels.length ? state.llmModels : (llmSlot?.model ? [{ id: llmSlot.model, label: llmSlot.model }] : []);
     const activeMod = s?.model || llmSlot?.model || '';
@@ -2123,14 +2158,72 @@
     ]));
   }
 
+  async function copyText(text, label = 'Copied.') {
+    try {
+      await navigator.clipboard.writeText(String(text || ''));
+      toast(label, 'ok');
+    } catch {
+      toast('Clipboard unavailable — select and copy manually.', 'err');
+    }
+  }
+  function openSettings(tab = null) {
+    if (state.view !== 'settings') state.lastNonSettingsView = state.view || 'studio';
+    if (tab) state.settingsTab = tab;
+    state.view = 'settings';
+    stopPlayback();
+    if (mobileQuery.matches) state.sidebarOpen = false;
+    if (!state.settingsInfo) {
+      api('GET', '/api/settings/info').then(info => {
+        state.settingsInfo = info; state.settingsInfoError = null;
+        if (state.view === 'settings' && ['mcp', 'about'].includes(state.settingsTab)) render();
+      }).catch(err => {
+        state.settingsInfoError = err?.message || 'Could not load runtime info.';
+        if (state.view === 'settings' && ['mcp', 'about'].includes(state.settingsTab)) render();
+      });
+    }
+    syncChrome(); render();
+  }
+  function closeSettings() {
+    if (state.view !== 'settings') return;
+    state.view = state.lastNonSettingsView && state.lastNonSettingsView !== 'settings' ? state.lastNonSettingsView : 'studio';
+    syncChrome(); render();
+  }
+  function toggleSettings(tab = null) {
+    if (state.view === 'settings' && (!tab || state.settingsTab === tab)) closeSettings();
+    else openSettings(tab);
+  }
+  function setTheme(next) {
+    const t = next === 'light' ? 'light' : 'dark';
+    document.body.dataset.theme = t;
+    localStorage.setItem(THEME_KEY, t);
+  }
+  function segControl(options, current, onPick, ariaLabel) {
+    return el('div', { class: 'seg-group', role: 'group', 'aria-label': ariaLabel }, options.map(([val, lbl]) =>
+      el('button', { type: 'button', class: 'seg-btn', 'aria-pressed': String(current === val), text: lbl, onclick: () => onPick(val) })
+    ));
+  }
+
   function renderSettings() {
     const slots = state.providers?.slots || [];
     const navItem = (id, key, children) => el('button', {
       type: 'button', class: 'settings-item', 'data-focus-key': 'settings-tab-' + key,
       'aria-current': String(state.settingsTab === id),
-      onclick: () => { state.settingsTab = id; render(); }
+      onclick: () => {
+        state.settingsTab = id;
+        if (['mcp', 'about'].includes(id) && !state.settingsInfo) openSettings(id);
+        else render();
+      }
     }, children);
     const nav = el('nav', { class: 'settings-nav', 'aria-label': 'Settings' }, [
+      el('div', { class: 'settings-nav-head' }, [
+        el('span', { class: 'settings-nav-title', text: 'Settings' }),
+        el('button', { type: 'button', class: 'icon-btn', title: 'Close settings (Esc)', 'aria-label': 'Close settings', onclick: closeSettings }, svg(I.x, 14))
+      ]),
+      el('div', {}, [
+        el('div', { class: 'settings-lbl', text: 'Preferences' }),
+        navItem('general', 'general', [el('span', { text: 'General' })]),
+        navItem('shortcuts', 'shortcuts', [el('span', { text: 'Keyboard Shortcuts' })])
+      ]),
       el('div', {}, [
         el('div', { class: 'settings-lbl', text: 'Providers & APIs' }),
         ...slots.map(s => navItem(s.id, s.id, [
@@ -2141,21 +2234,200 @@
       el('div', {}, [
         el('div', { class: 'settings-lbl', text: 'System' }),
         navItem('models', 'models', [el('span', { text: 'Audio & Music Models' }), el('span', { class: 'dim mono', text: String((state.models?.models || []).length) })]),
-        navItem('engines', 'engines', [el('span', { text: 'Engines & Diagnostics' }), el('span', { class: 'dot ' + (state.doctor?.missing?.length ? '' : 'ok'), 'aria-hidden': 'true' })])
+        navItem('mcp', 'mcp', [el('span', { text: 'Skills & MCP' }), el('span', { class: 'dim mono', text: String(state.settingsInfo?.counts?.skills ?? '—') })]),
+        navItem('engines', 'engines', [el('span', { text: 'Engines & Diagnostics' }), el('span', { class: 'dot ' + (state.doctor?.missing?.length ? '' : 'ok'), 'aria-hidden': 'true' })]),
+        navItem('about', 'about', [el('span', { text: 'About & Storage' })])
       ])
     ]);
     const body = el('div', { class: 'settings-body' });
-    if (state.settingsTab === 'models') body.appendChild(buildModelsPane());
+    if (state.settingsTab === 'general') body.appendChild(buildGeneralPane());
+    else if (state.settingsTab === 'shortcuts') body.appendChild(buildShortcutsPane());
+    else if (state.settingsTab === 'models') body.appendChild(buildModelsPane());
+    else if (state.settingsTab === 'mcp') body.appendChild(buildMcpPane());
     else if (state.settingsTab === 'engines') body.appendChild(buildEnginesPane());
+    else if (state.settingsTab === 'about') body.appendChild(buildAboutPane());
     else { const slot = slots.find(s => s.id === state.settingsTab) || slots[0]; if (slot) body.appendChild(buildSlotPane(slot)); }
     root.replaceChildren(el('div', { class: 'settings-layout' }, [nav, body]));
+  }
+
+  function buildGeneralPane() {
+    const curTheme = document.body.dataset.theme === 'light' ? 'light' : 'dark';
+    const setPref = (key, val) => { state.prefs[key] = val; savePrefs(); render(); };
+    return el('div', { class: 'settings-card' }, [
+      el('div', { class: 'settings-head' }, [
+        el('div', {}, [el('h1', { text: 'General' }), el('p', { text: 'Appearance, agent defaults, preview behavior, and layout.' })])
+      ]),
+      el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: 'Appearance' }),
+        el('div', { class: 'settings-row' }, [
+          el('div', { class: 'settings-row-info' }, [el('span', { class: 'settings-row-label', text: 'Theme' }), el('span', { class: 'settings-row-desc', text: 'Switch between calibrated Dark and Light palettes.' })]),
+          segControl([['dark', 'Dark'], ['light', 'Light']], curTheme, v => { setTheme(v); render(); }, 'Theme')
+        ])
+      ]),
+      el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: 'Agent Harness Defaults' }),
+        el('div', { class: 'settings-row' }, [
+          el('div', { class: 'settings-row-info' }, [el('span', { class: 'settings-row-label', text: 'New thread mode' }), el('span', { class: 'settings-row-desc', text: 'Plan is read-only; Build allows approved edits and renders.' })]),
+          segControl([['build', 'Build'], ['plan', 'Plan']], state.prefs.defaultMode, v => setPref('defaultMode', v), 'Default thread mode')
+        ]),
+        el('div', { class: 'settings-row' }, [
+          el('div', { class: 'settings-row-info' }, [el('span', { class: 'settings-row-label', text: 'Default approvals' }), el('span', { class: 'settings-row-desc', text: 'Paid APIs and Craft mutations always ask for digest-bound approval.' })]),
+          segControl([['ask', 'Ask before edits'], ['allow-workspace', 'Auto workspace']], state.prefs.defaultPerm, v => setPref('defaultPerm', v), 'Default approval policy')
+        ]),
+        el('div', { class: 'settings-row' }, [
+          el('div', { class: 'settings-row-info' }, [el('span', { class: 'settings-row-label', text: 'Streaming reveal pace' }), el('span', { class: 'settings-row-desc', text: 'Controls how buffered SSE bursts reveal in the chat thread.' })]),
+          segControl([['smooth', 'Smooth'], ['fast', 'Fast'], ['instant', 'Instant']], state.prefs.streamPace, v => setPref('streamPace', v), 'Streaming reveal pace')
+        ])
+      ]),
+      el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: 'Preview & Projects' }),
+        el('div', { class: 'settings-row' }, [
+          el('div', { class: 'settings-row-info' }, [el('label', { for: 'pref-safe-guides', class: 'settings-row-label', text: 'Safe-area guides default' }), el('span', { class: 'settings-row-desc', text: 'Show title/action safe margins on the Preview canvas.' })]),
+          el('input', { id: 'pref-safe-guides', type: 'checkbox', checked: Boolean(state.prefs.safeGuidesDefault), onchange: e => { state.prefs.safeGuidesDefault = e.currentTarget.checked; state.safeGuides = e.currentTarget.checked; savePrefs(); } })
+        ]),
+        el('div', { class: 'settings-row' }, [
+          el('div', { class: 'settings-row-info' }, [el('span', { class: 'settings-row-label', text: 'Projects view layout' }), el('span', { class: 'settings-row-desc', text: 'Default layout when browsing local productions.' })]),
+          segControl([['grid', 'Grid'], ['table', 'List']], state.prefs.defaultProjectLayout, v => { state.prefs.defaultProjectLayout = v; state.projectLayout = v; savePrefs(); render(); }, 'Default projects layout')
+        ])
+      ]),
+      el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: 'Layout & Reset' }),
+        el('div', { class: 'settings-row' }, [
+          el('div', { class: 'settings-row-info' }, [el('span', { class: 'settings-row-label', text: 'Panel widths' }), el('span', { class: 'settings-row-desc', text: `Sidebar ${Math.round(state.sidebarW)}px · Inspector ${Math.round(state.drawerW)}px` })]),
+          el('div', { class: 'toolbar-row' }, [
+            el('button', { type: 'button', class: 'btn small', text: 'Reset layout', onclick: () => {
+              state.sidebarW = 256; state.drawerW = 450;
+              persistWidth(SIDEBAR_W_KEY, 256); persistWidth(DRAWER_W_KEY, 450);
+              applyLayoutVars(); render(); toast('Layout widths reset.', 'ok');
+            } }),
+            el('button', { type: 'button', class: 'btn small btn-danger', text: 'Reset preferences', onclick: runAction(async () => {
+              const ok = await confirmAction({ title: 'Reset local preferences?', message: 'Resets theme, agent defaults, streaming pace, safe guides, and layout widths. Providers, secrets, and projects are kept.', confirmLabel: 'Reset' });
+              if (!ok) return;
+              state.prefs = { ...DEFAULT_PREFS }; savePrefs();
+              state.safeGuides = false; state.projectLayout = 'grid';
+              state.sidebarW = 256; state.drawerW = 450;
+              persistWidth(SIDEBAR_W_KEY, 256); persistWidth(DRAWER_W_KEY, 450);
+              setTheme('dark'); applyLayoutVars(); render(); toast('Preferences reset.', 'ok');
+            }) })
+          ])
+        ])
+      ])
+    ]);
+  }
+
+  function buildShortcutsPane() {
+    const rows = [
+      ['Command palette', 'Ctrl+K / Cmd+K'],
+      ['Open or close Settings', 'Ctrl+, / Cmd+,'],
+      ['Close Settings or dialog', 'Esc'],
+      ['New thread', 'Ctrl+N / Cmd+N'],
+      ['Toggle sidebar', 'Ctrl+B / Cmd+B'],
+      ['Toggle Preview drawer', 'Ctrl+P / Cmd+P'],
+      ['Play / pause Preview', 'Space'],
+      ['Send message', 'Enter'],
+      ['New line in composer', 'Shift+Enter'],
+      ['Resize focused separator', 'Arrow keys (Shift for 48px), Home, End']
+    ];
+    return el('div', { class: 'settings-card' }, [
+      el('div', { class: 'settings-head' }, [
+        el('div', {}, [el('h1', { text: 'Keyboard Shortcuts' }), el('p', { text: 'Core navigation, chat, and preview controls.' })])
+      ]),
+      el('div', { class: 'table-wrap' }, el('table', {}, [
+        el('thead', {}, el('tr', {}, [el('th', { text: 'Action' }), el('th', { text: 'Shortcut' })])),
+        el('tbody', {}, rows.map(([label, keys]) => el('tr', {}, [el('td', { text: label }), el('td', { class: 'mono dim', text: keys })])))
+      ]))
+    ]);
+  }
+
+  function buildMcpPane() {
+    const info = state.settingsInfo;
+    if (!info) {
+      return el('div', { class: 'settings-card' }, [
+        el('div', { class: 'settings-head' }, [el('div', {}, [el('h1', { text: 'Skills & MCP' }), el('p', { text: 'Connect external agents (Codex, Claude Code, OpenCode, Cursor) to Motion Studio.' })])]),
+        el('div', { class: 'empty-state', text: state.settingsInfoError || 'Loading MCP & skills info…' })
+      ]);
+    }
+    const mcpJson = JSON.stringify({
+      mcpServers: Object.fromEntries((info.mcpServers || []).map(s => [s.id, { command: s.command, args: s.args }]))
+    }, null, 2);
+    return el('div', { class: 'settings-card' }, [
+      el('div', { class: 'settings-head' }, [
+        el('div', {}, [el('h1', { text: 'Skills & MCP' }), el('p', { text: 'Stdio MCP server config for external agents — contains zero API keys.' })]),
+        el('button', { type: 'button', class: 'btn btn-primary small', text: 'Copy MCP JSON', onclick: () => copyText(mcpJson, 'MCP config copied.') })
+      ]),
+      el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: 'MCP Servers' }),
+        el('pre', { class: 'code-pre', text: mcpJson })
+      ]),
+      el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: `Installed Skills (${(info.skills || []).length})` }),
+        el('div', { class: 'chip-wrap' }, (info.skills || []).length
+          ? info.skills.map(name => el('span', { class: 'tag mono', text: name }))
+          : el('span', { class: 'dim', text: 'No skills discovered.' }))
+      ]),
+      el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: `Slash Commands (${(info.slashCommands || []).length})` }),
+        el('div', { class: 'table-wrap' }, el('table', {}, [
+          el('thead', {}, el('tr', {}, [el('th', { text: 'Command' }), el('th', { text: 'Description' })])),
+          el('tbody', {}, (info.slashCommands || []).map(c => el('tr', {}, [el('td', { class: 'mono', text: '/' + c.name }), el('td', { class: 'dim', text: c.description })])))
+        ]))
+      ])
+    ]);
+  }
+
+  function buildAboutPane() {
+    const info = state.settingsInfo;
+    const pol = info?.policies || {};
+    const pathRow = (lbl, val) => el('div', { class: 'kv-row' }, [
+      el('span', { class: 'kv-key', text: lbl }),
+      el('span', { class: 'kv-val', text: val || '—' }),
+      val ? el('button', { type: 'button', class: 'btn small btn-ghost', text: 'Copy', onclick: () => copyText(val, `${lbl} copied.`) }) : null
+    ]);
+    return el('div', { class: 'settings-card' }, [
+      el('div', { class: 'settings-head' }, [
+        el('div', {}, [el('h1', { text: 'About & Storage' }), el('p', { text: 'Runtime identity, local paths, and safety invariants.' })]),
+        !desktop ? el('button', { type: 'button', class: 'btn small btn-danger', text: 'Disconnect token', onclick: runAction(async () => {
+          const ok = await confirmAction({ title: 'Disconnect browser session?', message: 'Clears the runtime token stored in this browser tab. Re-enter it to reconnect.', confirmLabel: 'Disconnect' });
+          if (!ok) return;
+          sessionStorage.removeItem(TOKEN_KEY); state.token = ''; authStatusBtn.hidden = false; syncChrome(); render(); openDialog(unlockDialog);
+        }) }) : null
+      ]),
+      el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: 'Runtime' }),
+        el('div', { class: 'kv-list' }, [
+          pathRow('Version', info?.version || state.overview?.version || '—'),
+          pathRow('Node.js / Platform', info ? `${info.nodeVersion} · ${info.platform} (${info.arch})` : '—'),
+          pathRow('Loopback endpoint', info ? `http://${info.host}:${info.port}` : location.origin),
+          pathRow('Secret vault backend', info?.secretBackend || state.providers?.secretBackend || 'local'),
+          pathRow('Projects / Threads', info ? `${info.counts.projects} projects · ${info.counts.sessions} threads` : '—')
+        ])
+      ]),
+      el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: 'Local Directories' }),
+        el('div', { class: 'kv-list' }, [
+          pathRow('Projects root', info?.paths?.projectsRoot),
+          pathRow('Secrets vault', info?.paths?.configDir),
+          pathRow('Downloaded models', info?.paths?.modelsDir),
+          pathRow('Chat sessions', info?.paths?.sessionsDir)
+        ])
+      ]),
+      el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: 'Safety Policies' }),
+        el('div', { class: 'kv-list' }, [
+          pathRow('Specialist stack', pol.craftOnlyStack === false ? 'Mixed' : 'Craft-only (EffectCraft + FilmCraft)'),
+          pathRow('Process execution', pol.fixedArgvZeroShell === false ? 'Unverified' : 'Fixed argv, shell: false'),
+          pathRow('Craft mutations', pol.craftMutationsRequireApproval === false ? 'Unrestricted' : 'Digest-bound approval required'),
+          pathRow('Local concurrency', `${pol.maxRenderWorkersDefault ?? 1} render · Blender --threads ${pol.blenderThreads ?? 2}`)
+        ])
+      ])
+    ]);
   }
 
   function buildSlotPane(slot) {
     const idp = 'slot-' + slot.id;
     const pSel = el('select', { id: idp + '-provider' }, slot.providers.map(p => el('option', { value: p, text: p, selected: p === slot.provider })));
     const aSel = el('select', { id: idp + '-auth' }, ['auto', 'api-key', 'bearer', 'none'].map(m => el('option', { value: m, text: m, selected: m === slot.authMode })));
-    const base = el('input', { id: idp + '-base', type: 'url', class: 'mono', value: slot.baseUrl || '', placeholder: 'https://...' });
+    const base = el('input', { id: idp + '-base', type: 'url', class: 'mono', value: slot.baseUrl || '', placeholder: slot.defaultBaseUrl || 'https://...' });
     const modListId = slot.id === 'llm' ? 'llm-model-datalist' : null;
     const mod = el('input', { id: idp + '-model', type: 'text', class: 'mono', value: slot.model || '', placeholder: 'Model ID', ...(modListId ? { list: modListId } : {}) });
     const modDatalist = modListId ? el('datalist', { id: modListId }, state.llmModels.map(m => el('option', { value: m.id, text: m.label || m.id }))) : null;
@@ -2164,7 +2436,13 @@
     const grid = el('div', { class: 'form-grid' }, [
       el('div', { class: 'field' }, [el('label', { for: idp + '-provider', text: 'Provider' }), pSel]),
       el('div', { class: 'field' }, [el('label', { for: idp + '-auth', text: 'Auth mode' }), aSel]),
-      el('div', { class: 'field full' }, [el('label', { for: idp + '-base', text: 'Base URL' }), base]),
+      el('div', { class: 'field full' }, [
+        el('div', { class: 'field-head' }, [
+          el('label', { for: idp + '-base', text: 'Base URL' }),
+          slot.defaultBaseUrl ? el('button', { type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:1px 6px;border-radius:4px', text: 'Use default', onclick: () => { base.value = slot.defaultBaseUrl; } }) : null
+        ]),
+        base
+      ]),
       el('div', { class: 'field full' }, [
         el('div', { class: 'field-head' }, [
           el('label', { for: idp + '-model', text: 'Model ID' }),
@@ -2245,7 +2523,7 @@
               if (key.value.trim()) patch.apiKey = key.value.trim();
               if (tok.value.trim()) patch.authToken = tok.value.trim();
               state.providers = await api('PUT', '/api/providers', { slots: { [slot.id]: patch } });
-              if (slot.id === 'llm') api('GET', '/api/chat/models').then(r => { state.llmModels = r.models || []; }).catch(() => {});
+              if (slot.id === 'llm') api('GET', '/api/chat/models').then(r => { state.llmModels = r.models || []; syncModelDropdown(); }).catch(() => {});
               render();
               toast('Saved.', 'ok');
             })
@@ -2392,9 +2670,13 @@
       { label: 'Toggle light / dark theme', hint: 'Theme', run: () => { const next = document.body.dataset.theme === 'dark' ? 'light' : 'dark'; document.body.dataset.theme = next; localStorage.setItem(THEME_KEY, next); } },
       { label: 'Projects', hint: 'View', run: () => { state.view = 'projects'; syncChrome(); render(); } },
       { label: 'IR Editor', hint: 'View', run: () => { state.view = 'workbench'; syncChrome(); render(); } },
-      { label: 'Settings: Providers', hint: 'Settings', run: () => { state.view = 'settings'; state.settingsTab = 'llm'; syncChrome(); render(); } },
-      { label: 'Settings: Audio Models', hint: 'Settings', run: () => { state.view = 'settings'; state.settingsTab = 'models'; syncChrome(); render(); } },
-      { label: 'Settings: Engines', hint: '/doctor', run: () => { state.view = 'settings'; state.settingsTab = 'engines'; syncChrome(); render(); } },
+      { label: 'Settings: General', hint: 'Ctrl+,', run: () => openSettings('general') },
+      { label: 'Settings: Providers', hint: 'Settings', run: () => openSettings('llm') },
+      { label: 'Settings: Audio Models', hint: 'Settings', run: () => openSettings('models') },
+      { label: 'Settings: Skills & MCP', hint: 'MCP', run: () => openSettings('mcp') },
+      { label: 'Settings: Engines', hint: '/doctor', run: () => openSettings('engines') },
+      { label: 'Settings: About & Storage', hint: 'Info', run: () => openSettings('about') },
+      { label: 'Settings: Keyboard Shortcuts', hint: 'Keys', run: () => openSettings('shortcuts') },
       ...(state.overview?.projects || []).map(p => ({ label: `Open ${p.name || p.id}`, hint: p.id, run: async () => { await switchProjectContext(p.id); state.view = 'studio'; syncChrome(); render(); } }))
     ].filter(x => !n || x.label.toLowerCase().includes(n) || x.hint.toLowerCase().includes(n));
     state.cmdItems = items;
@@ -2479,12 +2761,18 @@
   document.getElementById('sb-new-thread-btn').addEventListener('click', runAction(() => createNewThread()));
   document.getElementById('sb-search-btn').addEventListener('click', openPalette);
   document.getElementById('theme-toggle-btn').addEventListener('click', () => {
-    const next = document.body.dataset.theme === 'dark' ? 'light' : 'dark';
-    document.body.dataset.theme = next; localStorage.setItem(THEME_KEY, next);
+    setTheme(document.body.dataset.theme === 'dark' ? 'light' : 'dark');
+    if (state.view === 'settings' && state.settingsTab === 'general') render();
   });
+  if (settingsCloseBtn) settingsCloseBtn.addEventListener('click', closeSettings);
   for (const b of document.querySelectorAll('[data-nav]')) {
     b.addEventListener('click', () => {
-      state.view = b.dataset.nav;
+      const target = b.dataset.nav;
+      if (target === 'settings') {
+        toggleSettings();
+        return;
+      }
+      state.view = target;
       if (state.view !== 'studio') stopPlayback();
       if (mobileQuery.matches) state.sidebarOpen = false;
       syncChrome(); render();
@@ -2520,6 +2808,8 @@
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
     if (mod && key === 'k') { e.preventDefault(); openPalette(); }
+    else if (mod && key === ',') { e.preventDefault(); toggleSettings(); }
+    else if (e.key === 'Escape' && state.view === 'settings' && !document.querySelector('dialog[open]')) { e.preventDefault(); closeSettings(); }
     else if (mod && key === 'n') { e.preventDefault(); runAction(() => createNewThread())(); }
     else if (mod && key === 'b') { e.preventDefault(); state.sidebarOpen = !state.sidebarOpen; syncChrome(); }
     else if (mod && key === 'p' && state.view === 'studio' && !e.shiftKey && !e.altKey) { e.preventDefault(); setDrawerTab(state.drawerTab ? null : 'preview'); }
@@ -2535,9 +2825,9 @@
         if (a === 'command-palette') openPalette();
         else if (a === 'new-chat') await createNewThread();
         else if (a === 'new-project') openDialog(npDialog);
-        else if (a === 'view-providers') { state.view = 'settings'; state.settingsTab = 'llm'; syncChrome(); render(); }
-        else if (a === 'view-models') { state.view = 'settings'; state.settingsTab = 'models'; syncChrome(); render(); }
-        else if (a === 'run-doctor') { state.view = 'settings'; state.settingsTab = 'engines'; syncChrome(); render(); }
+        else if (a === 'view-providers') openSettings('llm');
+        else if (a === 'view-models') openSettings('models');
+        else if (a === 'run-doctor') openSettings('engines');
       })();
     });
   }

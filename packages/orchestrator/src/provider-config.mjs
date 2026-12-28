@@ -318,6 +318,8 @@ export async function getProviderSummary({ configDir = DEFAULT_CONFIG_DIR(), env
       supportsVoice: meta.supportsVoice,
       supportsOptIn: meta.supportsOptIn,
       provider: activeProvider,
+      defaultBaseUrl: meta.defaultBaseUrl,
+      defaultModel: meta.defaultModel,
       baseUrl: saved.baseUrl !== undefined ? saved.baseUrl : (env[meta.envBaseUrl] || meta.defaultBaseUrl),
       model: saved.model !== undefined ? saved.model : (env[meta.envModel] || meta.defaultModel),
       authMode: saved.authMode || (meta.id === 'audio' ? (env.FISH_AUDIO_AUTH_MODE || 'auto') : 'auto'),
