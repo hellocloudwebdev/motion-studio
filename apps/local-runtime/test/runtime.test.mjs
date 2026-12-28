@@ -70,6 +70,7 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
   const modelsDir = await mkdtemp(path.join(os.tmpdir(), 'ms-runtime-models-'));
   const sessionsDir = await mkdtemp(path.join(os.tmpdir(), 'ms-runtime-sess-'));
   const projectsDir = await mkdtemp(path.join(os.tmpdir(), 'ms-runtime-proj-'));
+  const skillsDir = await mkdtemp(path.join(os.tmpdir(), 'ms-runtime-skills-'));
 
   let mockCalls = 0;
   let leakedHeader = null;
@@ -150,7 +151,8 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
       MOTION_STUDIO_CONFIG_DIR: cfgDir,
       MOTION_STUDIO_MODELS_DIR: modelsDir,
       MOTION_STUDIO_SESSIONS_DIR: sessionsDir,
-      MOTION_STUDIO_PROJECTS_DIR: projectsDir
+      MOTION_STUDIO_PROJECTS_DIR: projectsDir,
+      MOTION_STUDIO_SKILLS_DIR: skillsDir
     },
     shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -511,7 +513,72 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     assert.equal(info.policies?.craftOnlyStack, true);
     assert.equal(info.policies?.maxRenderWorkersDefault, 1);
     assert.ok(Array.isArray(info.slashCommands) && info.slashCommands.length > 0);
+    assert.ok(info.mcpClients?.claude && info.mcpClients?.codex && info.mcpClients?.opencode);
     assert.ok(failSnap.session.messages.some(m => m.role === 'user' && m.content === 'fail-test please'));
+
+    // ---- Project PATCH, duplicate, and DELETE ----
+    const patched = await fetch(origin + '/api/projects/fresh-starter', {
+      method: 'PATCH', headers: authJson,
+      body: JSON.stringify({ name: 'Renamed Starter', objective: 'Ship clean.', width: 1080, height: 1920, fps: 24, brandColors: { accent: '#00ff88', background: 'javascript:bad' } })
+    });
+    assert.equal(patched.status, 200);
+    const patchedJson = await patched.json();
+    assert.equal(patchedJson.project.project.name, 'Renamed Starter');
+    assert.equal(patchedJson.project.project.canvas.width, 1080);
+    assert.equal(patchedJson.project.project.canvas.height, 1920);
+    assert.equal(patchedJson.project.brand.colors.accent, '#00ff88');
+    assert.equal(patchedJson.project.brand.colors.background, '#0b0e12');
+
+    const dupRes = await fetch(origin + '/api/projects/fresh-starter/duplicate', {
+      method: 'POST', headers: authJson, body: JSON.stringify({ newId: 'fresh-starter-copy' })
+    });
+    assert.equal(dupRes.status, 201);
+    const dupJson = await dupRes.json();
+    assert.equal(dupJson.project.project.id, 'fresh-starter-copy');
+    assert.equal(dupJson.project.project.revision, 1);
+
+    const dupConflict = await fetch(origin + '/api/projects/fresh-starter/duplicate', {
+      method: 'POST', headers: authJson, body: JSON.stringify({ newId: 'fresh-starter-copy' })
+    });
+    assert.equal(dupConflict.status, 409);
+
+    const delProj = await fetch(origin + '/api/projects/fresh-starter-copy', { method: 'DELETE', headers: auth });
+    assert.equal(delProj.status, 200);
+    assert.equal((await fetch(origin + '/api/projects/fresh-starter-copy', { headers: auth })).status, 404);
+
+    // ---- Skills CRUD ----
+    const skCreate = await fetch(origin + '/api/skills', {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ id: 'pacing-rules', name: 'Pacing Rules', description: 'Keep cuts snappy.', body: '# Pacing\nUse 2-4s shots.' })
+    });
+    assert.equal(skCreate.status, 201);
+    const skGet = await (await fetch(origin + '/api/skills/pacing-rules', { headers: auth })).json();
+    assert.equal(skGet.skill.name, 'Pacing Rules');
+    const skPut = await fetch(origin + '/api/skills/pacing-rules', {
+      method: 'PUT', headers: authJson,
+      body: JSON.stringify({ description: 'Updated pacing.', body: '# Pacing\nUse 1-3s shots.' })
+    });
+    assert.equal(skPut.status, 200);
+    assert.match((await skPut.json()).skill.body, /1-3s shots/);
+    const skDel = await fetch(origin + '/api/skills/pacing-rules', { method: 'DELETE', headers: auth });
+    assert.equal(skDel.status, 200);
+    assert.equal((await fetch(origin + '/api/skills', { headers: auth })).status, 200);
+
+    // ---- MCP Hub CRUD & client configs ----
+    const mcpList = await (await fetch(origin + '/api/mcp/servers', { headers: auth })).json();
+    assert.ok(mcpList.servers.some(s => s.id === 'effectcraft'));
+    assert.ok(mcpList.servers.some(s => s.id === 'filmcraft'));
+    const mcpAdd = await fetch(origin + '/api/mcp/servers', {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ id: 'ext-demo', name: 'External Demo', transport: 'http', url: 'https://mcp.example.test/mcp', authToken: 'secret-mcp-tok' })
+    });
+    assert.equal(mcpAdd.status, 201);
+    const mcpAddText = await mcpAdd.text();
+    assert.equal(mcpAddText.includes('secret-mcp-tok'), false, 'MCP API must never echo bearer tokens');
+    const mcpDel = await fetch(origin + '/api/mcp/servers/ext-demo', { method: 'DELETE', headers: auth });
+    assert.equal(mcpDel.status, 200);
+    const clientCfgs = await (await fetch(origin + '/api/mcp/client-configs', { headers: auth })).json();
+    assert.ok(clientCfgs.clients?.claude && clientCfgs.clients?.codex && clientCfgs.clients?.cursor && clientCfgs.clients?.opencode);
   } finally {
     child.kill();
     await once(child, 'exit').catch(() => {});
@@ -520,5 +587,6 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     await rm(modelsDir, { recursive: true, force: true });
     await rm(sessionsDir, { recursive: true, force: true });
     await rm(projectsDir, { recursive: true, force: true });
+    await rm(skillsDir, { recursive: true, force: true });
   }
 });

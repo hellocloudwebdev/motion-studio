@@ -673,6 +673,29 @@ th { border-top: 0; font-size: 11px; font-weight: 500; color: var(--text-3); bac
 .code-pre { margin: 0; padding: 12px 14px; border-radius: 10px; background: var(--sidebar); border: 1px solid var(--line); font: 11.5px/1.55 var(--font-mono); color: var(--text-2); overflow-x: auto; max-block-size: 280px; }
 .settings-nav-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 6px 8px; border-bottom: 1px solid var(--line); }
 .settings-nav-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.ctx-menu {
+  position: fixed; z-index: 70; min-inline-size: 196px; padding: 5px;
+  border-radius: 10px; background: var(--elevated); border: 1px solid var(--line-strong);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5); display: flex; flex-direction: column; gap: 1px;
+}
+.ctx-item {
+  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 10px; border-radius: 6px; font-size: 12.5px; color: var(--text-2); text-align: left;
+}
+.ctx-item:hover, .ctx-item:focus-visible { background: var(--surface-2); color: var(--text); outline: none; }
+.ctx-item.danger { color: var(--err); }
+.ctx-item.danger:hover, .ctx-item.danger:focus-visible { background: var(--err-soft); color: var(--err); }
+.ctx-sep { height: 1px; background: var(--line); margin: 4px 6px; }
+.skill-editor-grid { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 14px; align-items: start; }
+.skill-list { border: 1px solid var(--line); border-radius: 10px; background: var(--elevated); overflow: hidden; max-block-size: 380px; overflow-y: auto; }
+.skill-item { width: 100%; display: flex; flex-direction: column; gap: 2px; padding: 9px 11px; border-top: 1px solid var(--line); text-align: left; }
+.skill-item:first-child { border-top: 0; }
+.skill-item:hover { background: var(--surface-2); }
+.skill-item[aria-current="true"] { background: var(--hover); }
+.skill-item-name { font-size: 12.5px; font-weight: 500; color: var(--text); }
+.skill-item-id { font: 11px/1.2 var(--font-mono); color: var(--text-3); }
+.skill-textarea { min-block-size: 210px; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; resize: vertical; }
+@media (max-width: 760px) { .skill-editor-grid { grid-template-columns: minmax(0, 1fr); } }
 
 .model-list { border: 1px solid var(--line); border-radius: 10px; background: var(--elevated); overflow: hidden; }
 .model-row { padding: 14px 16px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }

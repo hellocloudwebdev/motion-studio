@@ -158,6 +158,82 @@
     </div>
   </dialog>
 
+  <!-- Reusable Text Prompt Dialog (Rename / Duplicate — replaces window.prompt) -->
+  <dialog id="prompt-dialog" class="dialog" aria-labelledby="prompt-title">
+    <div class="dlg-head">
+      <h1 id="prompt-title" class="dlg-title">Rename</h1>
+    </div>
+    <form id="prompt-form" class="dlg-body">
+      <p id="prompt-note" class="dlg-note" hidden></p>
+      <div class="field">
+        <label id="prompt-label" for="prompt-input">Value</label>
+        <input id="prompt-input" type="text" required />
+      </div>
+      <div class="dlg-foot">
+        <button type="button" class="btn" id="prompt-cancel-btn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="prompt-ok-btn">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Edit Project Metadata Dialog -->
+  <dialog id="project-edit-dialog" class="dialog" aria-labelledby="pe-title">
+    <div class="dlg-head">
+      <h1 id="pe-title" class="dlg-title">Edit project</h1>
+      <form method="dialog"><button value="cancel" class="icon-btn" aria-label="Close"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg></button></form>
+    </div>
+    <form id="project-edit-form" class="dlg-body">
+      <input type="hidden" id="pe-id" name="id" />
+      <div class="field">
+        <label for="pe-name">Name</label>
+        <input id="pe-name" name="name" maxlength="160" required />
+      </div>
+      <div class="field">
+        <label for="pe-objective">Objective</label>
+        <input id="pe-objective" name="objective" maxlength="1000" placeholder="What outcome should this video achieve?" />
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="pe-width">Width (px)</label>
+          <input id="pe-width" name="width" type="number" min="240" max="7680" required />
+        </div>
+        <div class="field">
+          <label for="pe-height">Height (px)</label>
+          <input id="pe-height" name="height" type="number" min="240" max="7680" required />
+        </div>
+        <div class="field">
+          <label for="pe-fps">Frame rate</label>
+          <select id="pe-fps" name="fps">
+            <option value="23.976">23.976 fps</option>
+            <option value="24">24 fps</option>
+            <option value="25">25 fps</option>
+            <option value="29.97">29.97 fps</option>
+            <option value="30">30 fps</option>
+            <option value="50">50 fps</option>
+            <option value="59.94">59.94 fps</option>
+            <option value="60">60 fps</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="pe-frames">Duration (frames)</label>
+          <input id="pe-frames" name="totalDurationFrames" type="number" min="1" max="216000" required />
+        </div>
+        <div class="field">
+          <label for="pe-accent">Brand accent (hex)</label>
+          <input id="pe-accent" name="accent" class="mono" placeholder="#38bdf8" />
+        </div>
+        <div class="field">
+          <label for="pe-bg">Brand background (hex)</label>
+          <input id="pe-bg" name="background" class="mono" placeholder="#101013" />
+        </div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" class="btn" id="pe-cancel-btn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="pe-save-btn">Save changes</button>
+      </div>
+    </form>
+  </dialog>
+
   <script src="/app.js" type="module"></script>
 </body>
 </html>

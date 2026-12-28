@@ -61,6 +61,14 @@
     prefs,
     settingsInfo: null,
     settingsInfoError: null,
+    mcpServers: null,
+    mcpClientTab: 'claude',
+    mcpProbeResults: {},
+    mcpEditingId: null,
+    skillsList: null,
+    selectedSkillId: null,
+    skillDraft: null,
+    skillSearch: '',
     sidebarOpen: true,
     sidebarW: clampNumber(localStorage.getItem(SIDEBAR_W_KEY), 200, 420, 256),
     drawerTab: null, // null = serene centered Codex canvas; 'preview' | 'files' | 'qa'
@@ -187,7 +195,8 @@
     grid: ['M3 3h7v7H3z', 'M14 3h7v7h-7z', 'M3 14h7v7H3z', 'M14 14h7v7h-7z'],
     list: ['M8 6h13', 'M8 12h13', 'M8 18h13', 'M3 6h.01', 'M3 12h.01', 'M3 18h.01'],
     check: ['M5 12l5 5L20 7'],
-    shield: ['M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z']
+    shield: ['M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z'],
+    more: ['M5 12h.01', 'M12 12h.01', 'M19 12h.01']
   };
 
   let toastTimer = null;
@@ -1002,12 +1011,160 @@
             el('span', { class: 'sb-proj-name', text: p.name || p.id }),
             p.deliveryStatus === 'accepted' ? el('span', { class: 'dot ok', title: 'Accepted' }) : null
           ]),
-          el('button', { type: 'button', class: 'sb-proj-add', title: `New thread in ${p.id}`, 'aria-label': `New thread in ${p.id}`, onclick: runAction(e => { e.stopPropagation(); return createNewThread(p.id); }) }, svg(I.plus, 11))
+          el('button', { type: 'button', class: 'sb-proj-add', title: `New thread in ${p.id}`, 'aria-label': `New thread in ${p.id}`, onclick: runAction(e => { e.stopPropagation(); return createNewThread(p.id); }) }, svg(I.plus, 11)),
+          el('button', { type: 'button', class: 'sb-proj-add', title: `Project options for ${p.name || p.id}`, 'aria-label': `Project options for ${p.name || p.id}`, onclick: e => {
+            e.stopPropagation();
+            openProjectMenu(e.currentTarget, p);
+          } }, svg(I.more, 12))
         ]),
         ...(isOpen ? threads.map(buildThreadRow) : [])
       ]));
     }
     sbTree.replaceChildren(...nodes);
+  }
+
+  let activeCtxMenu = null;
+  function closeContextMenu() {
+    if (activeCtxMenu) {
+      activeCtxMenu.remove();
+      activeCtxMenu = null;
+    }
+  }
+  document.addEventListener('pointerdown', e => {
+    if (activeCtxMenu && !activeCtxMenu.contains(e.target)) closeContextMenu();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && activeCtxMenu) { e.stopPropagation(); closeContextMenu(); }
+  }, true);
+  function openContextMenu(anchorEl, items) {
+    closeContextMenu();
+    const menu = el('div', { class: 'ctx-menu', role: 'menu' });
+    for (const item of items) {
+      if (item === 'sep') { menu.appendChild(el('div', { class: 'ctx-sep', role: 'separator' })); continue; }
+      menu.appendChild(el('button', {
+        type: 'button', role: 'menuitem',
+        class: 'ctx-item' + (item.danger ? ' danger' : ''),
+        text: item.label,
+        onclick: e => { e.stopPropagation(); closeContextMenu(); runAction(() => item.onSelect())(); }
+      }));
+    }
+    document.body.appendChild(menu);
+    const r = anchorEl.getBoundingClientRect();
+    const mr = menu.getBoundingClientRect();
+    const left = Math.max(8, Math.min(window.innerWidth - mr.width - 8, r.left));
+    const top = Math.max(8, Math.min(window.innerHeight - mr.height - 8, r.bottom + 4));
+    menu.style.left = left + 'px';
+    menu.style.top = top + 'px';
+    activeCtxMenu = menu;
+    menu.querySelector('button')?.focus();
+  }
+
+  function promptText({ title = 'Rename', label = 'Value', note = '', value = '', placeholder = '', pattern = null, okLabel = 'Save' } = {}) {
+    const dlg = document.getElementById('prompt-dialog');
+    if (!dlg) return Promise.resolve(null);
+    const titleEl = document.getElementById('prompt-title');
+    const noteEl = document.getElementById('prompt-note');
+    const labelEl = document.getElementById('prompt-label');
+    const inputEl = document.getElementById('prompt-input');
+    const formEl = document.getElementById('prompt-form');
+    const cancelBtn = document.getElementById('prompt-cancel-btn');
+    const okBtn = document.getElementById('prompt-ok-btn');
+    titleEl.textContent = title;
+    labelEl.textContent = label;
+    noteEl.textContent = note;
+    noteEl.hidden = !note;
+    inputEl.value = value;
+    inputEl.placeholder = placeholder;
+    if (pattern) inputEl.setAttribute('pattern', pattern);
+    else inputEl.removeAttribute('pattern');
+    okBtn.textContent = okLabel;
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = res => {
+        if (settled) return;
+        settled = true;
+        formEl.removeEventListener('submit', onSubmit);
+        cancelBtn.removeEventListener('click', onCancel);
+        dlg.removeEventListener('close', onClose);
+        if (dlg.open) dlg.close();
+        resolve(res);
+      };
+      const onSubmit = e => { e.preventDefault(); finish(inputEl.value.trim()); };
+      const onCancel = () => finish(null);
+      const onClose = () => finish(null);
+      formEl.addEventListener('submit', onSubmit);
+      cancelBtn.addEventListener('click', onCancel);
+      dlg.addEventListener('close', onClose);
+      openDialog(dlg);
+      inputEl.focus();
+      inputEl.select();
+    });
+  }
+
+  async function openProjectEditDialog(projectId) {
+    const full = (state.activeProjectId === projectId && state.activeProject)
+      ? state.activeProject
+      : (await api('GET', '/api/projects/' + encodeURIComponent(projectId))).project;
+    const dlg = document.getElementById('project-edit-dialog');
+    if (!dlg) return;
+    document.getElementById('pe-id').value = projectId;
+    document.getElementById('pe-name').value = full?.project?.name || projectId;
+    document.getElementById('pe-objective').value = full?.project?.objective || '';
+    document.getElementById('pe-width').value = String(full?.project?.canvas?.width || 1920);
+    document.getElementById('pe-height').value = String(full?.project?.canvas?.height || 1080);
+    const fr = full?.project?.frameRate || { numerator: 30, denominator: 1 };
+    const fpsVal = fr.denominator ? (fr.numerator / fr.denominator) : 30;
+    const fpsSel = document.getElementById('pe-fps');
+    const matched = [...fpsSel.options].find(o => Math.abs(Number(o.value) - fpsVal) < 0.05);
+    fpsSel.value = matched ? matched.value : '30';
+    document.getElementById('pe-frames').value = String(full?.project?.totalDurationFrames || 300);
+    document.getElementById('pe-accent').value = safeHex(full?.brand?.colors?.accent || full?.brand?.colors?.primary, '');
+    document.getElementById('pe-bg').value = safeHex(full?.brand?.colors?.background, '');
+    openDialog(dlg);
+    document.getElementById('pe-name').focus();
+  }
+
+  function openProjectMenu(anchorEl, p) {
+    openContextMenu(anchorEl, [
+      { label: 'New thread', onSelect: () => createNewThread(p.id) },
+      { label: 'Rename / Edit project…', onSelect: () => openProjectEditDialog(p.id) },
+      { label: 'Open in Preview', onSelect: async () => { if (!(await switchProjectContext(p.id))) return; state.view = 'studio'; state.drawerTab = 'preview'; syncChrome(); render(); } },
+      { label: 'Open in IR Editor', onSelect: async () => { if (!(await switchProjectContext(p.id))) return; state.view = 'workbench'; syncChrome(); render(); } },
+      'sep',
+      { label: 'Duplicate project…', onSelect: async () => {
+        const newId = await promptText({
+          title: 'Duplicate project', label: 'New folder ID',
+          note: `Creates an independent copy of “${p.name || p.id}” with a clean QA state.`,
+          value: p.id + '-copy', pattern: '[a-zA-Z0-9_\\-]{1,80}', okLabel: 'Duplicate'
+        });
+        if (!newId) return;
+        const created = await api('POST', '/api/projects/' + encodeURIComponent(p.id) + '/duplicate', { newId });
+        state.overview = await api('GET', '/api/overview');
+        await switchProjectContext(created.id);
+        state.view = 'studio'; syncChrome(); render();
+        toast(`Duplicated as ${created.id}.`, 'ok');
+      } },
+      { label: 'Copy project ID', onSelect: () => copyText(p.id, 'Project ID copied.') },
+      'sep',
+      { label: 'Delete project', danger: true, onSelect: async () => {
+        if (state.streaming && state.activeProjectId === p.id) { toast('Stop the running turn before deleting this project.', 'err'); return; }
+        const ok = await confirmAction({
+          title: `Delete “${p.name || p.id}”?`,
+          message: `Permanently deletes projects/${p.id}/ including project.json, renders, and deliverables. This cannot be undone.`,
+          confirmLabel: 'Delete project'
+        });
+        if (!ok) return;
+        await api('DELETE', '/api/projects/' + encodeURIComponent(p.id));
+        if (state.activeProjectId === p.id) {
+          state.activeProjectId = null; state.activeProject = null;
+          state.activeArtifacts = []; state.selectedMediaRel = null;
+          state.workbenchText = ''; state.workbenchDirty = false; state.activeQa = null;
+        }
+        state.overview = await api('GET', '/api/overview');
+        syncChrome(); render();
+        toast(`Deleted ${p.id}.`, 'ok');
+      } }
+    ]);
   }
 
   function buildThreadRow(s) {
@@ -1021,23 +1178,45 @@
         el('span', { class: 'dot ' + (s.hasPendingApproval ? '' : 'idle') }),
         el('span', { class: 'sb-thread-title', text: s.title || s.id })
       ]),
-      el('button', { type: 'button', class: 'sb-thread-del', title: 'Delete thread', 'aria-label': `Delete thread ${s.title || s.id}`, onclick: runAction(async () => {
-        if (state.streaming && state.activeSessionId === s.id) { toast('A turn is running — stop it before deleting this thread.', ''); return; }
-        const ok = await confirmAction({
-          title: 'Delete thread?',
-          message: `“${s.title || s.id}” and its message history will be permanently removed.`,
-          confirmLabel: 'Delete'
-        });
-        if (!ok) return;
-        await api('DELETE', '/api/chat/sessions/' + encodeURIComponent(s.id));
-        if (state.activeSessionId === s.id) {
-          state.activeSessionId = null; state.activeSession = null;
-          state.partialReply = null; state.lastError = null;
-        }
-        await refreshSessions();
-        syncChrome(); render();
-        toast('Thread deleted.', 'ok');
-      }) }, svg(I.x, 10))
+      el('button', { type: 'button', class: 'sb-thread-del', title: 'Thread options', 'aria-label': `Thread options for ${s.title || s.id}`, onclick: e => {
+        e.stopPropagation();
+        openContextMenu(e.currentTarget, [
+          { label: 'Rename thread…', onSelect: async () => {
+            if (state.streaming && state.activeSessionId === s.id) { toast('Stop the running turn before renaming.', 'err'); return; }
+            const title = await promptText({ title: 'Rename thread', label: 'Title', value: s.title || '', okLabel: 'Rename' });
+            if (!title) return;
+            const res = await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(s.id), { title });
+            if (state.activeSessionId === s.id) state.activeSession = res.session;
+            await refreshSessions(); syncChrome(); render();
+            toast('Thread renamed.', 'ok');
+          } },
+          { label: 'Fork thread', onSelect: async () => {
+            const forked = await api('POST', '/api/chat/sessions/' + encodeURIComponent(s.id) + '/fork', {});
+            await refreshSessions();
+            await selectSession(forked.session.id, false);
+            state.view = 'studio'; syncChrome(); render();
+            toast('Thread forked.', 'ok');
+          } },
+          'sep',
+          { label: 'Delete thread', danger: true, onSelect: async () => {
+            if (state.streaming && state.activeSessionId === s.id) { toast('A turn is running — stop it before deleting this thread.', ''); return; }
+            const ok = await confirmAction({
+              title: 'Delete thread?',
+              message: `“${s.title || s.id}” and its message history will be permanently removed.`,
+              confirmLabel: 'Delete'
+            });
+            if (!ok) return;
+            await api('DELETE', '/api/chat/sessions/' + encodeURIComponent(s.id));
+            if (state.activeSessionId === s.id) {
+              state.activeSessionId = null; state.activeSession = null;
+              state.partialReply = null; state.lastError = null;
+            }
+            await refreshSessions();
+            syncChrome(); render();
+            toast('Thread deleted.', 'ok');
+          } }
+        ]);
+      } }, svg(I.more, 11))
     ]);
   }
 
@@ -2172,12 +2351,22 @@
     state.view = 'settings';
     stopPlayback();
     if (mobileQuery.matches) state.sidebarOpen = false;
+    const loaders = [];
     if (!state.settingsInfo) {
-      api('GET', '/api/settings/info').then(info => {
+      loaders.push(api('GET', '/api/settings/info').then(info => {
         state.settingsInfo = info; state.settingsInfoError = null;
-        if (state.view === 'settings' && ['mcp', 'about'].includes(state.settingsTab)) render();
       }).catch(err => {
         state.settingsInfoError = err?.message || 'Could not load runtime info.';
+      }));
+    }
+    if (!state.mcpServers) {
+      loaders.push(api('GET', '/api/mcp/servers').then(r => { state.mcpServers = r.servers || []; }).catch(() => {}));
+    }
+    if (!state.skillsList) {
+      loaders.push(api('GET', '/api/skills').then(r => { state.skillsList = r.skills || []; }).catch(() => {}));
+    }
+    if (loaders.length) {
+      Promise.allSettled(loaders).then(() => {
         if (state.view === 'settings' && ['mcp', 'about'].includes(state.settingsTab)) render();
       });
     }
@@ -2341,37 +2530,210 @@
 
   function buildMcpPane() {
     const info = state.settingsInfo;
-    if (!info) {
-      return el('div', { class: 'settings-card' }, [
-        el('div', { class: 'settings-head' }, [el('div', {}, [el('h1', { text: 'Skills & MCP' }), el('p', { text: 'Connect external agents (Codex, Claude Code, OpenCode, Cursor) to Motion Studio.' })])]),
-        el('div', { class: 'empty-state', text: state.settingsInfoError || 'Loading MCP & skills info…' })
-      ]);
-    }
-    const mcpJson = JSON.stringify({
-      mcpServers: Object.fromEntries((info.mcpServers || []).map(s => [s.id, { command: s.command, args: s.args }]))
-    }, null, 2);
+    const servers = state.mcpServers || [];
+    const skills = state.skillsList || [];
+    const clients = info?.mcpClients || {};
+    const clientLabels = [['claude', 'Claude'], ['cursor', 'Cursor'], ['codex', 'Codex (TOML)'], ['opencode', 'OpenCode'], ['generic', 'JSON']];
+    const activeClient = clients[state.mcpClientTab] || clients.generic || (info ? JSON.stringify({ mcpServers: Object.fromEntries((info.mcpServers || []).map(s => [s.id, { command: s.command, args: s.args }])) }, null, 2) : '');
+
+    // Add / Edit MCP server form
+    const editTarget = state.mcpEditingId ? servers.find(s => s.id === state.mcpEditingId) : null;
+    const mId = el('input', { id: 'mcp-id', type: 'text', class: 'mono', placeholder: 'blender-mcp', value: editTarget?.id || '', disabled: Boolean(editTarget) });
+    const mName = el('input', { id: 'mcp-name', type: 'text', placeholder: 'Display name', value: editTarget?.name || '' });
+    const mTrans = el('select', { id: 'mcp-transport' }, [['stdio', 'stdio (local command)'], ['http', 'http (Streamable HTTP)']].map(([v, l]) => el('option', { value: v, text: l, selected: (editTarget?.transport || 'stdio') === v })));
+    const mCmd = el('input', { id: 'mcp-cmd', type: 'text', class: 'mono', placeholder: 'node (or executable path)', value: editTarget?.command || '' });
+    const mArgs = el('textarea', { id: 'mcp-args', rows: 2, class: 'mono', placeholder: 'One argument per line' });
+    mArgs.value = Array.isArray(editTarget?.args) ? editTarget.args.join('\n') : '';
+    const mUrl = el('input', { id: 'mcp-url', type: 'url', class: 'mono', placeholder: 'https://mcp.example.com/mcp', value: editTarget?.url || '' });
+    const mTok = el('input', { id: 'mcp-token', type: 'password', autocomplete: 'off', placeholder: editTarget?.hasAuthToken ? 'Stored — enter to replace' : 'Bearer token (optional, http only)' });
+    const mStdioWrap = el('div', { class: 'form-grid full', hidden: (editTarget?.transport || 'stdio') !== 'stdio' }, [
+      el('div', { class: 'field full' }, [el('label', { for: 'mcp-cmd', text: 'Command (fixed executable, shell: false)' }), mCmd]),
+      el('div', { class: 'field full' }, [el('label', { for: 'mcp-args', text: 'Arguments (one per line)' }), mArgs])
+    ]);
+    const mHttpWrap = el('div', { class: 'form-grid full', hidden: (editTarget?.transport || 'stdio') !== 'http' }, [
+      el('div', { class: 'field full' }, [el('label', { for: 'mcp-url', text: 'HTTPS / loopback URL' }), mUrl]),
+      el('div', { class: 'field full' }, [el('label', { for: 'mcp-token', text: 'Bearer token (stored in encrypted vault)' }), mTok])
+    ]);
+    mTrans.addEventListener('change', () => {
+      const isHttp = mTrans.value === 'http';
+      mStdioWrap.hidden = isHttp;
+      mHttpWrap.hidden = !isHttp;
+    });
+
+    // Skills editor state
+    const draft = state.skillDraft || { isNew: true, id: '', name: '', description: '', body: '' };
+    const filteredSkills = skills.filter(sk => {
+      const q = state.skillSearch.trim().toLowerCase();
+      return !q || sk.id.toLowerCase().includes(q) || (sk.name || '').toLowerCase().includes(q) || (sk.description || '').toLowerCase().includes(q);
+    });
+    const skId = el('input', { id: 'skill-id', type: 'text', class: 'mono', placeholder: 'my-custom-skill', value: draft.id || '', disabled: !draft.isNew });
+    const skName = el('input', { id: 'skill-name', type: 'text', placeholder: 'Skill title', value: draft.name || '' });
+    const skDesc = el('input', { id: 'skill-desc', type: 'text', placeholder: 'When agents should use this skill', value: draft.description || '' });
+    const skBody = el('textarea', { id: 'skill-body', class: 'skill-textarea', placeholder: '# Instructions\n\nWrite clear step-by-step guidance for agents...' });
+    skBody.value = draft.body || '';
+
+    const loadSkillIntoEditor = id => runAction(async () => {
+      const res = await api('GET', '/api/skills/' + encodeURIComponent(id));
+      state.selectedSkillId = id;
+      state.skillDraft = { isNew: false, id: res.skill.id, name: res.skill.name, description: res.skill.description, body: res.skill.body };
+      render();
+    })();
+
     return el('div', { class: 'settings-card' }, [
       el('div', { class: 'settings-head' }, [
-        el('div', {}, [el('h1', { text: 'Skills & MCP' }), el('p', { text: 'Stdio MCP server config for external agents — contains zero API keys.' })]),
-        el('button', { type: 'button', class: 'btn btn-primary small', text: 'Copy MCP JSON', onclick: () => copyText(mcpJson, 'MCP config copied.') })
+        el('div', {}, [el('h1', { text: 'Skills & MCP' }), el('p', { text: 'Connect external agents to Motion Studio, bridge EffectCraft/FilmCraft/external software, and manage SKILL.md workflows.' })])
       ]),
+
       el('div', { class: 'settings-section' }, [
-        el('h2', { class: 'settings-section-title', text: 'MCP Servers' }),
-        el('pre', { class: 'code-pre', text: mcpJson })
+        el('div', { class: 'settings-row' }, [
+          el('h2', { class: 'settings-section-title', text: '1. Connect External Agents to Motion Studio' }),
+          el('button', { type: 'button', class: 'btn btn-primary small', text: 'Copy config', disabled: !activeClient, onclick: () => copyText(activeClient, `${state.mcpClientTab} MCP config copied.`) })
+        ]),
+        el('p', { class: 'settings-row-desc', text: 'Paste into your external agent config (zero API keys included; paths set MOTION_STUDIO_PROJECTS_DIR automatically).' }),
+        segControl(clientLabels, state.mcpClientTab, v => { state.mcpClientTab = v; render(); }, 'External agent client format'),
+        activeClient ? el('pre', { class: 'code-pre', text: activeClient }) : el('div', { class: 'empty-state', text: state.settingsInfoError || 'Loading MCP client configs…' })
       ]),
+
       el('div', { class: 'settings-section' }, [
-        el('h2', { class: 'settings-section-title', text: `Installed Skills (${(info.skills || []).length})` }),
-        el('div', { class: 'chip-wrap' }, (info.skills || []).length
-          ? info.skills.map(name => el('span', { class: 'tag mono', text: name }))
-          : el('span', { class: 'dim', text: 'No skills discovered.' }))
+        el('h2', { class: 'settings-section-title', text: `2. Connected Software & Engines (${servers.length})` }),
+        el('div', { class: 'model-list' }, servers.map(srv => {
+          const probe = state.mcpProbeResults[srv.id];
+          return el('div', { class: 'model-row' }, [
+            el('div', { class: 'model-top' }, [
+              el('div', {}, [
+                el('div', { style: 'display:flex;align-items:center;gap:8px;font-weight:600' }, [
+                  el('span', { class: 'dot ' + (srv.enabled ? 'ok' : 'idle'), 'aria-hidden': 'true' }),
+                  el('span', { text: srv.name })
+                ]),
+                el('div', { class: 'muted', style: 'font-size:12px', text: srv.description || (srv.transport === 'http' ? srv.url : `${srv.command} ${(srv.args || []).join(' ')}`) })
+              ]),
+              el('div', { class: 'toolbar-row' }, [
+                el('span', { class: 'tag mono', text: srv.transport }),
+                srv.builtin ? el('span', { class: 'tag', text: 'built-in' }) : null,
+                probe ? el('span', { class: 'tag ' + (probe.ok ? 'ok' : 'err'), text: probe.ok ? `${probe.toolCount} tools` : 'error' }) : null
+              ])
+            ]),
+            el('div', { class: 'model-ops' }, [
+              el('button', { type: 'button', class: 'btn small', text: 'Test & List Tools', onclick: e => withBusy(e.currentTarget, async () => {
+                try {
+                  const res = await api('POST', '/api/mcp/servers/' + encodeURIComponent(srv.id) + '/test', {});
+                  state.mcpProbeResults[srv.id] = res;
+                  toast(`${srv.name}: ${res.toolCount} live tools.`, 'ok');
+                } catch (err) {
+                  state.mcpProbeResults[srv.id] = { ok: false, error: err.message };
+                  toast(err.message, 'err');
+                }
+                render();
+              }) }),
+              el('button', { type: 'button', class: 'btn small', text: srv.enabled ? 'Disable' : 'Enable', onclick: e => withBusy(e.currentTarget, async () => {
+                const res = await api('PUT', '/api/mcp/servers/' + encodeURIComponent(srv.id), { enabled: !srv.enabled });
+                state.mcpServers = res.servers || [];
+                render();
+              }) }),
+              el('button', { type: 'button', class: 'btn small', text: 'Edit', onclick: () => { state.mcpEditingId = srv.id; render(); } }),
+              el('button', { type: 'button', class: 'btn small btn-danger', text: 'Delete', onclick: e => withBusy(e.currentTarget, async () => {
+                const ok = await confirmAction({ title: `Remove MCP server “${srv.name}”?`, message: srv.builtin ? 'Hides this built-in server entry and disables connections to it.' : 'Deletes this MCP server definition and any stored bearer token.', confirmLabel: 'Remove' });
+                if (!ok) return;
+                const res = await api('DELETE', '/api/mcp/servers/' + encodeURIComponent(srv.id));
+                state.mcpServers = res.servers || [];
+                if (state.mcpEditingId === srv.id) state.mcpEditingId = null;
+                render();
+                toast('MCP server removed.', 'ok');
+              }) })
+            ]),
+            probe?.ok && probe.tools?.length ? el('details', { class: 'trace-row' }, [
+              el('summary', { text: `View ${probe.tools.length} discovered tools` }),
+              el('div', { class: 'trace-body chip-wrap' }, probe.tools.map(t => el('span', { class: 'tag mono', title: t.description || '', text: t.name })))
+            ]) : (probe?.error ? el('div', { class: 'msg-note', style: 'color:var(--err)', text: probe.error }) : null)
+          ]);
+        })),
+        el('details', { class: 'trace-row', open: Boolean(editTarget) }, [
+          el('summary', { style: 'color:var(--text-2);font-weight:500', text: editTarget ? `Editing MCP server: ${editTarget.id}` : '+ Add external MCP server (Blender, Figma, Playwright, custom)' }),
+          el('div', { class: 'trace-body', style: 'font-family:var(--font-ui);white-space:normal' }, [
+            el('div', { class: 'form-grid' }, [
+              el('div', { class: 'field' }, [el('label', { for: 'mcp-id', text: 'Server ID' }), mId]),
+              el('div', { class: 'field' }, [el('label', { for: 'mcp-name', text: 'Display name' }), mName]),
+              el('div', { class: 'field full' }, [el('label', { for: 'mcp-transport', text: 'Transport' }), mTrans]),
+              mStdioWrap, mHttpWrap
+            ]),
+            el('div', { class: 'toolbar-row', style: 'justify-content:flex-end;margin-top:12px' }, [
+              editTarget ? el('button', { type: 'button', class: 'btn small', text: 'Cancel edit', onclick: () => { state.mcpEditingId = null; render(); } }) : null,
+              el('button', { type: 'button', class: 'btn btn-primary small', text: editTarget ? 'Save server' : 'Add server', onclick: e => withBusy(e.currentTarget, async () => {
+                const payload = { id: mId.value.trim(), name: mName.value.trim(), transport: mTrans.value, enabled: true };
+                if (mTrans.value === 'stdio') { payload.command = mCmd.value.trim(); payload.args = mArgs.value; }
+                else { payload.url = mUrl.value.trim(); if (mTok.value.trim()) payload.authToken = mTok.value.trim(); }
+                const res = await api(editTarget ? 'PUT' : 'POST', editTarget ? '/api/mcp/servers/' + encodeURIComponent(editTarget.id) : '/api/mcp/servers', payload);
+                state.mcpServers = res.servers || [];
+                state.mcpEditingId = null;
+                render();
+                toast(editTarget ? 'MCP server updated.' : 'MCP server added.', 'ok');
+              }) })
+            ])
+          ])
+        ])
       ]),
+
       el('div', { class: 'settings-section' }, [
-        el('h2', { class: 'settings-section-title', text: `Slash Commands (${(info.slashCommands || []).length})` }),
+        el('div', { class: 'settings-row' }, [
+          el('h2', { class: 'settings-section-title', text: `3. Skills Manager (${skills.length})` }),
+          el('button', { type: 'button', class: 'btn small btn-primary', text: '+ New skill', onclick: () => {
+            state.selectedSkillId = null;
+            state.skillDraft = { isNew: true, id: '', name: '', description: '', body: '# Workflow\n\nDescribe when and how to run this skill.\n' };
+            render();
+            requestAnimationFrame(() => document.getElementById('skill-id')?.focus());
+          } })
+        ]),
+        el('input', { id: 'skill-search', type: 'search', placeholder: 'Filter skills…', value: state.skillSearch, 'aria-label': 'Filter skills', oninput: e => { state.skillSearch = e.currentTarget.value; render(); } }),
+        el('div', { class: 'skill-editor-grid' }, [
+          el('div', { class: 'skill-list', role: 'list', 'aria-label': 'Installed skills' }, filteredSkills.length ? filteredSkills.map(sk =>
+            el('button', {
+              type: 'button', class: 'skill-item', 'aria-current': String(state.selectedSkillId === sk.id),
+              onclick: () => loadSkillIntoEditor(sk.id)
+            }, [
+              el('span', { class: 'skill-item-name', text: sk.name || sk.id }),
+              el('span', { class: 'skill-item-id', text: sk.id })
+            ])
+          ) : el('div', { class: 'empty-state', style: 'border:0;padding:16px', text: 'No matching skills.' })),
+          el('div', { class: 'form-grid', style: 'grid-template-columns:minmax(0,1fr)' }, [
+            el('div', { class: 'field' }, [el('label', { for: 'skill-id', text: 'Skill ID (folder name under skills/)' }), skId]),
+            el('div', { class: 'field' }, [el('label', { for: 'skill-name', text: 'Name' }), skName]),
+            el('div', { class: 'field' }, [el('label', { for: 'skill-desc', text: 'Description' }), skDesc]),
+            el('div', { class: 'field' }, [el('label', { for: 'skill-body', text: 'SKILL.md body' }), skBody]),
+            el('div', { class: 'toolbar-row', style: 'justify-content:flex-end' }, [
+              !draft.isNew ? el('button', { type: 'button', class: 'btn small btn-danger', text: 'Delete skill', onclick: e => withBusy(e.currentTarget, async () => {
+                const ok = await confirmAction({ title: `Delete skill “${draft.id}”?`, message: `Permanently removes skills/${draft.id}/SKILL.md.`, confirmLabel: 'Delete skill' });
+                if (!ok) return;
+                const res = await api('DELETE', '/api/skills/' + encodeURIComponent(draft.id));
+                state.skillsList = res.skills || [];
+                state.selectedSkillId = null; state.skillDraft = null;
+                if (state.settingsInfo?.counts) state.settingsInfo.counts.skills = state.skillsList.length;
+                render();
+                toast('Skill deleted.', 'ok');
+              }) }) : null,
+              el('button', { type: 'button', class: 'btn small btn-primary', text: draft.isNew ? 'Create skill' : 'Save skill', onclick: e => withBusy(e.currentTarget, async () => {
+                const id = skId.value.trim().toLowerCase();
+                if (!id) throw new Error('Skill ID is required.');
+                const payload = { id, name: skName.value.trim() || id, description: skDesc.value.trim(), body: skBody.value };
+                const res = await api(draft.isNew ? 'POST' : 'PUT', draft.isNew ? '/api/skills' : '/api/skills/' + encodeURIComponent(draft.id), payload);
+                state.skillsList = res.skills || [];
+                state.selectedSkillId = res.skill.id;
+                state.skillDraft = { isNew: false, id: res.skill.id, name: res.skill.name, description: res.skill.description, body: res.skill.body };
+                if (state.settingsInfo?.counts) state.settingsInfo.counts.skills = state.skillsList.length;
+                render();
+                toast(draft.isNew ? 'Skill created.' : 'Skill saved.', 'ok');
+              }) })
+            ])
+          ])
+        ])
+      ]),
+
+      info?.slashCommands?.length ? el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: `Slash Commands (${info.slashCommands.length})` }),
         el('div', { class: 'table-wrap' }, el('table', {}, [
           el('thead', {}, el('tr', {}, [el('th', { text: 'Command' }), el('th', { text: 'Description' })])),
-          el('tbody', {}, (info.slashCommands || []).map(c => el('tr', {}, [el('td', { class: 'mono', text: '/' + c.name }), el('td', { class: 'dim', text: c.description })])))
+          el('tbody', {}, info.slashCommands.map(c => el('tr', {}, [el('td', { class: 'mono', text: '/' + c.name }), el('td', { class: 'dim', text: c.description })])))
         ]))
-      ])
+      ]) : null
     ]);
   }
 
@@ -2786,6 +3148,36 @@
     if (state.workbenchDirty) { e.preventDefault(); e.returnValue = ''; }
   });
   document.getElementById('np-cancel-btn').addEventListener('click', () => npDialog.close());
+  const peDialog = document.getElementById('project-edit-dialog');
+  const peForm = document.getElementById('project-edit-form');
+  document.getElementById('pe-cancel-btn')?.addEventListener('click', () => peDialog?.close());
+  peForm?.addEventListener('submit', e => {
+    e.preventDefault();
+    const saveBtn = document.getElementById('pe-save-btn');
+    withBusy(saveBtn, async () => {
+      const id = document.getElementById('pe-id').value;
+      const patch = {
+        name: document.getElementById('pe-name').value.trim(),
+        objective: document.getElementById('pe-objective').value.trim(),
+        width: Number(document.getElementById('pe-width').value),
+        height: Number(document.getElementById('pe-height').value),
+        fps: Number(document.getElementById('pe-fps').value),
+        totalDurationFrames: Number(document.getElementById('pe-frames').value)
+      };
+      const accent = document.getElementById('pe-accent').value.trim();
+      const background = document.getElementById('pe-bg').value.trim();
+      if (accent || background) patch.brandColors = { ...(accent ? { accent } : {}), ...(background ? { background } : {}) };
+      const res = await api('PATCH', '/api/projects/' + encodeURIComponent(id), patch);
+      peDialog.close();
+      state.overview = await api('GET', '/api/overview');
+      if (state.activeProjectId === id && res.project) {
+        state.activeProject = res.project;
+        if (!state.workbenchDirty) state.workbenchText = JSON.stringify(res.project, null, 2);
+      }
+      syncChrome(); render();
+      toast(`Updated ${id}.`, 'ok');
+    });
+  });
   npForm.addEventListener('submit', e => {
     e.preventDefault();
     const submitBtn = npForm.querySelector('button[type="submit"]');

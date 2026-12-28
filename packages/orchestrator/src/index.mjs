@@ -12,6 +12,7 @@ export {
 } from './model-catalog.mjs';
 export { assessHostResources, createCheckpoint, loadLatestCheckpoint, pruneCheckpoints, runCancellableTask } from './scheduler.mjs';
 export { runProductionPipeline, loadProjectFile } from './produce.mjs';
+export { buildClientMcpConfigs, callMcpServerTool, deleteMcpServer, listMcpServers, probeMcpServer, saveMcpServer } from './mcp-hub.mjs';
 
 const TRANSITIONS = {
   draft: new Set(['planned', 'cancelled']), planned: new Set(['rendering', 'cancelled', 'failed']),

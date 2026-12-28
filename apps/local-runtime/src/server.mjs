@@ -10,19 +10,25 @@ import { validateProject, routeScenes, runProjectQA } from '../../../packages/co
 import { createSecretStore } from '../../../packages/orchestrator/src/secret-store.mjs';
 import { deleteProviderSecret, getProviderSummary, resolveProviderSlotRuntime, saveProviderSettings } from '../../../packages/orchestrator/src/provider-config.mjs';
 import { addCustomModel, downloadModel, listModels, removeModel } from '../../../packages/orchestrator/src/model-catalog.mjs';
+import { buildClientMcpConfigs, deleteMcpServer, listMcpServers, probeMcpServer, saveMcpServer } from '../../../packages/orchestrator/src/mcp-hub.mjs';
 import {
   SLASH_COMMANDS,
   compactSessionMessages,
   createMotionStudioTools,
   createSession,
+  createSkill,
   deleteSession,
+  deleteSkill,
   enqueueInbox,
   forkSession,
+  getSkill,
   listProviderModels,
   listSessions,
+  listSkills,
   loadSession,
   runAgentTurn,
-  saveSession
+  saveSession,
+  updateSkill
 } from '../../../packages/agent-harness/src/index.mjs';
 import { resolveCraftCommand } from '../../../packages/craft-mcp-client/src/index.mjs';
 
@@ -30,7 +36,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../..');
 const PUBLIC_DIR = path.resolve(HERE, '../public');
 const TEMPLATES_ROOT = path.join(REPO_ROOT, 'templates');
-const SKILLS_ROOT = path.join(REPO_ROOT, 'skills');
+const SKILLS_ROOT = path.resolve(process.env.MOTION_STUDIO_SKILLS_DIR || path.join(REPO_ROOT, 'skills'));
 const PROJECTS_ROOT = path.resolve(process.env.MOTION_STUDIO_PROJECTS_DIR || path.join(REPO_ROOT, 'projects'));
 
 const host = '127.0.0.1';
@@ -737,6 +743,85 @@ const server = createServer(async (req, res) => {
       await writeFileAtomic(projFile, JSON.stringify(nextProject, null, 2) + '\n', 'utf8');
       return send(res, 200, { saved: true, id, revision: nextRevision, validation });
     }
+    if (projMatch && req.method === 'PATCH') {
+      const id = projMatch[1];
+      const body = await readJson(req);
+      const projDir = await resolveProjectRoot(id);
+      const projFile = path.join(projDir, 'project.json');
+      const existingRaw = await readFile(projFile, 'utf8');
+      const nextProject = JSON.parse(existingRaw);
+      nextProject.project = nextProject.project && typeof nextProject.project === 'object' ? nextProject.project : { id };
+      if (typeof body.name === 'string') {
+        const trimmed = body.name.trim().slice(0, 160);
+        if (!trimmed) throw new HttpError(400, 'Project name cannot be empty.');
+        nextProject.project.name = trimmed;
+      }
+      if (typeof body.objective === 'string') nextProject.project.objective = body.objective.trim().slice(0, 1000);
+      if (body.width !== undefined || body.height !== undefined) {
+        const w = body.width !== undefined ? Number(body.width) : Number(nextProject.project.canvas?.width || 1920);
+        const h = body.height !== undefined ? Number(body.height) : Number(nextProject.project.canvas?.height || 1080);
+        if (!Number.isInteger(w) || w < 240 || w > 7680 || !Number.isInteger(h) || h < 240 || h > 7680) {
+          throw new HttpError(400, 'Canvas dimensions must be integers between 240 and 7680.');
+        }
+        nextProject.project.canvas = { ...(nextProject.project.canvas || {}), width: w, height: h };
+      }
+      if (body.fps !== undefined) {
+        const fps = Number(body.fps);
+        const rate = [[23.976, 24000, 1001], [29.97, 30000, 1001], [59.94, 60000, 1001]].find(([d]) => Math.abs(fps - d) < 0.01);
+        if (rate) nextProject.project.frameRate = { numerator: rate[1], denominator: rate[2] };
+        else if ([24, 25, 30, 50, 60].includes(fps)) nextProject.project.frameRate = { numerator: fps, denominator: 1 };
+        else throw new HttpError(400, 'fps must be one of 23.976, 24, 25, 29.97, 30, 50, 59.94, or 60.');
+      }
+      if (body.totalDurationFrames !== undefined) {
+        const frames = Number(body.totalDurationFrames);
+        if (!Number.isInteger(frames) || frames < 1 || frames > 216000) throw new HttpError(400, 'totalDurationFrames must be between 1 and 216000.');
+        nextProject.project.totalDurationFrames = frames;
+      }
+      if (body.brandColors && typeof body.brandColors === 'object') {
+        const cleanColors = sanitizeBrandColors(body.brandColors);
+        if (cleanColors) nextProject.brand = { ...(nextProject.brand || {}), colors: { ...(nextProject.brand?.colors || {}), ...cleanColors } };
+      }
+      nextProject.project.revision = (Number.isInteger(nextProject.project.revision) ? nextProject.project.revision : 0) + 1;
+      const validation = validateProject(nextProject);
+      if (!validation.valid) return send(res, 422, { saved: false, validation });
+      await writeFileAtomic(projFile + '.bak', existingRaw, 'utf8');
+      await writeFileAtomic(projFile, JSON.stringify(nextProject, null, 2) + '\n', 'utf8');
+      return send(res, 200, { saved: true, id, revision: nextProject.project.revision, project: nextProject, validation });
+    }
+    if (projMatch && req.method === 'DELETE') {
+      const id = projMatch[1];
+      const sessions = await listSessions(sessOpts).catch(() => []);
+      if (sessions.some(s => s.projectId === id && activeTurnControllers.has(s.id))) {
+        return send(res, 409, { error: 'Cannot delete project while an agent turn is running for it.' });
+      }
+      const projDir = await resolveProjectRoot(id);
+      const realRoot = await realpath(PROJECTS_ROOT);
+      const realTarget = await realpath(projDir);
+      const rel = path.relative(realRoot, realTarget);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new HttpError(400, 'Resolved project path escaped projects directory.');
+      await rm(realTarget, { recursive: true, force: true });
+      return send(res, 200, { ok: true, id, deleted: true });
+    }
+    const dupMatch = /^\/api\/projects\/([a-zA-Z0-9_-]{1,80})\/duplicate$/.exec(pathname);
+    if (dupMatch && req.method === 'POST') {
+      const srcId = dupMatch[1];
+      const body = await readJson(req).catch(() => ({}));
+      const newId = String(body.newId || (srcId + '-copy')).trim();
+      if (!PROJECT_ID_PATTERN.test(newId)) throw new HttpError(400, 'newId must match /^[a-zA-Z0-9_-]{1,80}$/.');
+      const src = await loadContainedProject(srcId);
+      const destDir = path.join(PROJECTS_ROOT, newId);
+      const rel = path.relative(PROJECTS_ROOT, path.resolve(destDir));
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new HttpError(400, 'Project path escaped projects directory.');
+      const exists = await access(path.join(destDir, 'project.json')).then(() => true, () => false);
+      if (exists) return send(res, 409, { error: 'Project "' + newId + '" already exists.' });
+      const clone = structuredClone(src);
+      clone.project = { ...(clone.project || {}), id: newId, name: String(body.name || ((clone.project?.name || srcId) + ' (Copy)')).trim().slice(0, 160), revision: 1 };
+      clone.qa = { defects: [], repairHistory: [], approvals: [] };
+      const validation = validateProject(clone);
+      await mkdir(destDir, { recursive: true });
+      await writeFileAtomic(path.join(destDir, 'project.json'), JSON.stringify(clone, null, 2) + '\n', 'utf8');
+      return send(res, 201, { id: newId, project: clone, validation });
+    }
 
     const artMatch = /^\/api\/projects\/([a-zA-Z0-9_-]{1,80})\/artifacts$/.exec(pathname);
     if (artMatch && req.method === 'GET') {
@@ -832,8 +917,60 @@ const server = createServer(async (req, res) => {
           { id: 'motion-studio', command: 'node', args: [path.join(REPO_ROOT, 'servers/mcp-server/src/index.mjs')] },
           { id: 'effectcraft-motion-studio', command: 'node', args: [path.join(REPO_ROOT, 'packages/effectcraft-mcp-server/src/index.mjs')] },
           { id: 'filmcraft-motion-studio', command: 'node', args: [path.join(REPO_ROOT, 'packages/filmcraft-mcp-server/src/index.mjs')] }
-        ]
+        ],
+        mcpClients: buildClientMcpConfigs({ repoRoot: REPO_ROOT, projectsRoot: PROJECTS_ROOT }).clients
       });
+    }
+
+    // ---- Skills CRUD (skills/<id>/SKILL.md) ----
+    if (req.method === 'GET' && pathname === '/api/skills') {
+      return send(res, 200, { skills: await listSkills({ skillsRoot: SKILLS_ROOT }) });
+    }
+    if (req.method === 'POST' && pathname === '/api/skills') {
+      const body = await readJson(req);
+      const created = await createSkill(body, { skillsRoot: SKILLS_ROOT });
+      return send(res, 201, { skill: created, skills: await listSkills({ skillsRoot: SKILLS_ROOT }) });
+    }
+    const skillMatch = /^\/api\/skills\/([a-z0-9][a-z0-9-]{1,63})$/.exec(pathname);
+    if (skillMatch && req.method === 'GET') {
+      return send(res, 200, { skill: await getSkill(skillMatch[1], { skillsRoot: SKILLS_ROOT }) });
+    }
+    if (skillMatch && req.method === 'PUT') {
+      const body = await readJson(req);
+      const updated = await updateSkill(skillMatch[1], body, { skillsRoot: SKILLS_ROOT });
+      return send(res, 200, { skill: updated, skills: await listSkills({ skillsRoot: SKILLS_ROOT }) });
+    }
+    if (skillMatch && req.method === 'DELETE') {
+      await deleteSkill(skillMatch[1], { skillsRoot: SKILLS_ROOT });
+      return send(res, 200, { ok: true, id: skillMatch[1], skills: await listSkills({ skillsRoot: SKILLS_ROOT }) });
+    }
+
+    // ---- MCP Hub (EffectCraft, FilmCraft, and external agent/engine servers) ----
+    const mcpOpts = { ...(configDir ? { configDir } : {}), repoRoot: REPO_ROOT, projectsRoot: PROJECTS_ROOT, env: process.env, secretStore };
+    if (req.method === 'GET' && pathname === '/api/mcp/client-configs') {
+      return send(res, 200, buildClientMcpConfigs({ repoRoot: REPO_ROOT, projectsRoot: PROJECTS_ROOT }));
+    }
+    if (req.method === 'GET' && pathname === '/api/mcp/servers') {
+      return send(res, 200, await listMcpServers(mcpOpts));
+    }
+    if (req.method === 'POST' && pathname === '/api/mcp/servers') {
+      const body = await readJson(req);
+      const saved = await saveMcpServer(body, mcpOpts);
+      return send(res, 201, { server: saved, ...(await listMcpServers(mcpOpts)) });
+    }
+    const mcpMatch = /^\/api\/mcp\/servers\/([a-z0-9][a-z0-9_-]{1,39})$/.exec(pathname);
+    if (mcpMatch && req.method === 'PUT') {
+      const body = await readJson(req);
+      const saved = await saveMcpServer({ ...body, id: mcpMatch[1] }, mcpOpts);
+      return send(res, 200, { server: saved, ...(await listMcpServers(mcpOpts)) });
+    }
+    if (mcpMatch && req.method === 'DELETE') {
+      await deleteMcpServer(mcpMatch[1], mcpOpts);
+      return send(res, 200, { ok: true, id: mcpMatch[1], ...(await listMcpServers(mcpOpts)) });
+    }
+    const mcpTestMatch = /^\/api\/mcp\/servers\/([a-z0-9][a-z0-9_-]{1,39})\/test$/.exec(pathname);
+    if (mcpTestMatch && req.method === 'POST') {
+      return send(res, 200, await probeMcpServer(mcpTestMatch[1], mcpOpts));
     }
     if (req.method === 'POST' && pathname === '/api/models') {
       const body = await readJson(req);
@@ -1017,6 +1154,8 @@ const server = createServer(async (req, res) => {
         const configuredSlots = cachedConfiguredSlots.slots;
         const tools = createMotionStudioTools({
           projectsRoot: PROJECTS_ROOT,
+          skillsRoot: SKILLS_ROOT,
+          repoRoot: REPO_ROOT,
           configDir,
           modelsDir,
           env: process.env,
