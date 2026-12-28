@@ -113,7 +113,7 @@ function normalizeServerInput(raw, existing = null) {
     }
     if (args.length > 32) throw new Error('args cannot exceed 32 entries.');
   } else {
-    url = validateProviderUrl(String(raw?.url ?? existing?.url ?? '').trim(), 'MCP server URL');
+    url = validateProviderUrl(String(raw?.url ?? existing?.url ?? '').trim(), { label: 'MCP server URL' });
     if (!url) throw new Error('http MCP server requires a valid HTTPS (or loopback HTTP) URL.');
   }
 
@@ -224,7 +224,7 @@ async function withMcpClient(server, { configDir, env = process.env, secretStore
       stderr: 'pipe'
     });
   } else {
-    const url = validateProviderUrl(server.url, 'MCP server URL');
+    const url = validateProviderUrl(server.url, { label: 'MCP server URL' });
     const tok = await store.getSecret(tokenSecretName(server.id)).catch(() => null);
     transport = new StreamableHTTPClientTransport(new URL(url), tok ? {
       requestInit: { headers: { Authorization: 'Bearer ' + tok } }
@@ -275,45 +275,48 @@ export async function callMcpServerTool(id, toolName, args = {}, opts = {}) {
   });
 }
 
-export function buildClientMcpConfigs({ repoRoot, projectsRoot }) {
-  const mainEntry = path.join(repoRoot, 'servers/mcp-server/src/index.mjs');
-  const effectEntry = path.join(repoRoot, 'packages/effectcraft-mcp-server/src/index.mjs');
-  const filmEntry = path.join(repoRoot, 'packages/filmcraft-mcp-server/src/index.mjs');
-  const env = projectsRoot ? { MOTION_STUDIO_PROJECTS_DIR: projectsRoot } : {};
-  const servers = {
-    'motion-studio': { command: 'node', args: [mainEntry], ...(Object.keys(env).length ? { env } : {}) },
-    'effectcraft-motion-studio': { command: 'node', args: [effectEntry], ...(Object.keys(env).length ? { env } : {}) },
-    'filmcraft-motion-studio': { command: 'node', args: [filmEntry], ...(Object.keys(env).length ? { env } : {}) }
-  };
+export function buildClientMcpConfigs({ baseUrl = 'http://127.0.0.1:47831', authEnvVar = 'MOTION_STUDIO_MCP_TOKEN' } = {}) {
+  const normalizedBase = validateProviderUrl(String(baseUrl || '').trim(), { label: 'MCP base URL' });
+  const endpoint = normalizedBase.endsWith('/mcp') ? normalizedBase : normalizedBase + '/mcp';
+  const envVar = /^[A-Z][A-Z0-9_]{1,63}$/.test(String(authEnvVar || '')) ? String(authEnvVar) : 'MOTION_STUDIO_MCP_TOKEN';
   const escapeToml = s => String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const codexToml = Object.entries(servers).map(([id, cfg]) => {
-    const lines = [
-      `[mcp_servers."${id}"]`,
-      `command = "${escapeToml(cfg.command)}"`,
-      `args = [${cfg.args.map(a => `"${escapeToml(a)}"`).join(', ')}]`
-    ];
-    if (cfg.env?.MOTION_STUDIO_PROJECTS_DIR) {
-      lines.push(`[mcp_servers."${id}".env]`, `MOTION_STUDIO_PROJECTS_DIR = "${escapeToml(cfg.env.MOTION_STUDIO_PROJECTS_DIR)}"`);
-    }
-    return lines.join('\n');
-  }).join('\n\n');
+  const httpConfig = {
+    type: 'http',
+    url: endpoint,
+    headers: { Authorization: `Bearer \${${envVar}}` }
+  };
+  const cursorConfig = {
+    url: endpoint,
+    headers: { Authorization: `Bearer \${${envVar}}` }
+  };
+  const claudeJson = JSON.stringify({ mcpServers: { 'motion-studio': httpConfig } }, null, 2);
+  const cursorJson = JSON.stringify({ mcpServers: { 'motion-studio': cursorConfig } }, null, 2);
+  const codexToml = [
+    '[mcp_servers."motion-studio"]',
+    `url = "${escapeToml(endpoint)}"`,
+    `bearer_token_env_var = "${escapeToml(envVar)}"`
+  ].join('\n');
   const opencodeJson = JSON.stringify({
-    mcp: Object.fromEntries(Object.entries(servers).map(([id, cfg]) => [id, {
-      type: 'local',
-      command: [cfg.command, ...cfg.args],
-      ...(cfg.env ? { environment: cfg.env } : {}),
-      enabled: true
-    }]))
+    mcp: {
+      'motion-studio': {
+        type: 'remote',
+        url: endpoint,
+        headers: { Authorization: `Bearer {env:${envVar}}` },
+        enabled: true
+      }
+    }
   }, null, 2);
-  const genericJson = JSON.stringify({ mcpServers: servers }, null, 2);
   return {
-    servers: Object.entries(servers).map(([id, cfg]) => ({ id, ...cfg })),
+    transport: 'http',
+    endpoint,
+    authEnvVar: envVar,
+    servers: [{ id: 'motion-studio', transport: 'http', url: endpoint, authEnvVar: envVar }],
     clients: {
-      claude: genericJson,
-      cursor: genericJson,
+      claude: claudeJson,
+      cursor: cursorJson,
       codex: codexToml,
       opencode: opencodeJson,
-      generic: genericJson
+      generic: claudeJson
     }
   };
 }

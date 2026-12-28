@@ -6,11 +6,21 @@ import { access, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { validateProject, routeScenes, runProjectQA } from '../../../packages/core/src/index.mjs';
 import { createSecretStore } from '../../../packages/orchestrator/src/secret-store.mjs';
-import { deleteProviderSecret, getProviderSummary, resolveProviderSlotRuntime, saveProviderSettings } from '../../../packages/orchestrator/src/provider-config.mjs';
+import {
+  activateProviderEntry,
+  deleteProviderEntry,
+  deleteProviderSecret,
+  getProviderSummary,
+  resolveProviderSlotRuntime,
+  saveProviderEntry,
+  saveProviderSettings
+} from '../../../packages/orchestrator/src/provider-config.mjs';
 import { addCustomModel, downloadModel, listModels, removeModel } from '../../../packages/orchestrator/src/model-catalog.mjs';
 import { buildClientMcpConfigs, deleteMcpServer, listMcpServers, probeMcpServer, saveMcpServer } from '../../../packages/orchestrator/src/mcp-hub.mjs';
+import { createMotionStudioMcpServer } from '../../../servers/mcp-server/src/register-tools.mjs';
 import {
   SLASH_COMMANDS,
   compactSessionMessages,
@@ -47,6 +57,13 @@ const modelsDir = process.env.MOTION_STUDIO_MODELS_DIR || undefined;
 const sessionsDir = process.env.MOTION_STUDIO_SESSIONS_DIR || undefined;
 const secretStore = createSecretStore(configDir ? { vaultDir: configDir } : undefined);
 const token = process.env.MOTION_STUDIO_TOKEN || await secretStore.getSecret('MOTION_STUDIO_TOKEN');
+const MCP_TOKEN_SECRET = 'MCP_ACCESS_TOKEN';
+let mcpAccessToken = await secretStore.getSecret(MCP_TOKEN_SECRET).catch(() => null);
+let mcpTokenPersisted = typeof mcpAccessToken === 'string' && Buffer.byteLength(mcpAccessToken) >= 32;
+if (!mcpTokenPersisted) {
+  mcpAccessToken = randomBytes(32).toString('hex');
+  mcpTokenPersisted = await secretStore.setSecret(MCP_TOKEN_SECRET, mcpAccessToken).then(() => true, () => false);
+}
 const mediaCookieName = 'ms_media_sess';
 const mediaCookieSecret = randomBytes(32).toString('hex');
 const maxBody = 2 * 1024 * 1024;
@@ -180,6 +197,14 @@ function safeEqualStr(a, b) {
 function authorized(header) {
   if (typeof header !== 'string' || !header.startsWith('Bearer ')) return false;
   return safeEqualStr(header.slice(7), token);
+}
+
+// External agents holding MCP_ACCESS_TOKEN can ONLY call /mcp (never /api/* admin or secret routes).
+function mcpAuthorized(header) {
+  if (typeof header !== 'string' || !header.startsWith('Bearer ')) return false;
+  const presented = header.slice(7);
+  if (safeEqualStr(presented, token)) return true;
+  return typeof mcpAccessToken === 'string' && mcpAccessToken.length >= 32 && safeEqualStr(presented, mcpAccessToken);
 }
 
 function parseCookies(header) {
@@ -610,12 +635,46 @@ const server = createServer(async (req, res) => {
     catch (err) { return send(res, 400, { error: err.message }); }
   }
 
+  // ---- Stateless Streamable HTTP MCP Endpoint (accepts scoped MCP_ACCESS_TOKEN or admin token) ----
+  if (pathname === '/mcp') {
+    if (!mcpAuthorized(req.headers.authorization)) return send(res, 401, { error: 'Unauthorized' });
+    if (req.method !== 'POST') {
+      return send(res, 405, {
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Method not allowed in stateless HTTP MCP mode.' },
+        id: null
+      }, { allow: 'POST' });
+    }
+    try {
+      const body = await readJson(req);
+      const mcpServer = createMotionStudioMcpServer({
+        projectsRoot: PROJECTS_ROOT,
+        skillsRoot: SKILLS_ROOT,
+        configDir,
+        repoRoot: REPO_ROOT
+      });
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      const cleanup = () => {
+        transport.close().catch(() => {});
+        mcpServer.close().catch(() => {});
+      };
+      res.once('close', cleanup);
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, body);
+      return;
+    } catch (error) {
+      if (res.headersSent) { if (!res.writableEnded) res.end(); return; }
+      return send(res, errorStatus(error), { error: error?.message || 'MCP request failed.' });
+    }
+  }
+
   if (!authorized(req.headers.authorization)) return send(res, 401, { error: 'Unauthorized' });
 
   try {
     const modelOpts = { ...(configDir ? { configDir } : {}), ...(modelsDir ? { modelsDir } : {}) };
     const sessOpts = sessionsDir ? { sessionsDir } : {};
     const providerOpts = { ...(configDir ? { configDir } : {}), env: process.env, secretStore };
+    const runtimeBaseUrl = 'http://' + host + ':' + actualPort;
 
     if (req.method === 'POST' && pathname === '/api/auth/media-cookie') {
       return send(res, 200, { ok: true }, {
@@ -839,10 +898,8 @@ const server = createServer(async (req, res) => {
       invalidateConfiguredSlots();
       return send(res, 200, saved);
     }
-    const testMatch = /^\/api\/providers\/([a-z0-9-]+)\/test$/.exec(pathname);
-    if (req.method === 'POST' && testMatch) {
-      const slotId = testMatch[1];
-      const cfg = await resolveProviderSlotRuntime(slotId, providerOpts);
+    const runProviderSlotTest = async (slotId, entryId = null) => {
+      const cfg = await resolveProviderSlotRuntime(slotId, entryId ? { ...providerOpts, entryId } : providerOpts);
       if (slotId === 'llm') {
         const resModels = await listProviderModels({
           provider: cfg.provider,
@@ -851,17 +908,24 @@ const server = createServer(async (req, res) => {
           apiKey: cfg.apiKey,
           authToken: cfg.authToken
         });
-        return send(res, 200, { ok: true, slot: slotId, provider: cfg.provider, modelCount: resModels.models.length, endpoint: resModels.endpoint });
+        return { ok: true, slot: slotId, entryId: cfg.entryId, label: cfg.label, provider: cfg.provider, modelCount: resModels.models.length, endpoint: resModels.endpoint };
       }
-      return send(res, 200, {
+      return {
         ok: true,
         slot: slotId,
+        entryId: cfg.entryId,
+        label: cfg.label,
         provider: cfg.provider,
         enabled: cfg.enabled,
         baseUrl: cfg.baseUrl || null,
         hasCredentials: Boolean(cfg.apiKey || cfg.authToken),
         note: 'Config validated without incurring provider spend.'
-      });
+      };
+    };
+
+    const testMatch = /^\/api\/providers\/([a-z0-9-]+)\/test$/.exec(pathname);
+    if (req.method === 'POST' && testMatch) {
+      return send(res, 200, await runProviderSlotTest(testMatch[1]));
     }
     const deleteMatch = /^\/api\/providers\/([a-z0-9-]+)\/secret$/.exec(pathname);
     if (req.method === 'DELETE' && deleteMatch) {
@@ -869,6 +933,120 @@ const server = createServer(async (req, res) => {
       const deleted = await deleteProviderSecret(deleteMatch[1], kind, providerOpts);
       invalidateConfiguredSlots();
       return send(res, 200, deleted);
+    }
+
+    // ---- Multi-provider profiles per slot ----
+    const discoverModelsForSlot = async (slotId, input = {}) => {
+      const entryId = typeof input.entryId === 'string' && input.entryId.trim() ? input.entryId.trim().toLowerCase() : null;
+      let savedCfg = null;
+      try {
+        savedCfg = await resolveProviderSlotRuntime(slotId, entryId ? { ...providerOpts, entryId } : providerOpts);
+      } catch (err) {
+        if (!input.baseUrl) throw err;
+      }
+      const provider = typeof input.provider === 'string' && input.provider.trim()
+        ? input.provider.trim()
+        : (savedCfg?.provider || 'custom');
+      const requestedBase = typeof input.baseUrl === 'string' && input.baseUrl.trim()
+        ? input.baseUrl.trim()
+        : (savedCfg?.baseUrl || '');
+      const normalizedReqBase = requestedBase.replace(/\/+$/, '');
+      const normalizedSavedBase = String(savedCfg?.baseUrl || '').replace(/\/+$/, '');
+      // Never forward a stored vault secret to a different typed baseUrl or provider!
+      const canReuseVault = Boolean(savedCfg) && normalizedReqBase === normalizedSavedBase && provider === savedCfg.provider;
+      const typedKey = typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim() : '';
+      const typedTok = typeof input.authToken === 'string' && input.authToken.trim() ? input.authToken.trim() : '';
+      const apiKey = typedKey || (canReuseVault ? savedCfg.apiKey : '');
+      const authToken = typedTok || (canReuseVault ? savedCfg.authToken : '');
+      const authMode = typeof input.authMode === 'string' && input.authMode.trim()
+        ? input.authMode.trim().toLowerCase()
+        : (savedCfg?.authMode || 'auto');
+      const modality = slotId === 'image-gen' ? 'image' : (slotId === 'video-gen' ? 'video' : null);
+
+      try {
+        const resModels = await listProviderModels({
+          provider, baseUrl: requestedBase, authMode, apiKey, authToken, modality, timeoutMs: 10_000
+        });
+        return {
+          ok: true,
+          slot: slotId,
+          entryId: savedCfg?.entryId || entryId || null,
+          provider,
+          endpoint: resModels.endpoint || null,
+          models: resModels.models,
+          totalAvailable: resModels.totalAvailable ?? resModels.models.length,
+          ...(resModels.note ? { warning: resModels.note } : {})
+        };
+      } catch (err) {
+        if ([404, 405, 501].includes(err?.httpStatus) || /Unexpected token|not valid JSON/i.test(String(err?.message || ''))) {
+          return {
+            ok: false,
+            slot: slotId,
+            entryId: savedCfg?.entryId || entryId || null,
+            provider,
+            endpoint: err?.endpoint || null,
+            models: [],
+            warning: `Provider "${provider}" does not expose a standard /models endpoint. Enter a model ID manually.`
+          };
+        }
+        return {
+          ok: false,
+          slot: slotId,
+          entryId: savedCfg?.entryId || entryId || null,
+          provider,
+          endpoint: err?.endpoint || null,
+          models: [],
+          warning: err?.message || 'Could not fetch models from provider.'
+        };
+      }
+    };
+
+    const slotModelsMatch = /^\/api\/providers\/([a-z0-9-]+)\/models$/.exec(pathname);
+    if (slotModelsMatch && req.method === 'POST') {
+      const body = await readJson(req).catch(() => ({}));
+      return send(res, 200, await discoverModelsForSlot(slotModelsMatch[1], body));
+    }
+    const entryModelsMatch = /^\/api\/providers\/([a-z0-9-]+)\/entries\/([a-z0-9][a-z0-9_-]{0,39})\/models$/.exec(pathname);
+    if (entryModelsMatch && req.method === 'GET') {
+      return send(res, 200, await discoverModelsForSlot(entryModelsMatch[1], { entryId: entryModelsMatch[2] }));
+    }
+
+    const entriesRootMatch = /^\/api\/providers\/([a-z0-9-]+)\/entries$/.exec(pathname);
+    if (entriesRootMatch && req.method === 'POST') {
+      const body = await readJson(req);
+      const saved = await saveProviderEntry(entriesRootMatch[1], body, providerOpts);
+      invalidateConfiguredSlots();
+      return send(res, 201, saved);
+    }
+    const entryMatch = /^\/api\/providers\/([a-z0-9-]+)\/entries\/([a-z0-9][a-z0-9_-]{0,39})$/.exec(pathname);
+    if (entryMatch && req.method === 'PUT') {
+      const body = await readJson(req);
+      const saved = await saveProviderEntry(entryMatch[1], { ...body, id: entryMatch[2] }, providerOpts);
+      invalidateConfiguredSlots();
+      return send(res, 200, saved);
+    }
+    if (entryMatch && req.method === 'DELETE') {
+      const saved = await deleteProviderEntry(entryMatch[1], entryMatch[2], providerOpts);
+      invalidateConfiguredSlots();
+      return send(res, 200, saved);
+    }
+    const entryActionMatch = /^\/api\/providers\/([a-z0-9-]+)\/entries\/([a-z0-9][a-z0-9_-]{0,39})\/(activate|test|secret)$/.exec(pathname);
+    if (entryActionMatch) {
+      const [, slotId, entryId, action] = entryActionMatch;
+      if (action === 'activate' && req.method === 'POST') {
+        const saved = await activateProviderEntry(slotId, entryId, providerOpts);
+        invalidateConfiguredSlots();
+        return send(res, 200, saved);
+      }
+      if (action === 'test' && req.method === 'POST') {
+        return send(res, 200, await runProviderSlotTest(slotId, entryId));
+      }
+      if (action === 'secret' && req.method === 'DELETE') {
+        const kind = parsedUrl.searchParams.get('kind') || 'all';
+        const saved = await deleteProviderSecret(slotId, kind, { ...providerOpts, entryId });
+        invalidateConfiguredSlots();
+        return send(res, 200, saved);
+      }
     }
 
     if (req.method === 'GET' && pathname === '/api/models') {
@@ -913,12 +1091,11 @@ const server = createServer(async (req, res) => {
           blenderThreads: 2,
           fixedArgvZeroShell: true
         },
-        mcpServers: [
-          { id: 'motion-studio', command: 'node', args: [path.join(REPO_ROOT, 'servers/mcp-server/src/index.mjs')] },
-          { id: 'effectcraft-motion-studio', command: 'node', args: [path.join(REPO_ROOT, 'packages/effectcraft-mcp-server/src/index.mjs')] },
-          { id: 'filmcraft-motion-studio', command: 'node', args: [path.join(REPO_ROOT, 'packages/filmcraft-mcp-server/src/index.mjs')] }
-        ],
-        mcpClients: buildClientMcpConfigs({ repoRoot: REPO_ROOT, projectsRoot: PROJECTS_ROOT }).clients
+        mcpEndpoint: runtimeBaseUrl + '/mcp',
+        mcpAuthEnvVar: 'MOTION_STUDIO_MCP_TOKEN',
+        mcpTokenPersisted,
+        mcpServers: [{ id: 'motion-studio', transport: 'http', url: runtimeBaseUrl + '/mcp', authEnvVar: 'MOTION_STUDIO_MCP_TOKEN' }],
+        mcpClients: buildClientMcpConfigs({ baseUrl: runtimeBaseUrl, authEnvVar: 'MOTION_STUDIO_MCP_TOKEN' }).clients
       });
     }
 
@@ -948,7 +1125,18 @@ const server = createServer(async (req, res) => {
     // ---- MCP Hub (EffectCraft, FilmCraft, and external agent/engine servers) ----
     const mcpOpts = { ...(configDir ? { configDir } : {}), repoRoot: REPO_ROOT, projectsRoot: PROJECTS_ROOT, env: process.env, secretStore };
     if (req.method === 'GET' && pathname === '/api/mcp/client-configs') {
-      return send(res, 200, buildClientMcpConfigs({ repoRoot: REPO_ROOT, projectsRoot: PROJECTS_ROOT }));
+      return send(res, 200, buildClientMcpConfigs({ baseUrl: runtimeBaseUrl, authEnvVar: 'MOTION_STUDIO_MCP_TOKEN' }));
+    }
+    if (req.method === 'POST' && pathname === '/api/mcp/token/reveal') {
+      // Strictly requires desktop/admin MOTION_STUDIO_TOKEN (never accessible via MCP_ACCESS_TOKEN).
+      return send(res, 200, { token: mcpAccessToken, envVar: 'MOTION_STUDIO_MCP_TOKEN', persisted: mcpTokenPersisted, secretBackend: secretStore.backend || 'file' });
+    }
+    if (req.method === 'POST' && pathname === '/api/mcp/token/rotate') {
+      const next = randomBytes(32).toString('hex');
+      const saved = await secretStore.setSecret(MCP_TOKEN_SECRET, next).then(() => true, () => false);
+      mcpAccessToken = next;
+      mcpTokenPersisted = saved;
+      return send(res, 200, { ok: true, hasToken: true, persisted: mcpTokenPersisted, envVar: 'MOTION_STUDIO_MCP_TOKEN', secretBackend: secretStore.backend || 'file' });
     }
     if (req.method === 'GET' && pathname === '/api/mcp/servers') {
       return send(res, 200, await listMcpServers(mcpOpts));
@@ -1253,6 +1441,18 @@ const server = createServer(async (req, res) => {
     }
     return send(res, errorStatus(error), { error: error?.message || 'Internal error' });
   }
+});
+
+let fallbackTried = false;
+const allowPortFallback = process.env.MOTION_STUDIO_PORT_FALLBACK === '1' && requestedPort !== 0;
+server.on('error', err => {
+  if (err?.code === 'EADDRINUSE' && allowPortFallback && !fallbackTried) {
+    fallbackTried = true;
+    server.listen(0, host);
+    return;
+  }
+  console.error(err?.message || err);
+  process.exit(1);
 });
 
 server.listen(requestedPort, host, () => {
