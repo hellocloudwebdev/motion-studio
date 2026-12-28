@@ -1,4 +1,5 @@
-import { mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { calculateTypeScale, routeScenes, runProjectQA, validateProject } from '../../core/src/index.mjs';
 import { analyzeReferenceVideo } from '../../creative-pipeline/src/reference-analyzer.mjs';
@@ -45,6 +46,18 @@ async function readContainedProject(projectsRoot, projectId) {
   const rel = path.relative(realRoot, realFile);
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('Resolved project escaped projects directory.');
   return { ...info, project: JSON.parse(await readFile(realFile, 'utf8')) };
+}
+
+// Writes via a sibling temp file + rename so an interrupted save can never truncate project.json.
+async function writeFileAtomic(target, content, options = {}) {
+  const tmp = target + '.tmp-' + process.pid + '-' + randomBytes(6).toString('hex');
+  try {
+    await writeFile(tmp, content, { encoding: 'utf8', flag: 'wx', ...options });
+    await rename(tmp, target);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 export function createMotionStudioTools({
@@ -193,15 +206,48 @@ export function createMotionStudioTools({
     {
       name: 'save_project',
       risk: 'write',
-      description: 'Validate and save a Canonical Video IR project.json inside projects/<projectId>/.',
-      parameters: { type: 'object', required: ['projectId', 'project'], properties: { projectId: { type: 'string' }, project: { type: 'object' } } },
-      execute: async ({ projectId, project }) => {
-        const validation = validateProject(project);
-        if (!validation.valid) return { saved: false, validation };
+      description: 'Validate and atomically save a Canonical Video IR project.json inside projects/<projectId>/ (bumps project.revision; optional expectedRevision enables compare-and-swap).',
+      parameters: {
+        type: 'object', required: ['projectId', 'project'],
+        properties: { projectId: { type: 'string' }, project: { type: 'object' }, expectedRevision: { type: 'integer', minimum: 0 } }
+      },
+      execute: async ({ projectId, project, expectedRevision = null } = {}) => {
+        if (!project || typeof project !== 'object' || Array.isArray(project)) {
+          return { saved: false, projectId, error: 'A Canonical Video IR project object is required.' };
+        }
+        if (expectedRevision !== null && (!Number.isInteger(expectedRevision) || expectedRevision < 0)) {
+          return { saved: false, projectId, error: 'expectedRevision must be a non-negative integer.' };
+        }
         const info = safeProject(projectsRoot, projectId);
+        let existingRevision = null;
+        try {
+          const parsed = JSON.parse(await readFile(info.projectFile, 'utf8'));
+          if (Number.isInteger(parsed?.project?.revision)) existingRevision = parsed.project.revision;
+        } catch {
+          // Missing (new project) or corrupt on-disk project: only explicitly persisted revisions count.
+        }
+        if (expectedRevision !== null && (existingRevision ?? 0) !== expectedRevision) {
+          return {
+            saved: false, projectId, conflict: true,
+            error: 'Revision conflict: project.json changed on disk since it was read.',
+            currentRevision: existingRevision, expectedRevision
+          };
+        }
+        const next = structuredClone(project);
+        next.project = next.project && typeof next.project === 'object' && !Array.isArray(next.project) ? next.project : {};
+        if (next.project.id !== undefined && next.project.id !== projectId) {
+          return { saved: false, projectId, error: 'project.project.id must match projectId "' + projectId + '".' };
+        }
+        const incomingRevision = Number.isInteger(next.project.revision) ? next.project.revision : null;
+        const nextRevision = existingRevision !== null
+          ? Math.max(existingRevision, incomingRevision ?? 0) + 1
+          : Math.max(1, incomingRevision ?? 1);
+        next.project.revision = nextRevision;
+        const validation = validateProject(next);
+        if (!validation.valid) return { saved: false, validation, currentRevision: existingRevision };
         await mkdir(info.root, { recursive: true });
-        await writeFile(info.projectFile, JSON.stringify(project, null, 2) + '\n', 'utf8');
-        return { saved: true, projectId, projectFile: info.projectFile, validation };
+        await writeFileAtomic(info.projectFile, JSON.stringify(next, null, 2) + '\n');
+        return { saved: true, projectId, projectFile: info.projectFile, revision: nextRevision, validation };
       }
     },
     {
@@ -267,7 +313,7 @@ export function createMotionStudioTools({
           env,
           secretStore: store
         });
-        await writeFile(projectFile, JSON.stringify(generated.project, null, 2) + '\n', 'utf8');
+        await writeFileAtomic(projectFile, JSON.stringify(generated.project, null, 2) + '\n');
         const { project: _ignored, ...summary } = generated;
         return { ...summary, projectFile };
       }

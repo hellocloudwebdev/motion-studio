@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import os from 'node:os';
@@ -57,7 +57,7 @@ test('local runtime binds to loopback (including ephemeral port 0) and authentic
     assert.equal(accepted.status, 200);
     assert.equal((await accepted.json()).valid, false);
     const tooLarge = await fetch(origin + '/api/validate', { method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify({ project: 'x'.repeat(2 * 1024 * 1024 + 1) }) });
-    assert.equal(tooLarge.status, 400);
+    assert.equal(tooLarge.status, 413);
   } finally {
     child.kill();
     await once(child, 'exit').catch(() => {});
@@ -73,6 +73,7 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
 
   let mockCalls = 0;
   let leakedHeader = null;
+  let slowAborts = 0;
   const mockLlm = createHttpServer(async (req, res) => {
     let raw = '';
     for await (const chunk of req) raw += chunk;
@@ -85,6 +86,38 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
       return res.end(JSON.stringify({ data: [{ id: 'mock-director-1' }] }));
     }
     const msgs = body.messages || [];
+    const lastUser = [...msgs].reverse().find(m => m.role === 'user')?.content || '';
+    if (/slow-test/.test(lastUser)) {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.flushHeaders?.();
+      let ticks = 0;
+      let timer = null;
+      const stop = () => { if (timer) { clearInterval(timer); timer = null; } };
+      res.on('close', () => {
+        if (!res.writableEnded) slowAborts += 1;
+        stop();
+      });
+      const emitChunk = payload => { if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`); };
+      emitChunk({ choices: [{ delta: { content: 'Working on it. ' }, finish_reason: null }] });
+      timer = setInterval(() => {
+        ticks += 1;
+        if (ticks > 60) {
+          emitChunk({ choices: [{ delta: { content: 'Done.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 4 } });
+          if (!res.destroyed && !res.writableEnded) { res.write('data: [DONE]\n\n'); res.end(); }
+          stop();
+          return;
+        }
+        emitChunk({ choices: [{ delta: { content: 'tick ' + ticks + ' ' }, finish_reason: null }] });
+      }, 100);
+      return;
+    }
+    if (/fail-test/.test(lastUser)) {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.flushHeaders?.();
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Partial answer before the failure.' }, finish_reason: null }] })}\n\n`);
+      setTimeout(() => { if (!res.destroyed) res.destroy(); }, 120);
+      return;
+    }
     const hasToolReply = msgs.some(m => m.role === 'tool');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     if (!hasToolReply) {
@@ -233,6 +266,238 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
 
     const forked = await fetch(origin + '/api/chat/sessions/' + sid + '/fork', { method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: '{}' });
     assert.equal(forked.status, 201);
+
+    // ---- P0 regression: project PUT concurrency, validation, and atomic backup ----
+    const auth = { authorization: 'Bearer ' + token };
+    const authJson = { ...auth, 'content-type': 'application/json' };
+    const putProject = (id, payload) => fetch(origin + '/api/projects/' + id, { method: 'PUT', headers: authJson, body: JSON.stringify(payload) });
+
+    const projV1 = (await (await fetch(origin + '/api/projects/studio-demo', { headers: auth })).json()).project;
+    assert.equal(projV1.project.revision, 1);
+    const projV2 = structuredClone(projV1);
+    projV2.project.revision = 2;
+    projV2.project.name = 'Studio Demo v2';
+    const putOk = await putProject('studio-demo', { project: projV2, expectedRevision: 1 });
+    assert.equal(putOk.status, 200);
+    assert.equal((await putOk.json()).revision, 2);
+    const backup = JSON.parse(await readFile(path.join(projectsDir, 'studio-demo', 'project.json.bak'), 'utf8'));
+    assert.equal(backup.project.name, 'Studio Demo');
+    const stalePut = await putProject('studio-demo', { project: projV2, expectedRevision: 1 });
+    assert.equal(stalePut.status, 409);
+    const staleBody = await stalePut.json();
+    assert.equal(staleBody.currentRevision, 2);
+    assert.match(staleBody.error, /Revision conflict/);
+    const olderPut = await putProject('studio-demo', { project: projV1 });
+    assert.equal(olderPut.status, 409);
+    assert.match((await olderPut.json()).error, /older than the on-disk/);
+    const mismatchProject = structuredClone(projV2);
+    mismatchProject.project.id = 'someone-else';
+    assert.equal((await putProject('studio-demo', { project: mismatchProject, expectedRevision: 2 })).status, 400);
+    const invalidProject = structuredClone(projV2);
+    invalidProject.scenes = 'not-an-array';
+    const invalidPut = await putProject('studio-demo', { project: invalidProject, expectedRevision: 2 });
+    assert.equal(invalidPut.status, 422);
+    const invalidPutBody = await invalidPut.json();
+    assert.equal(invalidPutBody.saved, false);
+    assert.equal(invalidPutBody.validation.valid, false);
+    assert.equal((await putProject('ghost-project', { project: { project: { id: 'ghost-project' } }, expectedRevision: 1 })).status, 404);
+    const afterPut = (await (await fetch(origin + '/api/projects/studio-demo', { headers: auth })).json()).project;
+    assert.equal(afterPut.project.revision, 2);
+    assert.equal(afterPut.project.name, 'Studio Demo v2');
+    // Re-saving with unchanged revision bumps monotonically so stale peers get 409.
+    const sameRevPut = await putProject('studio-demo', { project: projV2, expectedRevision: 2 });
+    assert.equal(sameRevPut.status, 200);
+    assert.equal((await sameRevPut.json()).revision, 3);
+    const latePeerPut = await putProject('studio-demo', { project: projV2, expectedRevision: 2 });
+    assert.equal(latePeerPut.status, 409);
+    assert.equal((await latePeerPut.json()).currentRevision, 3);
+
+    // Blank starter projects created through POST /api/projects must validate cleanly.
+    const freshProj = await fetch(origin + '/api/projects', {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ id: 'fresh-starter', name: 'Fresh Starter', templateId: 'blank' })
+    });
+    assert.equal(freshProj.status, 201);
+    const freshBody = await freshProj.json();
+    assert.equal(freshBody.validation.valid, true, 'starter project must validate: ' + JSON.stringify(freshBody.validation.issues.slice(0, 3)));
+
+    // ---- P0 regression: media suffix/open ranges and 416 handling ----
+    const suffixRange = await fetch(origin + '/api/projects/studio-demo/media/renders/sample.mp4', { headers: { cookie, range: 'bytes=-4' } });
+    assert.equal(suffixRange.status, 206);
+    assert.equal(suffixRange.headers.get('content-range'), 'bytes 12-15/16');
+    assert.equal(await suffixRange.text(), 'CDEF');
+    const openRange = await fetch(origin + '/api/projects/studio-demo/media/renders/sample.mp4', { headers: { cookie, range: 'bytes=10-' } });
+    assert.equal(openRange.status, 206);
+    assert.equal(await openRange.text(), 'ABCDEF');
+    const badRange = await fetch(origin + '/api/projects/studio-demo/media/renders/sample.mp4', { headers: { cookie, range: 'bytes=99-' } });
+    assert.equal(badRange.status, 416);
+    assert.equal(badRange.headers.get('content-range'), 'bytes */16');
+    assert.equal(await badRange.text(), '');
+
+    // ---- P0 regression: overview brand color sanitization ----
+    await mkdir(path.join(projectsDir, 'brand-check'), { recursive: true });
+    await writeFile(path.join(projectsDir, 'brand-check', 'project.json'), JSON.stringify({
+      project: { id: 'brand-check', name: 'Brand Check' },
+      brand: { colors: { primary: '#38bdf8', text: ' #aabbcc ', accent: 'rgb(1,2,3)', evil: '#ffffff', background: 'url(javascript:alert(1))' } }
+    }));
+    const overview = await (await fetch(origin + '/api/overview', { headers: auth })).json();
+    const brandEntry = overview.projects.find(p => p.id === 'brand-check');
+    assert.ok(brandEntry);
+    assert.deepEqual(brandEntry.brandColors, { primary: '#38bdf8', text: '#aabbcc' });
+
+    // ---- P0 regression: method/route guards and session reference validation ----
+    assert.equal((await fetch(origin + '/api/validate', { headers: auth })).status, 404);
+    assert.equal((await fetch(origin + '/api/qa', { headers: auth })).status, 404);
+    assert.equal((await fetch(origin + '/api/chat/sessions/session-does-not-exist', { headers: auth })).status, 404);
+    assert.equal((await fetch(origin + '/api/chat/sessions', { method: 'POST', headers: authJson, body: JSON.stringify({ projectId: '../evil' }) })).status, 400);
+    assert.equal((await fetch(origin + '/api/chat/sessions', { method: 'POST', headers: authJson, body: JSON.stringify({ projectId: 'missing-project' }) })).status, 400);
+    assert.equal((await fetch(origin + '/api/chat/sessions/' + sid, { method: 'PATCH', headers: authJson, body: JSON.stringify({ projectId: '../evil' }) })).status, 400);
+    assert.equal((await fetch(origin + '/api/chat/sessions/session-does-not-exist', { method: 'PATCH', headers: authJson, body: JSON.stringify({ title: 'nope' }) })).status, 404);
+    const renamed = await fetch(origin + '/api/chat/sessions/' + sid, { method: 'PATCH', headers: authJson, body: JSON.stringify({ title: '  Renamed thread  ' }) });
+    assert.equal(renamed.status, 200);
+    assert.equal((await renamed.json()).session.title, 'Renamed thread');
+
+    // ---- P0 regression: UTF-8 JSON body split mid-codepoint across chunks ----
+    const multiPayload = JSON.stringify({ project: { note: '中文🎬 multibyte payload '.repeat(40) } });
+    const enc = new TextEncoder();
+    const allBytes = enc.encode(multiPayload);
+    const emoji = enc.encode('🎬');
+    let emojiAt = -1;
+    outer: for (let i = 0; i <= allBytes.length - emoji.length; i++) {
+      for (let j = 0; j < emoji.length; j++) if (allBytes[i + j] !== emoji[j]) continue outer;
+      emojiAt = i;
+      break;
+    }
+    assert.ok(emojiAt > 0);
+    const cut = emojiAt + 2; // split inside the 4-byte emoji
+    const parts = [allBytes.slice(0, cut), allBytes.slice(cut)];
+    let partIdx = 0;
+    const multiRes = await fetch(origin + '/api/validate', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      duplex: 'half',
+      body: new ReadableStream({
+        async pull(controller) {
+          if (partIdx >= parts.length) { controller.close(); return; }
+          controller.enqueue(parts[partIdx++]);
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+      })
+    });
+    assert.equal(multiRes.status, 200);
+    assert.equal((await multiRes.json()).valid, false);
+
+    // ---- P0 regression: turn concurrency, cancellation snapshot, disconnect abort, and failure snapshot ----
+    const newSess = async () => {
+      const res = await fetch(origin + '/api/chat/sessions', { method: 'POST', headers: authJson, body: JSON.stringify({ mode: 'build', permissionMode: 'ask', projectId: 'studio-demo' }) });
+      assert.equal(res.status, 201);
+      return (await res.json()).session;
+    };
+    const readUntil = async (reader, decoder, initial, needle, label) => {
+      let text = initial;
+      while (!text.includes(needle)) {
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for ' + label)), 5000))
+        ]);
+        if (chunk.done) break;
+        text += decoder.decode(chunk.value, { stream: true });
+      }
+      assert.ok(text.includes(needle), 'expected stream to contain ' + needle);
+      return text;
+    };
+
+    const slowSess = await newSess();
+    const slowRes = await fetch(origin + '/api/chat/sessions/' + slowSess.id + '/message', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json', accept: 'application/x-ndjson' },
+      body: JSON.stringify({ message: 'slow-test first turn' })
+    });
+    assert.equal(slowRes.status, 200);
+    const slowReader = slowRes.body.getReader();
+    const slowDecoder = new TextDecoder();
+    let slowText = await readUntil(slowReader, slowDecoder, '', '"assistant_delta"', 'slow assistant delta');
+    assert.match(slowText, /"type":"turn_ack"/);
+    assert.match(slowText, /Working on it/);
+
+    const busyMsg = await fetch(origin + '/api/chat/sessions/' + slowSess.id + '/message', { method: 'POST', headers: authJson, body: JSON.stringify({ message: 'second while busy' }) });
+    assert.equal(busyMsg.status, 409);
+    assert.match((await busyMsg.json()).error, /already running/);
+    const busyPatch = await fetch(origin + '/api/chat/sessions/' + slowSess.id, { method: 'PATCH', headers: authJson, body: JSON.stringify({ projectId: 'studio-demo' }) });
+    assert.equal(busyPatch.status, 409);
+    assert.match((await busyPatch.json()).error, /Cannot modify session/);
+    const busyTitlePatch = await fetch(origin + '/api/chat/sessions/' + slowSess.id, { method: 'PATCH', headers: authJson, body: JSON.stringify({ title: 'Race title' }) });
+    assert.equal(busyTitlePatch.status, 409);
+    const busyDelete = await fetch(origin + '/api/chat/sessions/' + slowSess.id, { method: 'DELETE', headers: auth });
+    assert.equal(busyDelete.status, 409);
+
+    const cancelRes = await fetch(origin + '/api/chat/sessions/' + slowSess.id + '/cancel', { method: 'POST', headers: auth });
+    assert.equal(cancelRes.status, 200);
+    assert.deepEqual(await cancelRes.json(), { ok: true, cancelled: true });
+    while (true) {
+      const chunk = await slowReader.read();
+      if (chunk.done) break;
+      slowText += slowDecoder.decode(chunk.value, { stream: true });
+    }
+    slowText += slowDecoder.decode();
+    const slowLines = slowText.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    assert.ok(slowLines.some(l => l.type === 'assistant_delta' && /Working on it/.test(l.delta)));
+    assert.equal(slowLines.some(l => l.type === 'error'), false, 'user cancellation must not emit an error event');
+    const cancelSnap = slowLines.find(l => l.type === 'snapshot');
+    assert.equal(cancelSnap.status, 'cancelled');
+    assert.equal(cancelSnap.error, undefined);
+    assert.equal(cancelSnap.pendingApproval, null);
+    assert.ok(cancelSnap.session.messages.some(m => m.role === 'user' && m.content === 'slow-test first turn'));
+    assert.equal(cancelSnap.session.messages.some(m => m.role === 'assistant'), false, 'partial assistant output is not persisted on cancellation');
+    const idleCancel = await (await fetch(origin + '/api/chat/sessions/' + slowSess.id + '/cancel', { method: 'POST', headers: auth })).json();
+    assert.deepEqual(idleCancel, { ok: true, cancelled: false });
+
+    // Client disconnect aborts the in-flight upstream request and releases the turn lock.
+    const discSess = await newSess();
+    const discAbort = new AbortController();
+    const discRes = await fetch(origin + '/api/chat/sessions/' + discSess.id + '/message', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json', accept: 'application/x-ndjson' },
+      body: JSON.stringify({ message: 'slow-test disconnect me' }),
+      signal: discAbort.signal
+    });
+    assert.equal(discRes.status, 200);
+    const discReader = discRes.body.getReader();
+    const discDecoder = new TextDecoder();
+    await readUntil(discReader, discDecoder, '', '"assistant_delta"', 'disconnect stream delta');
+    const abortsBefore = slowAborts;
+    discAbort.abort();
+    const waitUntil = async (check, timeoutMs, label) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await check()) return;
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+      throw new Error('Timed out waiting for ' + label);
+    };
+    await waitUntil(() => slowAborts > abortsBefore, 4000, 'upstream abort after client disconnect');
+    await waitUntil(async () => {
+      const status = await (await fetch(origin + '/api/chat/sessions/' + discSess.id + '/cancel', { method: 'POST', headers: auth })).json();
+      return status.cancelled === false;
+    }, 4000, 'turn controller release after client disconnect');
+    const storedDisc = (await (await fetch(origin + '/api/chat/sessions/' + discSess.id, { headers: auth })).json()).session;
+    assert.ok(storedDisc.messages.some(m => m.role === 'user' && m.content === 'slow-test disconnect me'));
+
+    // Mid-stream upstream failure emits an error event plus a failed snapshot carrying the session.
+    const failSess = await newSess();
+    const failRes = await fetch(origin + '/api/chat/sessions/' + failSess.id + '/message', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json', accept: 'application/x-ndjson' },
+      body: JSON.stringify({ message: 'fail-test please' })
+    });
+    assert.equal(failRes.status, 200);
+    const failLines = (await failRes.text()).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    assert.ok(failLines.some(l => l.type === 'assistant_delta' && /Partial answer/.test(l.delta)));
+    assert.ok(failLines.some(l => l.type === 'error' && typeof l.error === 'string' && l.error.length > 0));
+    const failSnap = failLines.find(l => l.type === 'snapshot');
+    assert.equal(failSnap.status, 'failed');
+    assert.ok(typeof failSnap.error === 'string' && failSnap.error.length > 0);
+    assert.ok(failSnap.session.messages.some(m => m.role === 'user' && m.content === 'fail-test please'));
   } finally {
     child.kill();
     await once(child, 'exit').catch(() => {});

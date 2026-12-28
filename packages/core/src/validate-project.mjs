@@ -38,8 +38,12 @@ export function validateProject(project) {
       else assetIds.add(asset.id);
       if (asset && asset.sha256 !== undefined && !/^[a-f0-9]{64}$/i.test(asset.sha256)) issues.push(issue('INVALID_ASSET_CHECKSUM', ap + '.sha256', 'Asset SHA-256 must contain 64 hexadecimal characters.'));
     });
-    for (const [sceneIndex, scene] of (project.scenes || []).entries()) for (const [layerIndex, layer] of (scene.layers || []).entries()) {
-      if (layer?.assetId && !assetIds.has(layer.assetId)) issues.push(issue('ASSET_REFERENCE_UNRESOLVED', '$.scenes[' + sceneIndex + '].layers[' + layerIndex + '].assetId', 'Layer references an asset that is not attached to this project: ' + layer.assetId + '.', 'warning'));
+    const scenesForAssets = Array.isArray(project.scenes) ? project.scenes : [];
+    for (const [sceneIndex, scene] of scenesForAssets.entries()) {
+      const layers = Array.isArray(scene?.layers) ? scene.layers : [];
+      for (const [layerIndex, layer] of layers.entries()) {
+        if (layer?.assetId && !assetIds.has(layer.assetId)) issues.push(issue('ASSET_REFERENCE_UNRESOLVED', '$.scenes[' + sceneIndex + '].layers[' + layerIndex + '].assetId', 'Layer references an asset that is not attached to this project: ' + layer.assetId + '.', 'warning'));
+      }
     }
   }
   const c = project.creative;

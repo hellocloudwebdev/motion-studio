@@ -96,3 +96,30 @@ test('saveProviderSettings keeps secrets out of providers.json and summaries whi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('custom llm provider prefers saved vault secret over env and never inherits env.OPENROUTER_API_KEY', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ms-provider-llm-'));
+  try {
+    const store = createSecretStore({ platform: 'win32', vaultDir: dir, preferVault: true, env: {} });
+    const env = { OPENROUTER_API_KEY: 'sk-or-env-should-not-leak-to-custom' };
+
+    await saveProviderSettings({
+      slots: { llm: { provider: 'custom', baseUrl: 'https://custom.example.com/v1', model: 'my-model' } }
+    }, { configDir: dir, env, secretStore: store });
+
+    const withoutVault = await resolveProviderSlotRuntime('llm', { configDir: dir, env, secretStore: store });
+    assert.equal(withoutVault.apiKey, undefined);
+
+    await saveProviderSettings({
+      slots: { llm: { provider: 'custom', baseUrl: 'https://custom.example.com/v1', model: 'my-model', apiKey: 'sk-custom-saved-in-vault' } }
+    }, { configDir: dir, env, secretStore: store });
+
+    const withVault = await resolveProviderSlotRuntime('llm', { configDir: dir, env, secretStore: store });
+    assert.equal(withVault.apiKey, 'sk-custom-saved-in-vault');
+    const summary = (await getProviderSummary({ configDir: dir, env, secretStore: store })).slots.find(s => s.id === 'llm');
+    assert.equal(summary.apiKeySource, 'encrypted-vault');
+    assert.equal(summary.apiKeySecretName, 'LLM_CUSTOM_API_KEY');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

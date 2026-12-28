@@ -7,114 +7,154 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
-<body data-initial-view="__INITIAL_VIEW__">
+<body data-initial-view="__INITIAL_VIEW__" data-theme="dark">
   <div id="app" class="app-shell">
-    <header class="topbar" role="banner">
-      <div class="topbar-left">
-        <div class="brand-lockup">
-          <svg class="brand-mark" width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-            <rect width="32" height="32" rx="7" fill="#131b24" stroke="#29384a" stroke-width="1.5"/>
-            <path d="M12.5 9.5L23.5 16L12.5 22.5V9.5Z" fill="#38bdf8"/>
-            <path d="M8.5 9.5V22.5" stroke="#eef2f6" stroke-width="2.2" stroke-linecap="round"/>
+    <!-- Full-height Codex-style Left Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Workspace navigation">
+      <div class="sb-top">
+        <button type="button" class="sb-brand" id="home-brand-btn" title="Motion Studio">
+          <svg width="18" height="18" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <rect width="32" height="32" rx="7" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-opacity="0.16" stroke-width="1.5"/>
+            <path d="M9 9.5V22.5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+            <path d="M13 9.5L23.5 16L13 22.5V9.5Z" fill="#38bdf8"/>
           </svg>
-          <span class="brand-name">Motion Studio</span>
-        </div>
-
-        <label class="project-pill" for="active-project-select" title="Active project context">
-          <span class="visually-hidden">Active project</span>
-          <select id="active-project-select" aria-label="Active project">
-            <option value="">No project</option>
-          </select>
-        </label>
+          <span>Motion Studio</span>
+        </button>
+        <button type="button" class="icon-btn" id="sb-collapse-btn" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+        </button>
       </div>
 
-      <nav class="topnav" aria-label="Primary workspace">
-        <button type="button" class="nav-tab" data-view="studio" aria-current="false">Studio</button>
-        <button type="button" class="nav-tab" data-view="projects" aria-current="false">Projects</button>
-        <button type="button" class="nav-tab" data-view="workbench" aria-current="false">IR</button>
-        <button type="button" class="nav-tab" data-view="providers" aria-current="false">Providers</button>
-        <button type="button" class="nav-tab" data-view="models" aria-current="false">Models</button>
+      <nav class="sb-actions" aria-label="Primary actions">
+        <button type="button" class="sb-action" id="sb-new-thread-btn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          <span>New thread</span>
+        </button>
+        <button type="button" class="sb-action" data-nav="projects" aria-current="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span>Projects</span>
+        </button>
+        <button type="button" class="sb-action" data-nav="workbench" aria-current="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+          <span>IR Editor</span>
+        </button>
+        <button type="button" class="sb-action" id="sb-search-btn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+          <span>Search</span>
+          <kbd class="sb-kbd">Ctrl K</kbd>
+        </button>
       </nav>
 
-      <div class="topbar-right">
-        <button type="button" class="ghost-btn cmd-trigger" id="cmd-palette-btn" title="Command palette (Ctrl+K)">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-          <span>Commands</span>
-          <kbd>Ctrl K</kbd>
+      <div class="sb-scroll" id="sb-tree"></div>
+
+      <div class="sb-foot">
+        <button type="button" class="sb-foot-btn" id="sb-settings-btn" data-nav="settings" aria-current="false">
+          <span class="dot ok" id="sb-status-dot"></span>
+          <span id="sb-status-text">Settings</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
-        <button type="button" class="ghost-btn" id="inspector-toggle-btn" title="Toggle preview inspector">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="14" y1="4" x2="14" y2="20"/></svg>
+        <button type="button" class="icon-btn" id="theme-toggle-btn" title="Toggle light / dark theme" aria-label="Toggle theme">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
         </button>
-        <button type="button" class="ghost-btn" id="auth-status-btn" hidden>Unlock</button>
       </div>
-    </header>
+    </aside>
+    <div id="sb-resizer" class="sb-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" aria-valuemin="200" aria-valuemax="420" aria-valuenow="256" tabindex="0"></div>
+    <div id="sb-scrim" class="sb-scrim" hidden></div>
 
-    <div id="status-banner" class="toast-banner" role="status" aria-live="polite" hidden></div>
+    <!-- Main Right Shell (contextual header + content + collapsible drawer) -->
+    <div class="main-col">
+      <header class="win-header" role="banner">
+        <div class="wh-left">
+          <button type="button" class="icon-btn" id="sb-open-btn" title="Open sidebar (Ctrl+B)" aria-label="Open sidebar" hidden>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+          </button>
+          <span class="wh-title" id="header-title">Motion Studio</span>
+          <span class="wh-proj" id="header-proj-pill" hidden></span>
+        </div>
+        <div class="wh-right">
+          <div class="wh-drawer-pills" id="drawer-pills" hidden>
+            <button type="button" class="wh-pill" data-drawer="preview" aria-pressed="false">Preview</button>
+            <button type="button" class="wh-pill" data-drawer="files" aria-pressed="false">Files</button>
+            <button type="button" class="wh-pill" data-drawer="qa" aria-pressed="false">QA</button>
+          </div>
+          <button type="button" class="btn small" id="auth-status-btn" hidden>Unlock</button>
+        </div>
+      </header>
 
-    <main id="workspace-root" class="workspace-root" tabindex="-1"></main>
-
-    <footer class="statusbar" role="contentinfo">
-      <div class="status-group">
-        <span class="status-item"><span class="status-dot" id="conn-dot"></span><span id="conn-label">Connecting</span></span>
-        <span class="status-item mono" id="vault-status">Vault: —</span>
-        <span class="status-item mono" id="engine-status">Engines: —</span>
-      </div>
-      <div class="status-group">
-        <span class="status-item mono" id="model-status">Model: —</span>
-        <span class="status-item mono num" id="usage-status">Tokens: 0</span>
-        <span class="status-item mono" id="version-status">v1.0.0-alpha.1</span>
-      </div>
-    </footer>
+      <main id="workspace-root" class="workspace-root" tabindex="-1"></main>
+    </div>
   </div>
 
-  <!-- Native Command Palette dialog -->
-  <dialog id="cmd-dialog" class="studio-dialog cmd-dialog" closedby="any" aria-labelledby="cmd-dialog-title">
+  <div id="toast-host" class="toast-host" role="status" aria-live="polite" hidden></div>
+
+  <!-- Native Command Palette -->
+  <dialog id="cmd-dialog" class="dialog cmd-dialog" closedby="any" aria-labelledby="cmd-dialog-title">
     <h1 id="cmd-dialog-title" class="visually-hidden">Command Palette</h1>
-    <div class="cmd-input-row">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-      <label for="cmd-search" class="visually-hidden">Search commands, projects, and sessions</label>
-      <input id="cmd-search" type="search" placeholder="Search commands, projects, or sessions…" autocomplete="off" autofocus />
-      <form method="dialog"><button value="cancel" class="ghost-btn small" aria-label="Close">Esc</button></form>
+    <div class="cmd-bar">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+      <label for="cmd-search" class="visually-hidden">Search</label>
+      <input id="cmd-search" type="search" placeholder="Search threads, projects, or commands…" autocomplete="off" autofocus
+        role="combobox" aria-autocomplete="list" aria-controls="cmd-list" aria-expanded="true" />
+      <form method="dialog"><button value="cancel" class="kbd-btn" aria-label="Close">Esc</button></form>
     </div>
     <ul id="cmd-list" class="cmd-list" role="listbox" aria-label="Commands"></ul>
   </dialog>
 
-  <!-- New Project dialog -->
-  <dialog id="new-project-dialog" class="studio-dialog" aria-labelledby="new-proj-title">
-    <h1 id="new-proj-title" class="dialog-title">New Project</h1>
-    <form id="new-project-form" class="dialog-form">
+  <!-- New Project Dialog -->
+  <dialog id="new-project-dialog" class="dialog" aria-labelledby="new-proj-title">
+    <div class="dlg-head">
+      <h1 id="new-proj-title" class="dlg-title">New project</h1>
+      <form method="dialog"><button value="cancel" class="icon-btn" aria-label="Close"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg></button></form>
+    </div>
+    <form id="new-project-form" class="dlg-body">
       <div class="field">
-        <label for="np-id">Project ID</label>
-        <input id="np-id" name="id" class="mono" placeholder="launch-teaser-v1" pattern="[a-zA-Z0-9_-]{1,80}" required autofocus />
+        <label for="np-name">Name</label>
+        <input id="np-name" name="name" placeholder="Product launch film" required autofocus />
       </div>
       <div class="field">
-        <label for="np-name">Display name</label>
-        <input id="np-name" name="name" placeholder="Launch Teaser" required />
+        <label for="np-id">Folder ID</label>
+        <input id="np-id" name="id" class="mono" placeholder="product-launch-film" pattern="[a-zA-Z0-9_\-]{1,80}" required />
       </div>
       <div class="field">
-        <label for="np-template">Starter template</label>
-        <select id="np-template" name="templateId"><option value="blank">Blank Canvas (1920×1080)</option></select>
+        <label for="np-template">Template</label>
+        <select id="np-template" name="templateId"><option value="blank">Blank 16:9 Canvas (1920×1080)</option></select>
       </div>
-      <div class="dialog-actions">
-        <button type="button" id="np-cancel-btn">Cancel</button>
-        <button type="submit" class="primary">Create Project</button>
+      <div class="dlg-foot">
+        <button type="button" class="btn" id="np-cancel-btn">Cancel</button>
+        <button type="submit" class="btn btn-primary">Create project</button>
       </div>
     </form>
   </dialog>
 
-  <!-- Browser-only Unlock dialog (skipped automatically inside Electron desktop app) -->
-  <dialog id="unlock-dialog" class="studio-dialog" aria-labelledby="unlock-title">
-    <h1 id="unlock-title" class="dialog-title">Unlock Motion Studio Runtime</h1>
-    <p class="dialog-note">Running in standalone browser mode. Enter your <span class="mono">MOTION_STUDIO_TOKEN</span> to connect to the loopback runtime. The Motion Studio desktop app unlocks automatically.</p>
-    <form id="unlock-form" class="dialog-form">
+  <!-- Browser-only Unlock Dialog -->
+  <dialog id="unlock-dialog" class="dialog" aria-labelledby="unlock-title">
+    <div class="dlg-head">
+      <h1 id="unlock-title" class="dlg-title">Connect to Motion Studio</h1>
+    </div>
+    <form id="unlock-form" class="dlg-body">
+      <p class="dlg-note">Standalone browser mode requires your <span class="mono">MOTION_STUDIO_TOKEN</span>. The Electron desktop app unlocks automatically.</p>
       <div class="field">
         <label for="unlock-token-input">Runtime token</label>
-        <input id="unlock-token-input" type="password" autocomplete="off" placeholder="MOTION_STUDIO_TOKEN" required autofocus />
+        <input id="unlock-token-input" type="password" autocomplete="off" placeholder="Paste token" required autofocus />
       </div>
-      <div class="dialog-actions">
-        <button type="submit" class="primary">Unlock</button>
+      <div class="dlg-foot">
+        <button type="submit" class="btn btn-primary">Unlock</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Confirmation Dialog -->
+  <dialog id="confirm-dialog" class="dialog confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <div class="dlg-head">
+      <h1 id="confirm-title" class="dlg-title">Are you sure?</h1>
+    </div>
+    <div class="dlg-body">
+      <p id="confirm-message" class="dlg-note"></p>
+      <div class="dlg-foot">
+        <button type="button" class="btn" id="confirm-cancel-btn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="confirm-ok-btn">Confirm</button>
+      </div>
+    </div>
   </dialog>
 
   <script src="/app.js" type="module"></script>

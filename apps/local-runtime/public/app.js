@@ -1,40 +1,71 @@
-// Motion Studio unified desktop & loopback app client.
-// Zero external dependencies, zero innerHTML on untrusted content, strict
-// IME-safe Enter handling, native <dialog> + Range slider scrubbing, and
-// transparent desktop auto-auth via window.motionStudioDesktop preload bridge.
+// Motion Studio — Codex-Inspired Agent Command Center & Live Video Studio
+// Zero external dependencies, zero innerHTML on untrusted data, IME-safe Enter,
+// dark + light calibrated themes, full-height project-grouped thread sidebar,
+// centered floating composer, and collapsible right Preview / Files / QA drawer.
 
 (() => {
   const TOKEN_KEY = 'ms_runtime_token';
+  const THEME_KEY = 'ms_theme';
   const desktop = window.motionStudioDesktop || null;
-  if (desktop) {
-    document.body.classList.add('desktop', desktop.platform === 'darwin' ? 'desktop-mac' : 'desktop-win');
-  }
+  if (desktop) document.body.classList.add('desktop', desktop.platform === 'darwin' ? 'desktop-mac' : 'desktop-win');
 
-  // Fallback for browsers without <dialog closedby="any">
+  const savedTheme = localStorage.getItem(THEME_KEY) || 'dark';
+  document.body.dataset.theme = savedTheme === 'light' ? 'light' : 'dark';
+
   if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-    const outside = (e, dialog) => {
-      const r = dialog.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-    for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
-      let pressedOutside = false;
-      dialog.addEventListener('pointerdown', e => { pressedOutside = outside(e, dialog); });
-      dialog.addEventListener('pointerup', e => { if (pressedOutside && outside(e, dialog)) dialog.close(); });
+    const outside = (e, d) => { const r = d.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
+    for (const d of document.querySelectorAll('dialog[closedby="any"]')) {
+      let down = false;
+      d.addEventListener('pointerdown', e => { down = outside(e, d); });
+      d.addEventListener('pointerup', e => { if (down && outside(e, d)) d.close(); });
     }
   }
 
+  const SIDEBAR_W_KEY = 'ms_sidebar_w';
+  const DRAWER_W_KEY = 'ms_drawer_w';
+  const clampNumber = (value, min, max, fallback) => {
+    if (value === null || value === undefined || value === '') return fallback;
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+  };
+  const initialRaw = document.body.dataset.initialView || 'studio';
   const state = {
     token: desktop ? '' : (sessionStorage.getItem(TOKEN_KEY) || ''),
-    view: document.body.dataset.initialView || 'studio',
-    inspectorOpen: true,
-    inspectorTab: 'preview',
-    providerGroup: 'all',
-    modelCategory: 'all',
+    view: initialRaw === 'models' || initialRaw === 'providers' ? 'settings' : initialRaw,
+    settingsTab: initialRaw === 'models' ? 'models' : 'llm',
+    sidebarOpen: true,
+    sidebarW: clampNumber(localStorage.getItem(SIDEBAR_W_KEY), 200, 420, 256),
+    drawerTab: null, // null = serene centered Codex canvas; 'preview' | 'files' | 'qa'
+    drawerW: clampNumber(localStorage.getItem(DRAWER_W_KEY), 320, 720, 450),
+    composerDrafts: new Map(),
+    workbenchDirty: false,
+    streamSessionId: null,
+    streamCancelling: false,
+    streamLiveTimer: null,
+    partialReply: null,
+    actionBusy: false,
+    cmdItems: [],
+    cmdIndex: 0,
+    expandedProjects: new Set(),
+    projectQuery: '',
+    projectLayout: 'grid',
+    safeGuides: false,
+    playFrame: 0,
+    playing: false,
+    rafId: null,
+    lastTick: 0,
+    selectedSceneIdx: 0,
+    selectedMediaRel: null,
     overview: null,
     doctor: null,
+    doctorError: null,
+    bootstrapError: null,
+    videoErrorUrl: null,
+    videoCookieRetried: false,
     templates: [],
     providers: null,
     models: null,
+    modelCategory: 'all',
     llmModels: [],
     commands: [],
     sessions: [],
@@ -44,30 +75,37 @@
     activeProject: null,
     activeArtifacts: [],
     activeQa: null,
-    selectedSceneIdx: 0,
-    selectedMediaRel: null,
     workbenchText: '',
-    workbenchResult: '',
+    workbenchOut: null,
     streaming: false,
     streamText: '',
+    streamShown: '',
     streamReasoning: '',
     streamTools: [],
-    slashOpen: false,
-    slashMatches: [],
-    slashIdx: 0
+    thinkUserOpen: null,
+    streamStartedAt: 0,
+    streamTickTimer: null,
+    streamDrainTimer: null,
+    streamDoneReceived: false,
+    optimisticUser: null,
+    lastDurationByMsg: new Map(),
+    lastError: null,
+    lastNotice: null,
+    projectSeq: 0,
+    sessionSeq: 0
   };
 
-  const root = document.getElementById('workspace-root');
-  const banner = document.getElementById('status-banner');
-  const projectSelect = document.getElementById('active-project-select');
-  const connDot = document.getElementById('conn-dot');
-  const connLabel = document.getElementById('conn-label');
-  const vaultStatus = document.getElementById('vault-status');
-  const engineStatus = document.getElementById('engine-status');
-  const modelStatus = document.getElementById('model-status');
-  const usageStatus = document.getElementById('usage-status');
-  const versionStatus = document.getElementById('version-status');
+  const shell = document.getElementById('app');
+  const sbTree = document.getElementById('sb-tree');
+  const sbOpenBtn = document.getElementById('sb-open-btn');
+  const headerTitle = document.getElementById('header-title');
+  const headerProjPill = document.getElementById('header-proj-pill');
+  const drawerPills = document.getElementById('drawer-pills');
   const authStatusBtn = document.getElementById('auth-status-btn');
+  const sbStatusDot = document.getElementById('sb-status-dot');
+  const sbStatusText = document.getElementById('sb-status-text');
+  const root = document.getElementById('workspace-root');
+  const toastHost = document.getElementById('toast-host');
   const cmdDialog = document.getElementById('cmd-dialog');
   const cmdSearch = document.getElementById('cmd-search');
   const cmdList = document.getElementById('cmd-list');
@@ -96,127 +134,141 @@
     return node;
   }
 
-  function svgIcon(paths, size = 14) {
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('width', String(size));
-    svg.setAttribute('height', String(size));
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '1.8');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
-    svg.setAttribute('aria-hidden', 'true');
-    for (const d of paths) {
-      const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      p.setAttribute('d', d);
-      svg.appendChild(p);
-    }
-    return svg;
+  function svg(paths, size = 14) {
+    const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    s.setAttribute('width', String(size)); s.setAttribute('height', String(size));
+    s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('fill', 'none');
+    s.setAttribute('stroke', 'currentColor'); s.setAttribute('stroke-width', '1.8');
+    s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round');
+    s.setAttribute('aria-hidden', 'true');
+    for (const d of paths) { const p = document.createElementNS('http://www.w3.org/2000/svg', 'path'); p.setAttribute('d', d); s.appendChild(p); }
+    return s;
   }
 
-  const ICONS = {
+  const I = {
     plus: ['M12 5v14', 'M5 12h14'],
-    trash: ['M3 6h18', 'M8 6V4h8v2', 'M19 6l-1 14H6L5 6'],
-    fork: ['M6 3v12', 'M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M18 9a9 9 0 0 1-9 9'],
-    play: ['M6 4l14 8-14 8V4z'],
-    stop: ['M6 6h12v12H6z'],
-    folder: ['M3 7h5l2 2h11v10H3z'],
-    shield: ['M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z'],
-    send: ['M22 2L11 13', 'M22 2l-7 20-4-9-9-4 20-7z']
+    x: ['M6 6l12 12', 'M18 6L6 18'],
+    chevR: ['M9 6l6 6-6 6'],
+    chevD: ['M6 9l6 6 6-6'],
+    folder: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
+    play: ['M7 4l13 8-13 8V4z'],
+    pause: ['M7 5h3v14H7z', 'M14 5h3v14h-3z'],
+    arrowUp: ['M12 19V5', 'M5 12l7-7 7 7'],
+    stop: ['M7 7h10v10H7z'],
+    grid: ['M3 3h7v7H3z', 'M14 3h7v7h-7z', 'M3 14h7v7H3z', 'M14 14h7v7h-7z'],
+    list: ['M8 6h13', 'M8 12h13', 'M8 18h13', 'M3 6h.01', 'M3 12h.01', 'M3 18h.01'],
+    check: ['M5 12l5 5L20 7'],
+    shield: ['M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z']
   };
 
-  let bannerTimer = null;
-  function showBanner(message, kind = '') {
-    clearTimeout(bannerTimer);
-    banner.hidden = false;
-    banner.className = 'toast-banner' + (kind ? ' ' + kind : '');
-    banner.replaceChildren(
-      el('span', { text: message }),
-      el('button', { type: 'button', class: 'ghost-btn small', text: 'Dismiss', onclick: () => { banner.hidden = true; } })
+  let toastTimer = null;
+  function toast(msg, kind = '') {
+    clearTimeout(toastTimer);
+    toastHost.hidden = false;
+    toastHost.replaceChildren(
+      el('span', { class: 'dot ' + (kind === 'ok' ? 'ok' : kind === 'err' ? 'err' : 'idle') }),
+      el('span', { text: msg })
     );
-    if (kind === 'ok') bannerTimer = setTimeout(() => { banner.hidden = true; }, 4500);
+    toastTimer = setTimeout(() => { toastHost.hidden = true; }, kind === 'err' ? 6000 : 3200);
   }
+
+  function reportError(err) {
+    const message = err?.message || String(err || 'Something went wrong.');
+    toast(message, 'err');
+  }
+  // Wraps an async event handler so rejected promises never surface as unhandled rejections.
+  function runAction(fn) {
+    return async (...args) => {
+      try { return await fn(...args); } catch (err) { reportError(err); }
+    };
+  }
+  // Disables a control while an async task is in flight (prevents double submits / double approvals).
+  async function withBusy(btn, task) {
+    if (btn && btn.disabled) return;
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      if (btn.dataset && !btn.dataset.label) btn.dataset.label = btn.textContent || '';
+    }
+    try {
+      return await task();
+    } catch (err) {
+      reportError(err);
+    } finally {
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+      }
+    }
+  }
+  window.addEventListener('unhandledrejection', event => {
+    event.preventDefault();
+    reportError(event.reason);
+  });
 
   function formatBytes(n) {
     if (!Number.isFinite(n)) return '—';
-    if (n < 1024) return n + ' B';
-    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
-    return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
   }
-
-  function formatTimecode(frame, fpsNum = 30, fpsDen = 1) {
-    const secs = Math.max(0, (Number(frame) || 0) * fpsDen / (fpsNum || 30));
-    const m = Math.floor(secs / 60);
-    const s = Math.floor(secs % 60);
-    const f = Math.round((Number(frame) || 0) % (fpsNum || 30));
-    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}:${String(f).padStart(2, '0')}`;
+  function fmtTc(frame, fpsNum = 30, fpsDen = 1) {
+    const f = Math.max(0, Number(frame) || 0);
+    const num = Number(fpsNum) > 0 ? Number(fpsNum) : 30;
+    const den = Number(fpsDen) > 0 ? Number(fpsDen) : 1;
+    const fps = num / den; // keep rational fps (e.g. 30000/1001 = 29.97) instead of forcing an integer
+    const totalSeconds = f / fps;
+    const whole = Math.floor(totalSeconds + 1e-9);
+    const ff = Math.max(0, Math.min(Math.ceil(fps) - 1, Math.floor((totalSeconds - whole) * fps + 1e-6)));
+    const ss = whole % 60;
+    const mm = Math.floor(whole / 60);
+    return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}:${String(ff).padStart(2, '0')}`;
   }
-
-  function appendInlineMarkdown(parent, line) {
-    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
-    let last = 0;
-    let match;
-    while ((match = tokenRe.exec(line)) !== null) {
-      if (match.index > last) parent.appendChild(document.createTextNode(line.slice(last, match.index)));
-      const tok = match[0];
-      if (tok.startsWith('**')) parent.appendChild(el('strong', { text: tok.slice(2, -2) }));
-      else parent.appendChild(el('code', { text: tok.slice(1, -1) }));
-      last = tokenRe.lastIndex;
+  function projectMeta(proj) {
+    const w = proj?.project?.canvas?.width || 1920;
+    const h = proj?.project?.canvas?.height || 1080;
+    const fpsNum = proj?.project?.frameRate?.numerator || 30;
+    const fpsDen = proj?.project?.frameRate?.denominator || 1;
+    const scenes = Array.isArray(proj?.scenes) ? proj.scenes : [];
+    const totalFrames = Number(proj?.project?.totalDurationFrames) || scenes.reduce((s, sc) => s + (Number(sc.durationFrames) || 0), 0) || 120;
+    return { w, h, fpsNum, fpsDen, fps: fpsNum / fpsDen, scenes, totalFrames };
+  }
+  function appendInlineMd(parent, line) {
+    const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    let last = 0, m;
+    while ((m = re.exec(line)) !== null) {
+      if (m.index > last) parent.appendChild(document.createTextNode(line.slice(last, m.index)));
+      const tok = m[0];
+      parent.appendChild(tok.startsWith('**') ? el('strong', { text: tok.slice(2, -2) }) : el('code', { text: tok.slice(1, -1) }));
+      last = re.lastIndex;
     }
     if (last < line.length) parent.appendChild(document.createTextNode(line.slice(last)));
   }
-
-  function renderSafeMarkdown(text) {
+  function renderMd(text) {
     const frag = document.createDocumentFragment();
-    const lines = String(text || '').split(/\r?\n/);
-    let inFence = false;
-    let fenceBuf = [];
-    let listEl = null;
-
-    const flushList = () => {
-      if (listEl) { frag.appendChild(listEl); listEl = null; }
-    };
-
-    for (const line of lines) {
+    let fence = false, fBuf = [], list = null;
+    const flush = () => { if (list) { frag.appendChild(list); list = null; } };
+    for (const line of String(text || '').split(/\r?\n/)) {
       if (line.trim().startsWith('```')) {
-        flushList();
-        if (inFence) {
-          frag.appendChild(el('pre', {}, el('code', { text: fenceBuf.join('\n') })));
-          fenceBuf = [];
-          inFence = false;
-        } else {
-          inFence = true;
-        }
+        flush();
+        if (fence) { frag.appendChild(el('pre', {}, el('code', { text: fBuf.join('\n') }))); fBuf = []; fence = false; }
+        else fence = true;
         continue;
       }
-      if (inFence) { fenceBuf.push(line); continue; }
-      const bullet = /^\s*[-*]\s+(.+)$/.exec(line);
-      if (bullet) {
-        if (!listEl) listEl = el('ul');
-        const li = el('li');
-        appendInlineMarkdown(li, bullet[1]);
-        listEl.appendChild(li);
-        continue;
-      }
-      flushList();
+      if (fence) { fBuf.push(line); continue; }
+      const b = /^\s*[-*]\s+(.+)$/.exec(line);
+      if (b) { if (!list) list = el('ul'); const li = el('li'); appendInlineMd(li, b[1]); list.appendChild(li); continue; }
+      flush();
       if (!line.trim()) continue;
-      const p = el('p');
-      appendInlineMarkdown(p, line);
-      frag.appendChild(p);
+      const p = el('p'); appendInlineMd(p, line); frag.appendChild(p);
     }
-    if (inFence && fenceBuf.length) frag.appendChild(el('pre', {}, el('code', { text: fenceBuf.join('\n') })));
-    flushList();
+    if (fence && fBuf.length) frag.appendChild(el('pre', {}, el('code', { text: fBuf.join('\n') })));
+    flush();
     return frag;
   }
 
   async function api(method, url, body) {
     const res = await fetch(url, {
       method,
-      headers: {
-        Authorization: 'Bearer ' + state.token,
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {})
-      },
+      headers: { Authorization: 'Bearer ' + state.token, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined
     });
     const data = await res.json().catch(() => ({}));
@@ -224,1175 +276,2270 @@
     return data;
   }
 
+  // ---- Live IR Canvas Preview ----
+  const HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+  function safeHex(value, fallback) {
+    return typeof value === 'string' && HEX_COLOR.test(value.trim()) ? value.trim() : fallback;
+  }
+  function withAlpha(hex, alphaHex = '22') {
+    const clean = String(hex).replace('#', '');
+    const rgb = clean.length <= 4
+      ? clean.slice(0, 3).split('').map(c => c + c).join('')
+      : clean.slice(0, 6);
+    return '#' + rgb + alphaHex;
+  }
+  const PREVIEW_EASINGS = {
+    linear: t => t,
+    none: t => t,
+    'power1.out': t => 1 - (1 - t),
+    'power2.out': t => 1 - (1 - t) ** 2,
+    'power3.out': t => 1 - (1 - t) ** 3,
+    'power4.out': t => 1 - (1 - t) ** 4,
+    'back.out(1.7)': t => { const c = 1.70158; return 1 + (c + 1) * (t - 1) ** 3 + c * (t - 1) ** 2; },
+    'sine.out': t => Math.sin((t * Math.PI) / 2),
+    'circ.out': t => Math.sqrt(Math.max(0, 1 - (t - 1) ** 2))
+  };
+  const previewImageCache = new Map();
+  const previewJsonCache = new Map();
+
+  function mediaUrlForAsset(proj, asset) {
+    if (!asset?.uri || !state.activeProjectId) return null;
+    const encoded = String(asset.uri).replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/');
+    return `/api/projects/${encodeURIComponent(state.activeProjectId)}/media/${encoded}`;
+  }
+  function assetById(proj, id) {
+    if (!id) return null;
+    return (Array.isArray(proj?.assets) ? proj.assets : []).find(a => a?.id === id) || null;
+  }
+  function loadPreviewImage(url, onReady) {
+    let entry = previewImageCache.get(url);
+    if (!entry) {
+      const img = new Image();
+      entry = { status: 'loading', img };
+      previewImageCache.set(url, entry);
+      img.onload = () => { entry.status = 'loaded'; if (typeof onReady === 'function') onReady(); };
+      img.onerror = () => { entry.status = 'error'; };
+      img.src = url;
+    }
+    return entry;
+  }
+  function loadPreviewJson(url, onReady) {
+    let entry = previewJsonCache.get(url);
+    if (!entry) {
+      entry = { status: 'loading', data: null };
+      previewJsonCache.set(url, entry);
+      fetch(url, { headers: state.token ? { Authorization: 'Bearer ' + state.token } : {} })
+        .then(r => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
+        .then(data => { entry.data = data; entry.status = 'loaded'; if (typeof onReady === 'function') onReady(); })
+        .catch(() => { entry.status = 'error'; });
+    }
+    return entry;
+  }
+  function sceneAtFrame(meta, frame) {
+    const scenes = meta.scenes;
+    if (!scenes.length) return { scene: null, index: -1, localFrame: 0 };
+    let cursor = 0;
+    for (let i = 0; i < scenes.length; i++) {
+      const sc = scenes[i];
+      const start = Number.isFinite(sc?.startFrame) ? sc.startFrame : cursor;
+      const dur = Math.max(1, Number(sc?.durationFrames) || 30);
+      if (frame >= start && frame < start + dur) return { scene: sc, index: i, localFrame: frame - start };
+      cursor = Math.max(cursor, start + dur);
+    }
+    const idx = frame < 0 ? 0 : scenes.length - 1;
+    const sc = scenes[idx];
+    const start = Number.isFinite(sc?.startFrame) ? sc.startFrame : 0;
+    return { scene: sc, index: idx, localFrame: Math.max(0, frame - start) };
+  }
+  function layerMotion(layer, layerFrame, sceneDur, cw, ch) {
+    const motion = layer?.motion || {};
+    const preset = typeof motion.preset === 'string' ? motion.preset : 'none';
+    const dur = Math.max(1, Number(motion.durationFrames) || Math.min(24, sceneDur));
+    const delay = Math.max(0, Number(motion.delayFrames) || 0);
+    const raw = Math.max(0, Math.min(1, (layerFrame - delay) / dur));
+    const easeFn = PREVIEW_EASINGS[motion.easing] || PREVIEW_EASINGS['power2.out'];
+    const e = easeFn(raw);
+    const out = { dx: 0, dy: 0, scale: 1, rot: 0, alpha: 1 };
+    if (preset === 'fade') out.alpha = e;
+    else if (preset === 'fade-up') { out.alpha = e; out.dy = (1 - e) * ch * 0.06; }
+    else if (preset === 'slide-up') out.dy = (1 - e) * ch * 0.12;
+    else if (preset === 'slide-left') out.dx = -(1 - e) * cw * 0.12;
+    else if (preset === 'slide-right') out.dx = (1 - e) * cw * 0.12;
+    else if (preset === 'zoom') { out.scale = 0.86 + 0.14 * e; out.alpha = Math.min(1, e * 1.4); }
+    else if (preset === 'rotate') { out.rot = (1 - e) * -0.22; out.alpha = e; }
+    else if (preset === 'float') out.dy = Math.sin((layerFrame / Math.max(8, dur * 2)) * Math.PI * 2) * ch * 0.012;
+    else if (preset === 'pulse') out.scale = 1 + Math.sin(raw * Math.PI) * 0.045;
+    return out;
+  }
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+  function wrapCanvasLines(ctx, text, maxWidth, maxLines) {
+    const paragraphs = String(text).split(/\r?\n/);
+    const lines = [];
+    for (const para of paragraphs) {
+      const words = para.split(/\s+/).filter(Boolean);
+      if (!words.length) { lines.push(''); continue; }
+      let line = '';
+      for (const word of words) {
+        const candidate = line ? line + ' ' + word : word;
+        if (line && ctx.measureText(candidate).width > maxWidth) {
+          lines.push(line);
+          line = word;
+        } else line = candidate;
+      }
+      if (line) lines.push(line);
+    }
+    if (maxLines > 0 && lines.length > maxLines) {
+      const kept = lines.slice(0, maxLines);
+      let last = kept[maxLines - 1] || '';
+      while (last.length > 1 && ctx.measureText(last + '…').width > maxWidth) last = last.slice(0, -1);
+      kept[maxLines - 1] = last.replace(/\s+$/, '') + '…';
+      return kept;
+    }
+    return lines;
+  }
+  function drawPlaceholder(ctx, x, y, w, h, label, labelColor) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,255,255,0.045)';
+    roundRectPath(ctx, x, y, w, h, Math.max(2, Math.min(w, h) * 0.06));
+    ctx.fill();
+    ctx.setLineDash([Math.max(2, w * 0.02), Math.max(2, w * 0.015)]);
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = labelColor;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const fs = Math.max(5, Math.min(h * 0.2, w * 0.07, 13));
+    ctx.font = `600 ${fs}px "Segoe UI Variable Text", system-ui, sans-serif`;
+    ctx.fillText(String(label).slice(0, 48), x + w / 2, y + h / 2, Math.max(1, w * 0.9));
+    ctx.restore();
+  }
+
+  function drawSceneFrame(canvas, proj, frame) {
+    const meta = projectMeta(proj);
+    const { w, h, totalFrames } = meta;
+    // Preserve the project's real aspect ratio in the backing bitmap (no min-width clamp / stretching).
+    const maxDim = 480;
+    const aspect = Math.max(0.05, w / Math.max(1, h));
+    const cw = aspect >= 1 ? maxDim : Math.max(1, Math.round(maxDim * aspect));
+    const ch = aspect >= 1 ? Math.max(1, Math.round(maxDim / aspect)) : maxDim;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const bw = Math.max(1, Math.round(cw * dpr));
+    const bh = Math.max(1, Math.round(ch * dpr));
+    if (canvas.width !== bw) canvas.width = bw;
+    if (canvas.height !== bh) canvas.height = bh;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cw, ch);
+
+    const colors = proj?.brand?.colors || {};
+    const bgHex = safeHex(colors.background, '#101013');
+    const accHex = safeHex(colors.accent || colors.primary, '#38bdf8');
+    const txtHex = safeHex(colors.text, '#f4f4f5');
+
+    const { scene: activeScene, localFrame } = sceneAtFrame(meta, frame);
+    const sceneDur = Math.max(1, Number(activeScene?.durationFrames) || 30);
+    const s = cw / Math.max(1, w); // uniform scale because the bitmap preserves aspect ratio
+    const redraw = () => { if (document.getElementById('stage-canvas')) syncPlayUi(); };
+
+    ctx.fillStyle = bgHex;
+    ctx.fillRect(0, 0, cw, ch);
+
+    let drewContent = false;
+    for (const layer of activeScene?.layers || []) {
+      if (!layer || typeof layer !== 'object') continue;
+      const kind = layer.kind || layer.type || '';
+      if (kind === 'audio') continue; // audio has no visual surface
+      const lStart = Number.isFinite(layer.startFrame) && layer.startFrame >= 0 ? layer.startFrame : 0;
+      const lDur = Number.isFinite(layer.durationFrames) && layer.durationFrames > 0 ? layer.durationFrames : sceneDur;
+      if (localFrame < lStart || localFrame >= lStart + lDur) continue; // layer is outside its time range
+      const layerFrame = localFrame - lStart;
+      const tr = layer.transform || {};
+      const lx = (Number.isFinite(tr.x) ? tr.x : 0) * s;
+      const ly = (Number.isFinite(tr.y) ? tr.y : 0) * s;
+      const lw = Math.max(1, (Number.isFinite(tr.width) ? tr.width : Math.round(w * 0.84)) * s);
+      const lh = Math.max(1, (Number.isFinite(tr.height) ? tr.height : Math.round(h * 0.2)) * s);
+      const mot = layerMotion(layer, layerFrame, sceneDur, cw, ch);
+      const opacity = Math.max(0, Math.min(1, (Number.isFinite(layer.opacity) ? layer.opacity : 1) * mot.alpha));
+      if (opacity <= 0.001) continue;
+
+      ctx.save();
+      ctx.globalAlpha = opacity;
+      ctx.translate(lx + lw / 2 + mot.dx, ly + lh / 2 + mot.dy);
+      if (mot.rot) ctx.rotate(mot.rot);
+      if (mot.scale !== 1) ctx.scale(mot.scale, mot.scale);
+      const x = -lw / 2, y = -lh / 2;
+
+      if (kind === 'shape') {
+        const style = layer.style || {};
+        ctx.fillStyle = safeHex(style.backgroundColor || style.fill || style.color, 'rgba(255,255,255,0.06)');
+        const radius = Number(style.borderRadius) > 0 ? Number(style.borderRadius) * s : 0;
+        if (radius > 0) { roundRectPath(ctx, x, y, lw, lh, radius); ctx.fill(); }
+        else ctx.fillRect(x, y, lw, lh);
+        if (style.borderColor) {
+          ctx.strokeStyle = safeHex(style.borderColor, 'rgba(255,255,255,0.2)');
+          ctx.lineWidth = 1;
+          ctx.strokeRect(x, y, lw, lh);
+        }
+        drewContent = true;
+      } else if (kind === 'text') {
+        const ty = layer.typography || {};
+        const txt = typeof layer.content === 'string' ? layer.content : (layer.content?.text || layer.text || '');
+        if (txt) {
+          const sizePx = Math.max(1, (Number(ty.sizePx) || 48) * s);
+          const weight = Math.max(100, Math.min(900, Number(ty.weight) || 600));
+          const lineHeight = Math.max(0.6, Number(ty.lineHeight) || 1.15);
+          const family = typeof ty.family === 'string' && ty.family.trim()
+            ? `"${ty.family.replace(/["\\]/g, '')}", "Segoe UI Variable Display", system-ui, sans-serif`
+            : '"Segoe UI Variable Display", system-ui, sans-serif';
+          ctx.font = `${weight} ${sizePx}px ${family}`;
+          if ('letterSpacing' in ctx) ctx.letterSpacing = `${((Number(ty.tracking) || 0) * s).toFixed(2)}px`;
+          ctx.fillStyle = safeHex(layer.style?.color || ty.color, txtHex);
+          ctx.textBaseline = 'top';
+          const align = ty.alignment === 'center' || ty.alignment === 'right' ? ty.alignment : 'left';
+          ctx.textAlign = align;
+          const tx = align === 'center' ? x + lw / 2 : align === 'right' ? x + lw : x;
+          const lineStep = sizePx * lineHeight;
+          const maxByHeight = Math.max(1, Math.floor((lh + lineStep * 0.18) / lineStep));
+          const cap = Number(ty.maxLines) > 0 ? Number(ty.maxLines) : maxByHeight;
+          const lines = wrapCanvasLines(ctx, txt, lw, Math.max(1, Math.min(cap, maxByHeight)));
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x - sizePx * 0.25, y - sizePx * 0.25, lw + sizePx * 0.5, lh + sizePx * 0.6);
+          ctx.clip();
+          lines.forEach((lineText, i) => ctx.fillText(lineText, tx, y + i * lineStep));
+          ctx.restore();
+          if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
+        }
+        drewContent = true;
+      } else if (kind === 'image') {
+        const asset = assetById(proj, layer.assetId || layer.sourceAssetId);
+        const url = mediaUrlForAsset(proj, asset);
+        if (url) {
+          const entry = loadPreviewImage(url, redraw);
+          if (entry.status === 'loaded' && entry.img?.naturalWidth) {
+            const img = entry.img;
+            const fit = Math.max(lw / img.naturalWidth, lh / img.naturalHeight);
+            const dw = img.naturalWidth * fit, dh = img.naturalHeight * fit;
+            ctx.drawImage(img, x + (lw - dw) / 2, y + (lh - dh) / 2, dw, dh);
+          } else {
+            drawPlaceholder(ctx, x, y, lw, lh, `${layer.name || 'Image'} · ${entry.status === 'error' ? 'unavailable' : 'loading'}`, txtHex);
+          }
+        } else {
+          drawPlaceholder(ctx, x, y, lw, lh, 'Image · ' + (layer.name || layer.id || 'asset'), txtHex);
+        }
+        drewContent = true;
+      } else if (kind === 'video') {
+        const asset = assetById(proj, layer.sourceAssetId || layer.assetId);
+        ctx.fillStyle = 'rgba(255,255,255,0.06)';
+        roundRectPath(ctx, x, y, lw, lh, Math.max(1, Math.min(lw, lh) * 0.05));
+        ctx.fill();
+        ctx.strokeStyle = accHex;
+        ctx.lineWidth = Math.max(1, Math.min(lw, lh) * 0.015);
+        ctx.stroke();
+        ctx.fillStyle = accHex;
+        const notch = Math.max(1, lh * 0.07);
+        for (let i = 0; i < 6; i++) ctx.fillRect(x + lw * (0.08 + i * 0.15), y + lh * 0.08, notch * 1.6, notch);
+        ctx.fillStyle = txtHex;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.font = `600 ${Math.max(4, Math.min(lh * 0.16, lw * 0.06, 12))}px "Segoe UI Variable Text", system-ui, sans-serif`;
+        ctx.fillText(('Video · ' + (layer.name || asset?.uri?.split('/').pop() || layer.sourceAssetId || layer.id || 'clip')).slice(0, 44), x + lw / 2, y + lh / 2, Math.max(1, lw * 0.9));
+        if (Number.isFinite(layer.inFrame)) {
+          ctx.fillStyle = accHex; ctx.textAlign = 'right'; ctx.textBaseline = 'top';
+          ctx.font = `500 ${Math.max(4, Math.min(9, lh * 0.1))}px "Cascadia Mono", monospace`;
+          ctx.fillText(`in ${layer.inFrame}f`, x + lw - lw * 0.03, y + lh * 0.18, lw * 0.4);
+        }
+        drewContent = true;
+      } else if (kind === '3d') {
+        const content = layer.content || {};
+        const color = safeHex(content.color, accHex);
+        const primitive = content.primitive || 'cube';
+        let ry = layerFrame * 0.02, rx = 0.35, rz = 0;
+        const keys = Array.isArray(content.keyframes) ? content.keyframes.filter(k => k && Array.isArray(k.rotation)) : [];
+        if (keys.length) {
+          const sorted = [...keys].sort((a, b) => (Number(a.frame) || 0) - (Number(b.frame) || 0));
+          let a = sorted[0], b = sorted[sorted.length - 1];
+          for (let i = 0; i < sorted.length - 1; i++) {
+            if (layerFrame >= (Number(sorted[i].frame) || 0) && layerFrame <= (Number(sorted[i + 1].frame) || 0)) { a = sorted[i]; b = sorted[i + 1]; break; }
+          }
+          const fa = Number(a.frame) || 0, fb = Number(b.frame) || 0;
+          const t = fb > fa ? Math.max(0, Math.min(1, (layerFrame - fa) / (fb - fa))) : 0;
+          const lerp = k => (Number(a.rotation?.[k]) || 0) + ((Number(b.rotation?.[k]) || 0) - (Number(a.rotation?.[k]) || 0)) * t;
+          rx = lerp(0); ry = lerp(1); rz = lerp(2);
+        }
+        const radius = Math.min(lw, lh) * 0.3;
+        ctx.strokeStyle = color; ctx.fillStyle = color;
+        ctx.lineWidth = Math.max(1, Math.min(lw, lh) * 0.018);
+        if (primitive === 'uv_sphere') {
+          ctx.beginPath(); ctx.arc(x + lw / 2, y + lh / 2, radius, 0, Math.PI * 2); ctx.stroke();
+          ctx.beginPath(); ctx.ellipse(x + lw / 2, y + lh / 2, radius, Math.max(1, radius * Math.abs(Math.cos(ry || 0.35))), 0, 0, Math.PI * 2); ctx.stroke();
+        } else if (primitive === 'cone') {
+          ctx.beginPath();
+          ctx.moveTo(x + lw / 2, y + lh / 2 - radius);
+          ctx.lineTo(x + lw / 2 + radius * 0.8, y + lh / 2 + radius * 0.7);
+          ctx.lineTo(x + lw / 2 - radius * 0.8, y + lh / 2 + radius * 0.7);
+          ctx.closePath(); ctx.stroke();
+        } else {
+          const verts = [[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]];
+          const cy = Math.cos(ry), sy = Math.sin(ry), cx = Math.cos(rx), sx = Math.sin(rx), cz = Math.cos(rz), sz = Math.sin(rz);
+          const pts = verts.map(([vx, vy, vz]) => {
+            let X = vx * cy + vz * sy; let Z = -vx * sy + vz * cy;
+            let Y = vy * cx - Z * sx; Z = vy * sx + Z * cx;
+            const X2 = X * cz - Y * sz; const Y2 = X * sz + Y * cz;
+            const persp = 3 / (3 + Z);
+            return [x + lw / 2 + X2 * radius * persp, y + lh / 2 + Y2 * radius * persp];
+          });
+          const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+          ctx.beginPath();
+          for (const [i, j] of edges) { ctx.moveTo(pts[i][0], pts[i][1]); ctx.lineTo(pts[j][0], pts[j][1]); }
+          ctx.stroke();
+        }
+        const particles = content.particles;
+        if (particles && Number(particles.count) > 0) {
+          ctx.fillStyle = safeHex(particles.color, color);
+          const count = Math.min(80, Math.max(6, Math.round(Number(particles.count) / 4)));
+          for (let i = 0; i < count; i++) {
+            const a = (i * 2.399963 + layerFrame * 0.02) % (Math.PI * 2);
+            const rr = radius * (0.5 + ((i * 37) % 100) / 140);
+            ctx.beginPath(); ctx.arc(x + lw / 2 + Math.cos(a) * rr, y + lh / 2 + Math.sin(a) * rr * 0.7, 1.3, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+        ctx.fillStyle = txtHex; ctx.globalAlpha = opacity * 0.7;
+        ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+        ctx.font = `500 ${Math.max(4, Math.min(10, lh * 0.09))}px "Segoe UI Variable Text", system-ui, sans-serif`;
+        ctx.fillText('3D · ' + primitive, x, y + lh, lw);
+        ctx.globalAlpha = opacity;
+        drewContent = true;
+      } else if (kind === 'chart') {
+        const content = layer.content || {};
+        const chartColor = safeHex(layer.style?.color || content.color, accHex);
+        const title = content.title || layer.name || '';
+        let values = null;
+        if (Array.isArray(content.data) && content.data.length) {
+          values = content.data.map(d => {
+            const raw = d && typeof d === 'object' ? (d[content.yKey] ?? d.value) : d;
+            return Number.isFinite(Number(raw)) ? Number(raw) : 0;
+          });
+        } else if (content.audioEnvelope) {
+          const envAsset = assetById(proj, content.audioEnvelope);
+          const envUrl = mediaUrlForAsset(proj, envAsset);
+          const entry = envUrl ? loadPreviewJson(envUrl, redraw) : null;
+          const windows = Array.isArray(entry?.data?.windows) ? entry.data.windows : null;
+          if (entry?.status === 'loaded' && windows?.length) {
+            const maxFrame = Math.max(1, Number(entry.data.durationFrames) || 1);
+            const barCount = Math.max(12, Math.min(40, Math.round(lw / 9)));
+            values = [];
+            for (let i = 0; i < barCount; i++) {
+              const f0 = (i / barCount) * maxFrame;
+              const f1 = ((i + 1) / barCount) * maxFrame;
+              const hits = windows.filter(win => win && Number(win.endFrame) > f0 && Number(win.startFrame) < f1);
+              const rms = hits.length
+                ? hits.reduce((sum, win) => sum + (Number.isFinite(Number(win.rmsDb)) ? Number(win.rmsDb) : -60), 0) / hits.length
+                : -60;
+              values.push(Math.max(0, Math.min(1, (rms + 60) / 60)));
+            }
+          }
+        }
+        if (values && values.length) {
+          const padTop = title ? lh * 0.16 : 0;
+          const baseY = y + lh * 0.88;
+          const usableH = Math.max(1, lh - padTop - lh * 0.12);
+          const maxAbs = Math.max(1e-9, ...values.map(v => Math.abs(v)));
+          const n = values.length;
+          const slot = lw / n;
+          if (content.chartType === 'line') {
+            ctx.strokeStyle = chartColor; ctx.fillStyle = chartColor;
+            ctx.lineWidth = Math.max(1, lw * 0.006);
+            ctx.beginPath();
+            values.forEach((v, i) => {
+              const px = x + slot * (i + 0.5);
+              const py = baseY - (Math.abs(v) / maxAbs) * usableH;
+              if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+            });
+            ctx.stroke();
+            values.forEach((v, i) => {
+              const px = x + slot * (i + 0.5);
+              const py = baseY - (Math.abs(v) / maxAbs) * usableH;
+              ctx.beginPath(); ctx.arc(px, py, Math.max(1.2, lw * 0.008), 0, Math.PI * 2); ctx.fill();
+            });
+          } else {
+            const gap = Math.min(slot * 0.35, 4);
+            const bw = Math.max(1, slot - gap);
+            const grow = Math.min(1, Math.max(0.15, (layerFrame + 1) / Math.max(1, Math.min(18, lDur))));
+            ctx.fillStyle = chartColor;
+            values.forEach((v, i) => {
+              const bh = Math.max(1, (Math.abs(v) / maxAbs) * usableH);
+              ctx.fillRect(x + slot * i + gap / 2, baseY - bh * grow, bw, bh * grow);
+            });
+          }
+          if (title) {
+            ctx.fillStyle = txtHex; ctx.globalAlpha = opacity * 0.82;
+            ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+            ctx.font = `600 ${Math.max(4, Math.min(11, lh * 0.11))}px "Segoe UI Variable Text", system-ui, sans-serif`;
+            ctx.fillText(String(title).slice(0, 64), x, y, lw);
+            ctx.globalAlpha = opacity;
+          }
+          drewContent = true;
+        } else if (content.audioEnvelope) {
+          drawPlaceholder(ctx, x, y, lw, lh, 'Chart · waiting for envelope data', txtHex);
+        } else {
+          drawPlaceholder(ctx, x, y, lw, lh, 'Chart · ' + (title || 'no data'), txtHex);
+        }
+        drewContent = true;
+      }
+      ctx.restore();
+    }
+
+    if (!drewContent && activeScene) {
+      ctx.fillStyle = txtHex;
+      ctx.globalAlpha = 0.82;
+      ctx.font = `600 ${Math.max(8, Math.round(Math.min(22, ch * 0.09)))}px "Segoe UI Variable Display", system-ui, sans-serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(String(activeScene.name || proj?.project?.name || 'Scene').slice(0, 48), cw / 2, ch * 0.5, cw * 0.82);
+      ctx.globalAlpha = 1;
+    }
+    const barH = Math.max(1.5, ch * 0.012);
+    ctx.fillStyle = accHex;
+    ctx.fillRect(0, ch - barH, Math.max(2, cw * Math.min(1, Math.max(0, frame / Math.max(1, totalFrames)))), barH);
+  }
+
+  function stopPlayback() {
+    state.playing = false;
+    if (state.rafId) { cancelAnimationFrame(state.rafId); state.rafId = null; }
+    const vid = document.getElementById('stage-video');
+    if (vid && !vid.paused) { try { vid.pause(); } catch {} }
+  }
+  function stopPlaybackIfHidden() {
+    if (state.view !== 'studio' || state.drawerTab !== 'preview') stopPlayback();
+  }
+  function togglePlayback() {
+    const vid = document.getElementById('stage-video');
+    if (vid) {
+      if (state.rafId) { cancelAnimationFrame(state.rafId); state.rafId = null; }
+      if (!vid.paused) { vid.pause(); state.playing = false; syncPlayUi(); return; }
+      if (vid.ended) { try { vid.currentTime = 0; } catch {} }
+      Promise.resolve(vid.play()).then(() => { state.playing = true; syncPlayUi(); }).catch(reportError);
+      return;
+    }
+    const selMedia = state.selectedMediaRel ? state.activeArtifacts.find(a => a.relPath === state.selectedMediaRel) : null;
+    if (selMedia?.kind === 'image') return; // static image artifact has no timeline playback
+    if (!state.activeProject) return;
+    if (state.playing) { stopPlayback(); syncPlayUi(); return; }
+    state.playing = true; state.lastTick = performance.now(); syncPlayUi();
+    const tick = now => {
+      if (!state.playing || !state.activeProject || state.view !== 'studio' || state.drawerTab !== 'preview') { state.rafId = null; return; }
+      const meta = projectMeta(state.activeProject);
+      const dt = Math.max(0, (now - state.lastTick) / 1000);
+      state.lastTick = now;
+      state.playFrame = (state.playFrame + dt * meta.fps) % Math.max(1, meta.totalFrames);
+      syncPlayUi();
+      state.rafId = requestAnimationFrame(tick);
+    };
+    state.rafId = requestAnimationFrame(tick);
+  }
+  function updateActiveSceneUi(index) {
+    state.selectedSceneIdx = index;
+    for (const b of document.querySelectorAll('.tl-clip[data-scene-idx]')) {
+      b.setAttribute('aria-pressed', String(Number(b.dataset.sceneIdx) === index));
+    }
+    const meta = state.activeProject ? projectMeta(state.activeProject) : null;
+    const sc = meta?.scenes?.[index];
+    const card = document.getElementById('scene-info-card');
+    if (card && sc) {
+      const title = card.querySelector('[data-scene-title]');
+      const intent = card.querySelector('[data-scene-intent]');
+      const metaLine = card.querySelector('[data-scene-meta]');
+      if (title) title.textContent = sc.name || sc.id || '';
+      if (intent) intent.textContent = sc.intent || 'No intent recorded.';
+      if (metaLine) metaLine.textContent = `${sc.durationFrames || 0}f · ${(sc.layers || []).map(l => l.kind || l.type || 'layer').join(', ')}`;
+    }
+  }
+  function syncTimeUi(meta) {
+    const { index } = sceneAtFrame(meta, state.playFrame);
+    if (index >= 0 && index !== state.selectedSceneIdx) updateActiveSceneUi(index);
+    const clampedFrame = Math.max(0, Math.min(meta.totalFrames, state.playFrame));
+    const pct = Math.max(0, Math.min(1, clampedFrame / Math.max(1, meta.totalFrames)));
+    const tc = document.getElementById('tr-tc-now');
+    if (tc) tc.textContent = fmtTc(clampedFrame, meta.fpsNum, meta.fpsDen);
+    const needle = document.getElementById('tl-needle');
+    if (needle) needle.style.left = `${(pct * 100).toFixed(3)}%`;
+    const scrub = document.getElementById('tr-scrub');
+    if (scrub) {
+      const rounded = Math.round(clampedFrame);
+      if (Number(scrub.value) !== rounded) scrub.value = String(rounded);
+      scrub.style.setProperty('--pct', `${(pct * 100).toFixed(2)}%`);
+      scrub.setAttribute('aria-valuetext', `${fmtTc(clampedFrame, meta.fpsNum, meta.fpsDen)} / ${fmtTc(meta.totalFrames, meta.fpsNum, meta.fpsDen)}`);
+    }
+  }
+  function syncPlayUi() {
+    const btn = document.getElementById('tr-play-btn');
+    if (btn) {
+      btn.replaceChildren(svg(state.playing ? I.pause : I.play, 12));
+      btn.setAttribute('aria-label', state.playing ? 'Pause preview' : 'Play preview');
+      btn.setAttribute('title', state.playing ? 'Pause' : 'Play');
+    }
+    if (!state.activeProject) return;
+    const meta = projectMeta(state.activeProject);
+    syncTimeUi(meta);
+    const c = document.getElementById('stage-canvas');
+    if (c) drawSceneFrame(c, state.activeProject, state.playFrame);
+  }
+
+  function applyLayoutVars() {
+    document.documentElement.style.setProperty('--drawer-w', state.drawerW + 'px');
+    document.documentElement.style.setProperty('--sidebar-w', state.sidebarW + 'px');
+  }
+  function persistWidth(key, value) {
+    try { localStorage.setItem(key, String(Math.round(value))); } catch {}
+  }
+  function setDrawerTab(tab) {
+    const next = tab || null;
+    if (next !== 'preview') stopPlayback();
+    state.drawerTab = next;
+    syncChrome(); render();
+  }
+  function openDialog(dlg) {
+    if (dlg && !dlg.open && typeof dlg.showModal === 'function') dlg.showModal();
+  }
+  async function confirmDiscardWorkbench() {
+    if (!state.workbenchDirty) return true;
+    return confirmAction({
+      title: 'Discard unsaved IR changes?',
+      message: 'Your edits in the IR Editor have not been saved to project.json.',
+      confirmLabel: 'Discard changes'
+    });
+  }
+  function confirmAction({ title = 'Are you sure?', message = '', confirmLabel = 'Confirm', danger = true } = {}) {
+    const dlg = document.getElementById('confirm-dialog');
+    if (!dlg || typeof dlg.showModal !== 'function') return Promise.resolve(window.confirm(message || title));
+    const titleEl = document.getElementById('confirm-title');
+    const msgEl = document.getElementById('confirm-message');
+    const okBtn = document.getElementById('confirm-ok-btn');
+    const cancelBtn = document.getElementById('confirm-cancel-btn');
+    titleEl.textContent = title;
+    msgEl.textContent = message;
+    okBtn.textContent = confirmLabel;
+    okBtn.className = 'btn btn-primary' + (danger ? ' btn-danger-solid' : '');
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        okBtn.removeEventListener('click', onOk);
+        cancelBtn.removeEventListener('click', onCancel);
+        dlg.removeEventListener('close', onClose);
+        if (dlg.open) dlg.close();
+        resolve(value);
+      };
+      const onOk = () => finish(true);
+      const onCancel = () => finish(false);
+      const onClose = () => finish(false);
+      okBtn.addEventListener('click', onOk);
+      cancelBtn.addEventListener('click', onCancel);
+      dlg.addEventListener('close', onClose);
+      openDialog(dlg);
+      cancelBtn.focus();
+    });
+  }
+  // Makes a non-button element operable by keyboard as a button.
+  function activatable(onActivate) {
+    return {
+      role: 'button', tabindex: '0', onclick: onActivate,
+      onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onActivate(e); } }
+    };
+  }
+
+  function draftKey() { return state.activeSessionId || '__new__'; }
+  function restoreComposerDraft(text) {
+    const key = draftKey();
+    if (text) state.composerDrafts.set(key, text);
+    const ta = document.getElementById('composer-input');
+    if (ta && text && !ta.value) ta.value = text;
+  }
+  // Remembers which control inside the workspace had focus so a full re-render can put focus back.
+  function captureFocus() {
+    const active = document.activeElement;
+    if (!active || active === document.body || !root.contains(active)) return null;
+    let selector = null;
+    if (active.id) selector = '#' + CSS.escape(active.id);
+    else if (active.getAttribute('data-focus-key')) selector = '[data-focus-key="' + CSS.escape(active.getAttribute('data-focus-key')) + '"]';
+    if (!selector) return null;
+    const info = { selector, start: null, end: null };
+    try { if (typeof active.selectionStart === 'number') { info.start = active.selectionStart; info.end = active.selectionEnd; } } catch {}
+    return info;
+  }
+  function restoreFocus(info) {
+    if (!info) return;
+    const node = root.querySelector(info.selector);
+    if (!node || typeof node.focus !== 'function' || node.disabled) return;
+    node.focus({ preventScroll: true });
+    if (info.start !== null && typeof node.setSelectionRange === 'function') {
+      try { node.setSelectionRange(info.start, info.end); } catch {}
+    }
+  }
+
+  function isNearBottom(node, threshold = 80) {
+    if (!node) return true;
+    return node.scrollHeight - node.scrollTop - node.clientHeight <= threshold;
+  }
+
   function syncChrome() {
-    for (const tab of document.querySelectorAll('.nav-tab')) {
-      tab.setAttribute('aria-current', tab.dataset.view === state.view ? 'page' : 'false');
+    shell.classList.toggle('sb-closed', !state.sidebarOpen);
+    sbOpenBtn.hidden = state.sidebarOpen;
+    applyLayoutVars();
+    syncMobileChrome();
+
+    for (const b of document.querySelectorAll('[data-nav]')) {
+      b.setAttribute('aria-current', b.dataset.nav === state.view ? 'page' : 'false');
     }
-    const projects = state.overview?.projects || [];
-    projectSelect.replaceChildren(
-      el('option', { value: '', text: 'No project' }),
-      ...projects.map(p => el('option', { value: p.id, text: `${p.name || p.id}`, selected: p.id === state.activeProjectId }))
-    );
-    const llm = state.providers?.slots?.find(s => s.id === 'llm');
-    vaultStatus.textContent = 'Vault: ' + (state.providers?.secretBackend || 'locked');
-    modelStatus.textContent = llm ? `${llm.provider} / ${state.activeSession?.model || llm.model || 'unset'}` : 'Model: —';
-    const usage = state.activeSession?.usage;
-    usageStatus.textContent = usage ? `Tokens: ${(usage.inputTokens || 0) + (usage.outputTokens || 0)}` : 'Tokens: 0';
-    versionStatus.textContent = 'v' + (state.overview?.version || '1.0.0-alpha.1');
+    const isStudio = state.view === 'studio';
+    drawerPills.hidden = !isStudio || !state.token;
+    for (const p of drawerPills.querySelectorAll('[data-drawer]')) {
+      p.setAttribute('aria-pressed', String(state.drawerTab === p.dataset.drawer));
+    }
+
+    if (state.view === 'studio') {
+      headerTitle.textContent = state.activeSession?.title || 'New thread';
+      const activeP = (state.overview?.projects || []).find(p => p.id === state.activeProjectId);
+      headerProjPill.hidden = !activeP || !state.activeSession?.messages?.length;
+      headerProjPill.textContent = activeP ? activeP.name || activeP.id : '';
+    } else if (state.view === 'projects') {
+      headerTitle.textContent = 'Projects'; headerProjPill.hidden = true;
+    } else if (state.view === 'workbench') {
+      headerTitle.textContent = state.activeProjectId ? `${state.activeProjectId} / project.json` : 'IR Editor';
+      headerProjPill.hidden = true;
+    } else if (state.view === 'settings') {
+      headerTitle.textContent = 'Settings'; headerProjPill.hidden = true;
+    }
+
     if (state.doctor) {
-      const avail = (state.doctor.checks || []).filter(c => c.available).length;
-      const missing = (state.doctor.missing || []).length;
-      engineStatus.textContent = missing ? `Engines: ${avail} ok, ${missing} missing` : `Engines: ${avail} ready`;
+      const ok = (state.doctor.checks || []).filter(c => c.available).length;
+      const miss = (state.doctor.missing || []).length;
+      sbStatusDot.className = 'dot ' + (miss ? '' : 'ok');
+      sbStatusText.textContent = miss ? `${ok} ready · ${miss} missing` : `${ok} engines ready`;
     }
+    renderSidebarTree();
+  }
+
+  function renderSidebarTree() {
+    if (!state.token) { sbTree.replaceChildren(); return; }
+    const projects = state.overview?.projects || [];
+    const byProj = new Map();
+    const ungrouped = [];
+    for (const s of state.sessions) {
+      if (s.projectId && projects.some(p => p.id === s.projectId)) {
+        const arr = byProj.get(s.projectId) || []; arr.push(s); byProj.set(s.projectId, arr);
+      } else ungrouped.push(s);
+    }
+
+    const nodes = [];
+    if (ungrouped.length) {
+      nodes.push(el('div', { class: 'sb-section-head', text: 'Threads' }));
+      for (const s of ungrouped) nodes.push(buildThreadRow(s));
+    }
+    nodes.push(el('div', { class: 'sb-section-head' }, [
+      el('span', { text: 'Projects' }),
+      el('button', { type: 'button', class: 'sb-proj-add', style: 'opacity:1', title: 'New project', 'aria-label': 'New project', onclick: () => openDialog(npDialog) }, svg(I.plus, 12))
+    ]));
+    for (const p of projects) {
+      const threads = byProj.get(p.id) || [];
+      const isOpen = state.expandedProjects.has(p.id);
+      nodes.push(el('div', { class: 'sb-group' }, [
+        el('div', { class: 'sb-proj-row', 'data-active': String(p.id === state.activeProjectId) }, [
+          el('button', { type: 'button', class: 'sb-proj-toggle', 'aria-expanded': String(isOpen), onclick: runAction(async () => {
+            if (state.streaming && p.id !== state.activeProjectId) { toast('A turn is running — stop it before switching projects.', ''); return; }
+            const wasOpen = state.expandedProjects.has(p.id);
+            if (wasOpen) state.expandedProjects.delete(p.id);
+            else state.expandedProjects.add(p.id);
+            await switchProjectContext(p.id);
+            if (wasOpen) state.expandedProjects.delete(p.id); // collapsing the active project sticks
+            if (state.view !== 'studio') state.view = 'studio';
+            syncChrome(); render();
+          }) }, [
+            svg(isOpen ? I.chevD : I.chevR, 12),
+            svg(I.folder, 13),
+            el('span', { class: 'sb-proj-name', text: p.name || p.id }),
+            p.deliveryStatus === 'accepted' ? el('span', { class: 'dot ok', title: 'Accepted' }) : null
+          ]),
+          el('button', { type: 'button', class: 'sb-proj-add', title: `New thread in ${p.id}`, 'aria-label': `New thread in ${p.id}`, onclick: runAction(e => { e.stopPropagation(); return createNewThread(p.id); }) }, svg(I.plus, 11))
+        ]),
+        ...(isOpen ? threads.map(buildThreadRow) : [])
+      ]));
+    }
+    sbTree.replaceChildren(...nodes);
+  }
+
+  function buildThreadRow(s) {
+    const active = s.id === state.activeSessionId && state.view === 'studio';
+    return el('div', { class: 'sb-thread' }, [
+      el('button', { type: 'button', class: 'sb-thread-open', 'aria-current': String(active), onclick: runAction(async () => {
+        if (state.streaming && s.id !== state.activeSessionId) { toast('A turn is running — stop it before switching threads.', ''); return; }
+        state.view = 'studio';
+        await selectSession(s.id);
+      }) }, [
+        el('span', { class: 'dot ' + (s.hasPendingApproval ? '' : 'idle') }),
+        el('span', { class: 'sb-thread-title', text: s.title || s.id })
+      ]),
+      el('button', { type: 'button', class: 'sb-thread-del', title: 'Delete thread', 'aria-label': `Delete thread ${s.title || s.id}`, onclick: runAction(async () => {
+        if (state.streaming && state.activeSessionId === s.id) { toast('A turn is running — stop it before deleting this thread.', ''); return; }
+        const ok = await confirmAction({
+          title: 'Delete thread?',
+          message: `“${s.title || s.id}” and its message history will be permanently removed.`,
+          confirmLabel: 'Delete'
+        });
+        if (!ok) return;
+        await api('DELETE', '/api/chat/sessions/' + encodeURIComponent(s.id));
+        if (state.activeSessionId === s.id) {
+          state.activeSessionId = null; state.activeSession = null;
+          state.partialReply = null; state.lastError = null;
+        }
+        await refreshSessions();
+        syncChrome(); render();
+        toast('Thread deleted.', 'ok');
+      }) }, svg(I.x, 10))
+    ]);
+  }
+
+  function syncModelDropdown() {
+    const sel = document.querySelector('.c-model-select');
+    if (!sel || !state.llmModels.length) return;
+    const llmSlot = state.providers?.slots?.find(x => x.id === 'llm');
+    const activeMod = state.activeSession?.model || llmSlot?.model || sel.value || '';
+    sel.replaceChildren(...state.llmModels.map(m => el('option', { value: m.id, text: m.label || m.id, selected: m.id === activeMod })));
   }
 
   async function bootstrap() {
     try {
-      if (desktop && typeof desktop.getRuntimeConnection === 'function') {
-        const info = await desktop.getRuntimeConnection();
-        state.token = info.token;
-      }
-      if (!state.token) {
-        connDot.className = 'status-dot';
-        connLabel.textContent = 'Locked';
-        authStatusBtn.hidden = false;
-        if (!unlockDialog.open) unlockDialog.showModal();
-        render();
-        return;
-      }
-
-      // Establish HttpOnly media cookie so <video>/<img> stream smoothly with HTTP Range.
+      state.bootstrapError = null;
+      if (desktop?.getRuntimeConnection) state.token = (await desktop.getRuntimeConnection()).token;
+      if (!state.token) { authStatusBtn.hidden = false; openDialog(unlockDialog); syncChrome(); render(); return; }
       await api('POST', '/api/auth/media-cookie').catch(() => {});
-
       const [overview, providers, models, templates, commands, sessionsRes] = await Promise.all([
-        api('GET', '/api/overview'),
-        api('GET', '/api/providers'),
-        api('GET', '/api/models'),
-        api('GET', '/api/templates'),
-        api('GET', '/api/chat/commands'),
-        api('GET', '/api/chat/sessions')
+        api('GET', '/api/overview'), api('GET', '/api/providers'), api('GET', '/api/models'),
+        api('GET', '/api/templates'), api('GET', '/api/chat/commands'), api('GET', '/api/chat/sessions')
       ]);
-
-      state.overview = overview;
-      state.providers = providers;
-      state.models = models;
-      state.templates = templates.templates || [];
-      state.commands = commands.commands || [];
-      state.sessions = sessionsRes.sessions || [];
-      connDot.className = 'status-dot ok';
-      connLabel.textContent = 'Ready';
+      state.overview = overview; state.providers = providers; state.models = models;
+      state.templates = templates.templates || []; state.commands = commands.commands || []; state.sessions = sessionsRes.sessions || [];
       authStatusBtn.hidden = true;
-
       npTemplate.replaceChildren(
-        el('option', { value: 'blank', text: 'Blank Canvas (1920×1080)' }),
-        ...state.templates.map(t => el('option', { value: t.id, text: `${t.name} (${t.width}×${t.height}, ${t.sceneCount} scenes)` }))
+        el('option', { value: 'blank', text: 'Blank 16:9 Canvas (1920×1080)' }),
+        ...state.templates.map(t => el('option', { value: t.id, text: `${t.name} (${t.width}×${t.height})` }))
       );
-
-      if (!state.activeSessionId && state.sessions.length) {
-        await selectSession(state.sessions[0].id, false);
-      }
-      if (!state.activeProjectId && overview.projects?.length) {
-        await selectProject(overview.projects[0].id, false);
-      }
-
-      syncChrome();
-      render();
-
-      // Background non-blocking fetches for doctor & live provider models
-      api('GET', '/api/doctor').then(d => { state.doctor = d; syncChrome(); }).catch(() => {});
-      refreshLlmModels();
+      if (!state.activeProjectId && overview.projects?.length) await selectProject(overview.projects[0].id, false);
+      if (!state.activeSessionId && state.sessions.length) await selectSession(state.sessions[0].id, false);
+      syncChrome(); render();
+      api('GET', '/api/doctor').then(d => {
+        state.doctor = d; state.doctorError = null; syncChrome();
+        if (state.view === 'settings' && state.settingsTab === 'engines') render();
+      }).catch(err => {
+        state.doctorError = err?.message || 'Diagnostics check failed.';
+        if (state.view === 'settings' && state.settingsTab === 'engines') render();
+      });
+      api('GET', '/api/chat/models').then(r => {
+        state.llmModels = r.models || [];
+        if (document.querySelector('.c-model-select')) syncModelDropdown();
+        else if (!state.streaming && document.activeElement?.id !== 'composer-input') render();
+      }).catch(() => {});
     } catch (err) {
-      connDot.className = 'status-dot err';
-      connLabel.textContent = 'Auth error';
-      if (!desktop) {
-        sessionStorage.removeItem(TOKEN_KEY);
-        state.token = '';
-        authStatusBtn.hidden = false;
-        if (!unlockDialog.open) unlockDialog.showModal();
-      }
-      showBanner(err.message, 'err');
-      render();
+      state.bootstrapError = err?.message || 'Unable to connect to the local Motion Studio runtime.';
+      if (!desktop) { sessionStorage.removeItem(TOKEN_KEY); state.token = ''; authStatusBtn.hidden = false; openDialog(unlockDialog); }
+      toast(state.bootstrapError, 'err'); syncChrome(); render();
     }
-  }
-
-  async function refreshLlmModels() {
-    try {
-      const res = await api('GET', '/api/chat/models');
-      state.llmModels = res.models || [];
-      if (state.view === 'studio') syncChrome();
-    } catch {}
   }
 
   async function selectProject(projectId, rerender = true) {
+    const seq = ++state.projectSeq;
+    stopPlayback(); state.playFrame = 0;
     if (!projectId) {
-      state.activeProjectId = null;
-      state.activeProject = null;
-      state.activeArtifacts = [];
-      state.activeQa = null;
-      state.selectedMediaRel = null;
-      state.selectedSceneIdx = 0;
-      syncChrome();
-      if (rerender) render();
+      state.activeProjectId = null; state.activeProject = null; state.activeArtifacts = []; state.selectedMediaRel = null;
+      if (rerender) { syncChrome(); render(); }
       return;
     }
-    const [full, arts] = await Promise.all([
-      api('GET', '/api/projects/' + encodeURIComponent(projectId)),
-      api('GET', '/api/projects/' + encodeURIComponent(projectId) + '/artifacts')
-    ]);
-    state.activeProjectId = projectId;
-    state.activeProject = full.project;
-    state.workbenchText = JSON.stringify(full.project, null, 2);
-    state.activeArtifacts = arts.artifacts || [];
-    state.selectedSceneIdx = 0;
-    const firstVideo = state.activeArtifacts.find(a => a.kind === 'video');
-    state.selectedMediaRel = firstVideo ? firstVideo.relPath : null;
-    state.activeQa = null;
-    syncChrome();
-    if (rerender) render();
+    const [full, arts] = await Promise.all([api('GET', '/api/projects/' + encodeURIComponent(projectId)), api('GET', '/api/projects/' + encodeURIComponent(projectId) + '/artifacts')]);
+    if (seq !== state.projectSeq) return; // a newer project selection won the race
+    state.activeProjectId = projectId; state.activeProject = full.project; state.expandedProjects.add(projectId);
+    state.workbenchText = JSON.stringify(full.project, null, 2); state.workbenchOut = null; state.workbenchDirty = false;
+    state.activeArtifacts = arts.artifacts || []; state.selectedSceneIdx = 0; state.activeQa = null;
+    state.selectedMediaRel = null; // live IR canvas is the default preview; rendered outputs are listed in the source switcher
+    if (rerender) { syncChrome(); render(); }
+  }
+
+  // User-initiated project switch: also move the thread view to that project's latest thread (or a new one).
+  async function switchProjectContext(projectId) {
+    if (state.streaming) { toast('A turn is running — stop it before switching projects.', ''); return false; }
+    if (projectId !== state.activeProjectId && !(await confirmDiscardWorkbench())) return false;
+    await selectProject(projectId, false);
+    const s = state.activeSession;
+    if (s && s.projectId && s.projectId !== projectId) {
+      const next = state.sessions.find(x => x.projectId === projectId);
+      if (next) await selectSession(next.id, false);
+      else {
+        state.activeSessionId = null; state.activeSession = null;
+        state.lastError = null; state.lastNotice = null; state.partialReply = null;
+      }
+    }
+    return true;
   }
 
   async function selectSession(sessionId, rerender = true) {
+    if (state.streaming && sessionId !== state.activeSessionId) { toast('A turn is running — stop it before switching threads.', ''); return; }
+    const seq = ++state.sessionSeq;
     if (!sessionId) {
-      state.activeSessionId = null;
-      state.activeSession = null;
-      if (rerender) render();
+      state.activeSessionId = null; state.activeSession = null;
+      if (rerender) { syncChrome(); render(); }
       return;
     }
     const data = await api('GET', '/api/chat/sessions/' + encodeURIComponent(sessionId));
-    state.activeSessionId = sessionId;
-    state.activeSession = data.session;
+    if (seq !== state.sessionSeq) return;
     if (data.session?.projectId && data.session.projectId !== state.activeProjectId) {
-      await selectProject(data.session.projectId, false).catch(() => {});
+      if (!(await confirmDiscardWorkbench())) return;
+      try {
+        await selectProject(data.session.projectId, false);
+      } catch (err) {
+        reportError(new Error(`Could not load project "${data.session.projectId}": ${err?.message || err}`));
+        state.activeProjectId = null; state.activeProject = null; state.activeArtifacts = []; state.selectedMediaRel = null;
+      }
     }
-    syncChrome();
-    if (rerender) render();
+    state.activeSessionId = sessionId; state.activeSession = data.session;
+    state.lastError = null; state.lastNotice = null; state.partialReply = null;
+    if (rerender) { syncChrome(); render(); }
   }
 
   async function ensureSession() {
-    if (state.activeSession) return state.activeSession;
-    const res = await api('POST', '/api/chat/sessions', {
-      projectId: state.activeProjectId || null,
-      mode: 'build',
-      permissionMode: 'ask'
-    });
-    state.activeSession = res.session;
-    state.activeSessionId = res.session.id;
-    state.sessions = (await api('GET', '/api/chat/sessions')).sessions || [];
-    return res.session;
-  }
-
-  async function refreshSessions() {
-    const res = await api('GET', '/api/chat/sessions');
-    state.sessions = res.sessions || [];
-  }
-
-  async function createNewChat() {
-    const res = await api('POST', '/api/chat/sessions', {
-      projectId: state.activeProjectId || null,
-      mode: state.activeSession?.mode || 'build',
-      permissionMode: state.activeSession?.permissionMode || 'ask'
-    });
-    state.activeSession = res.session;
-    state.activeSessionId = res.session.id;
-    state.view = 'studio';
-    await refreshSessions();
-    syncChrome();
-    render();
-    document.getElementById('chat-composer-input')?.focus();
-  }
-
-  async function handleSlashCommand(raw) {
-    const match = /^\/([a-z][a-z0-9-]{0,31})(?:\s+([\s\S]*))?$/.exec(raw.trim());
-    if (!match) return false;
-    const name = match[1].toLowerCase();
-    const arg = (match[2] || '').trim();
-    const cmd = state.commands.find(c => c.name === name);
-    if (!cmd) return false;
-
-    if (cmd.kind === 'mode') {
-      const s = await ensureSession();
-      const updated = await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(s.id), { mode: cmd.value });
-      state.activeSession = updated.session;
-      showBanner(`Switched to ${cmd.value.toUpperCase()} mode.`, 'ok');
-      render();
-      return true;
-    }
-    if (cmd.kind === 'permission') {
-      const s = await ensureSession();
-      const updated = await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(s.id), { permissionMode: cmd.value });
-      state.activeSession = updated.session;
-      showBanner(`Permission mode set to ${cmd.value}.`, 'ok');
-      render();
-      return true;
-    }
-    if (cmd.kind === 'view') {
-      state.view = cmd.view;
-      syncChrome();
-      render();
-      return true;
-    }
-    if (cmd.kind === 'action') {
-      if (cmd.action === 'compact' && state.activeSession) {
-        const res = await api('POST', '/api/chat/sessions/' + encodeURIComponent(state.activeSession.id) + '/compact');
-        state.activeSession = res.session;
-        showBanner(`Compacted session (${res.before} → ${res.after} messages).`, 'ok');
-        render();
-        return true;
-      }
-      if (cmd.action === 'fork' && state.activeSession) {
-        const res = await api('POST', '/api/chat/sessions/' + encodeURIComponent(state.activeSession.id) + '/fork', {});
-        await refreshSessions();
-        state.activeSession = res.session;
-        state.activeSessionId = res.session.id;
-        showBanner(`Forked session "${res.session.title}".`, 'ok');
-        render();
-        return true;
-      }
-      if (cmd.action === 'doctor') {
-        const d = await api('GET', '/api/doctor');
-        state.doctor = d;
+    const want = state.activeProjectId || null;
+    let s = state.activeSession;
+    if (s && (s.projectId || null) !== want) {
+      const empty = !(Array.isArray(s.messages) && s.messages.length) && !s.pendingApproval;
+      if (empty) {
+        // An empty thread follows the active project instead of silently sending turns to the old one.
+        const updated = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(s.id), { projectId: want })).session;
+        state.activeSession = updated;
+        state.sessions = state.sessions.map(x => x.id === updated.id ? { ...x, projectId: updated.projectId, title: updated.title || x.title } : x);
         syncChrome();
-        const ready = (d.checks || []).filter(c => c.available).map(c => c.name).join(', ');
-        showBanner(`Doctor ready: ${ready || 'none'} · Missing: ${(d.missing || []).join(', ') || 'none'}.`, d.missing?.length ? '' : 'ok');
-        return true;
+        return updated;
       }
-      if (cmd.action === 'help') {
-        showBanner(state.commands.map(c => '/' + c.name).join('  '), '');
-        return true;
-      }
+      s = null; // thread already has history for another project: start a fresh one bound to this project
     }
-    if (cmd.kind === 'prompt') {
-      const prompt = cmd.template + (arg ? arg : '');
-      await sendChatMessage(prompt);
-      return true;
+    if (s) return s;
+    const res = await api('POST', '/api/chat/sessions', { projectId: want, mode: 'build', permissionMode: 'ask' });
+    state.activeSession = res.session; state.activeSessionId = res.session.id;
+    refreshSessions().catch(() => {}); syncChrome(); return res.session;
+  }
+  async function refreshSessions() { state.sessions = (await api('GET', '/api/chat/sessions')).sessions || []; }
+
+  async function createNewThread(projectId = state.activeProjectId) {
+    if (state.streaming) { toast('A turn is running — stop it before starting a new thread.', ''); return; }
+    if (projectId && projectId !== state.activeProjectId) {
+      await selectProject(projectId, false).catch(err => { reportError(err); return; });
+      if (state.activeProjectId !== projectId) return;
     }
+    state.activeSessionId = null; state.activeSession = null;
+    state.lastError = null; state.lastNotice = null; state.partialReply = null;
+    state.composerDrafts.delete('__new__');
+    state.view = 'studio'; syncChrome(); render();
+    requestAnimationFrame(() => document.getElementById('composer-input')?.focus());
+  }
+
+  async function handleSlash(raw) {
+    const m = /^\/([a-z][a-z0-9-]{0,31})(?:\s+([\s\S]*))?$/.exec(raw.trim());
+    if (!m) return false;
+    const cmd = state.commands.find(c => c.name === m[1].toLowerCase());
+    if (!cmd) return false;
+    const arg = (m[2] || '').trim();
+    if (cmd.kind === 'mode') { const s = await ensureSession(); state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(s.id), { mode: cmd.value })).session; toast(`Mode: ${cmd.value}`, 'ok'); render(); return true; }
+    if (cmd.kind === 'permission') { const s = await ensureSession(); state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(s.id), { permissionMode: cmd.value })).session; toast(`Approvals: ${cmd.value}`, 'ok'); render(); return true; }
+    if (cmd.kind === 'view') { state.view = 'settings'; state.settingsTab = cmd.view === 'models' ? 'models' : 'llm'; syncChrome(); render(); return true; }
+    if (cmd.kind === 'action') {
+      if (cmd.action === 'compact' && state.activeSession) { const r = await api('POST', '/api/chat/sessions/' + encodeURIComponent(state.activeSession.id) + '/compact'); state.activeSession = r.session; toast(`Compacted ${r.before} → ${r.after}`, 'ok'); render(); return true; }
+      if (cmd.action === 'fork' && state.activeSession) { const r = await api('POST', '/api/chat/sessions/' + encodeURIComponent(state.activeSession.id) + '/fork', {}); await refreshSessions(); state.activeSession = r.session; state.activeSessionId = r.session.id; toast('Thread forked.', 'ok'); syncChrome(); render(); return true; }
+      if (cmd.action === 'doctor') { state.doctor = await api('GET', '/api/doctor'); syncChrome(); toast(`Ready: ${(state.doctor.checks || []).filter(c => c.available).map(c => c.name).join(', ')}`, 'ok'); return true; }
+      if (cmd.action === 'help') { toast(state.commands.map(c => '/' + c.name).join(' · ')); return true; }
+    }
+    if (cmd.kind === 'prompt') { await sendMessage(cmd.template + arg); return true; }
     return false;
   }
 
-  async function runNdjsonTurn(url, payload) {
-    const s = state.activeSession;
-    state.streaming = true;
-    state.streamText = '';
-    state.streamReasoning = '';
-    state.streamTools = [];
-    render();
-    scrollChatBottom();
+  function splitThinkTags(raw) {
+    let think = '', visible = '', s = String(raw || '');
+    while (true) {
+      const start = s.indexOf('<think>');
+      if (start < 0) { visible += s; break; }
+      visible += s.slice(0, start);
+      const end = s.indexOf('</think>', start + 7);
+      if (end < 0) { think += s.slice(start + 7); break; }
+      think += s.slice(start + 7, end);
+      s = s.slice(end + 8);
+    }
+    return { think, visible };
+  }
 
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer ' + state.token,
-          'Content-Type': 'application/json',
-          Accept: 'application/x-ndjson'
-        },
-        body: JSON.stringify(payload)
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || `HTTP ${res.status}`);
+  function clearStreamTimers() {
+    if (state.streamTickTimer) { clearInterval(state.streamTickTimer); state.streamTickTimer = null; }
+    if (state.streamDrainTimer) { clearInterval(state.streamDrainTimer); state.streamDrainTimer = null; }
+  }
+
+  function startStreamVisuals() {
+    clearStreamTimers();
+    state.streamTickTimer = setInterval(() => {
+      if (!state.streaming) return;
+      const elT = document.getElementById('live-elapsed');
+      if (elT) elT.textContent = ((Date.now() - state.streamStartedAt) / 1000).toFixed(1) + 's';
+    }, 100);
+    let lastReasonLen = 0;
+    const pump = () => {
+      if (!state.streaming) return;
+      const { think, visible } = splitThinkTags(state.streamText);
+      const mergedReason = state.streamReasoning || think;
+      let dirty = false;
+      if (mergedReason.length !== lastReasonLen) {
+        lastReasonLen = mergedReason.length;
+        dirty = true;
       }
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line) continue;
-          let evt;
-          try { evt = JSON.parse(line); } catch { continue; }
-          if (evt.type === 'assistant_delta') {
-            state.streamText += evt.delta || '';
-            updateLiveStreamNode();
-          } else if (evt.type === 'reasoning_delta') {
-            state.streamReasoning += evt.delta || '';
-            updateLiveStreamNode();
-          } else if (evt.type === 'tool_running') {
-            state.streamTools.push({ id: evt.toolCallId, name: evt.name, risk: evt.risk, status: 'running' });
-            updateLiveStreamNode();
-          } else if (evt.type === 'tool_result') {
-            const found = state.streamTools.find(t => t.id === evt.toolCallId);
-            if (found) { found.status = evt.denied ? 'denied' : (evt.ok ? 'ok' : 'error'); found.durationMs = evt.durationMs; }
-            updateLiveStreamNode();
-          } else if (evt.type === 'retry_scheduled') {
-            showBanner(`Retrying provider (${evt.attempt}/${evt.maxRetries}): ${evt.reason}`, '');
-          } else if (evt.type === 'error') {
-            showBanner(evt.error || 'Agent turn failed.', 'err');
-          } else if (evt.type === 'snapshot' && evt.session) {
-            state.activeSession = evt.session;
-            state.activeSessionId = evt.session.id;
-          }
+      if (visible.length > state.streamShown.length) {
+        const remaining = visible.length - state.streamShown.length;
+        // Progressive smooth reveal using interval so buffered SSE bursts stay smooth under reduced-motion and unfocused windows.
+        const step = Math.max(2, Math.min(28, Math.ceil(remaining / 10)));
+        state.streamShown = visible.slice(0, state.streamShown.length + step);
+        dirty = true;
+      }
+      if (dirty) updateLive(mergedReason);
+      if (state.streamDoneReceived && state.streamShown.length >= visible.length) {
+        finishStreamVisuals();
+      }
+    };
+    state.streamDrainTimer = setInterval(pump, 24);
+  }
+
+  let pendingFinalize = null;
+  function finishStreamVisuals() {
+    clearStreamTimers();
+    const stick = isNearBottom(document.getElementById('thread-scroll'));
+    const done = pendingFinalize; pendingFinalize = null;
+    const elapsedSec = ((Date.now() - state.streamStartedAt) / 1000).toFixed(1);
+    const partialVisible = splitThinkTags(state.streamText || '').visible.trim();
+    const usedTools = state.streamTools.length > 0;
+    const snapshot = done?.snapshot || null;
+    const status = snapshot?.status || (done?.streamCancelling ? 'cancelled' : (done?.streamError ? 'failed' : 'completed'));
+    const cancelled = status === 'cancelled';
+    const failed = status === 'failed' || Boolean(done?.streamError && !cancelled);
+    state.streaming = false;
+    state.streamCancelling = false;
+    state.streamSessionId = null;
+    state.optimisticUser = null;
+    state.streamDoneReceived = false;
+
+    let snapshotSession = snapshot?.session || null;
+    if (snapshotSession && state.activeSessionId && snapshotSession.id !== state.activeSessionId) snapshotSession = null; // stale turn from another thread
+    const base = snapshotSession || state.activeSession;
+    let undelivered = false;
+    if (base) {
+      const merged = { ...base, messages: Array.isArray(base.messages) ? [...base.messages] : [] };
+      const msgs = merged.messages;
+      if (done?.optimisticText) {
+        const prior = Math.max(0, Number(done.priorMessageCount) || 0);
+        const present = msgs.some((m, i) => i >= Math.max(0, prior - 1) && m?.role === 'user' && m.content === done.optimisticText);
+        if (!present) {
+          msgs.push({ role: 'user', content: done.optimisticText, createdAt: new Date().toISOString(), localOnly: true });
+          undelivered = true;
         }
       }
-      await refreshSessions();
-      if (state.activeProjectId) {
-        const arts = await api('GET', '/api/projects/' + encodeURIComponent(state.activeProjectId) + '/artifacts').catch(() => null);
-        if (arts) state.activeArtifacts = arts.artifacts || [];
+      if ((failed || cancelled) && partialVisible) {
+        const last = msgs[msgs.length - 1];
+        if (!(last?.role === 'assistant' && last.content === partialVisible)) {
+          msgs.push({ role: 'assistant', content: partialVisible, createdAt: new Date().toISOString(), localInterrupted: cancelled ? 'cancelled' : 'failed' });
+        }
       }
+      state.activeSession = merged;
+      if (snapshotSession) state.activeSessionId = snapshotSession.id;
+      if (snapshotSession) {
+        const lastAi = [...msgs].reverse().find(m => m.role === 'assistant' && !m.localInterrupted);
+        if (lastAi?.createdAt) state.lastDurationByMsg.set(lastAi.createdAt, { elapsedSec, hasTools: usedTools });
+      }
+    } else if (done?.optimisticText && failed) {
+      undelivered = true;
+    }
+
+    if (cancelled) {
+      state.lastError = null;
+      state.lastNotice = 'Generation stopped before completion.';
+    } else if (failed) {
+      state.lastNotice = null;
+      state.lastError = snapshot?.error || done?.streamError?.message || state.lastError || 'Agent turn failed.';
+      if (undelivered && done?.optimisticText) state.composerDrafts.set(draftKey(), done.optimisticText);
+      toast(state.lastError, 'err');
+    } else {
+      state.lastError = null;
+      state.lastNotice = null;
+    }
+    state.streamText = ''; state.streamShown = ''; state.streamReasoning = ''; state.streamTools = []; state.thinkUserOpen = null;
+    syncChrome(); render();
+    if (stick) scrollEnd();
+  }
+
+  async function resyncActiveProject() {
+    const pid = state.activeProjectId;
+    const [ov, full, arts] = await Promise.all([
+      api('GET', '/api/overview').catch(() => null),
+      pid ? api('GET', '/api/projects/' + encodeURIComponent(pid)).catch(() => null) : Promise.resolve(null),
+      pid ? api('GET', '/api/projects/' + encodeURIComponent(pid) + '/artifacts').catch(() => null) : Promise.resolve(null)
+    ]);
+    if (ov) state.overview = ov;
+    if (pid !== state.activeProjectId) return;
+    if (full?.project) {
+      state.activeProject = full.project;
+      if (!state.workbenchDirty) state.workbenchText = JSON.stringify(full.project, null, 2);
+    }
+    if (arts) {
+      state.activeArtifacts = arts.artifacts || [];
+      if (state.selectedMediaRel && !state.activeArtifacts.some(a => a.relPath === state.selectedMediaRel)) state.selectedMediaRel = null;
+    }
+  }
+
+  async function cancelTurn() {
+    if (!state.streaming || state.streamCancelling) return;
+    const sid = state.streamSessionId || state.activeSessionId;
+    if (!sid) return;
+    state.streamCancelling = true;
+    updateLive();
+    const stopBtn = document.querySelector('.send-btn.stop');
+    if (stopBtn) { stopBtn.disabled = true; stopBtn.setAttribute('aria-busy', 'true'); }
+    try {
+      await api('POST', '/api/chat/sessions/' + encodeURIComponent(sid) + '/cancel', {});
     } catch (err) {
-      showBanner(err.message, 'err');
-    } finally {
-      state.streaming = false;
-      state.streamText = '';
-      state.streamReasoning = '';
-      state.streamTools = [];
-      syncChrome();
-      render();
-      scrollChatBottom();
+      state.streamCancelling = false;
+      const current = document.querySelector('.send-btn.stop');
+      if (current) { current.disabled = false; current.removeAttribute('aria-busy'); }
+      updateLive();
+      reportError(err);
     }
   }
 
-  async function sendChatMessage(text) {
-    const trimmed = String(text || '').trim();
-    if (!trimmed) return;
-    if (trimmed.startsWith('/') && !state.streaming) {
-      const handled = await handleSlashCommand(trimmed);
-      if (handled) return;
+  function beginStreamUi(optimisticText) {
+    clearStreamTimers();
+    pendingFinalize = null;
+    state.streaming = true;
+    state.streamCancelling = false;
+    state.streamDoneReceived = false;
+    state.streamSessionId = state.activeSessionId;
+    state.streamStartedAt = Date.now();
+    state.streamText = '';
+    state.streamShown = '';
+    state.streamReasoning = '';
+    state.streamTools = [];
+    state.thinkUserOpen = null;
+    state.optimisticUser = optimisticText;
+    state.lastError = null;
+    state.lastNotice = null;
+    syncChrome(); render(); scrollEnd();
+    startStreamVisuals();
+  }
+
+  async function runStream(url, payload, { optimisticText = null, alreadyStarted = false, priorMessageCount = null } = {}) {
+    const startCount = priorMessageCount !== null
+      ? priorMessageCount
+      : (Array.isArray(state.activeSession?.messages) ? state.activeSession.messages.length : 0);
+    if (!alreadyStarted) beginStreamUi(optimisticText);
+    else state.streamSessionId = state.activeSessionId;
+
+    let snapshot = null;
+    let streamError = null;
+    try {
+      const res = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json', Accept: 'application/x-ndjson' }, body: JSON.stringify(payload) });
+      if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || `HTTP ${res.status}`); }
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error('Streaming response body is unavailable.');
+      const dec = new TextDecoder();
+      let buf = '';
+      const handleLine = rawLine => {
+        const line = rawLine.trim();
+        if (!line) return;
+        let evt; try { evt = JSON.parse(line); } catch { return; }
+        if (evt.type === 'turn_ack') { if (evt.sessionId) state.streamSessionId = evt.sessionId; }
+        else if (evt.type === 'assistant_delta') { state.streamText += evt.delta || ''; }
+        else if (evt.type === 'reasoning_delta') { state.streamReasoning += evt.delta || ''; updateLive(); }
+        else if (evt.type === 'tool_running') { state.streamTools.push({ id: evt.toolCallId, name: evt.name, status: 'running' }); updateLive(); }
+        else if (evt.type === 'tool_result') { const t = state.streamTools.find(x => x.id === evt.toolCallId); if (t) { t.status = evt.denied ? 'denied' : (evt.ok ? 'ok' : 'error'); t.durationMs = evt.durationMs; } updateLive(); }
+        else if (evt.type === 'error') { state.lastError = evt.error || 'Agent turn failed.'; }
+        else if (evt.type === 'snapshot') { snapshot = evt; }
+      };
+      while (true) {
+        const { done, value } = await reader.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) { handleLine(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
+      }
+      buf += dec.decode();
+      if (buf.trim()) handleLine(buf);
+    } catch (err) {
+      streamError = err;
     }
-    const s = await ensureSession();
-    if (state.streaming) {
-      await api('POST', '/api/chat/sessions/' + encodeURIComponent(s.id) + '/steer', { text: trimmed, delivery: 'steer' });
-      showBanner('Queued mid-turn steering message.', 'ok');
-      return;
+
+    // Refresh server-side state even after errors/cancel: tools may have changed files before failing.
+    await Promise.allSettled([refreshSessions(), resyncActiveProject()]);
+    // Fetch the authoritative transcript for this turn: a dropped connection may still have persisted the
+    // user message (and any tool output) server-side, so the local merge must not guess.
+    if (!snapshot?.session) {
+      const sid = state.streamSessionId || state.activeSessionId;
+      if (sid) {
+        const fresh = await api('GET', '/api/chat/sessions/' + encodeURIComponent(sid)).then(d => d.session).catch(() => null);
+        if (fresh) snapshot = { ...(snapshot || {}), session: fresh };
+      }
     }
-    const llmSlot = state.providers?.slots?.find(x => x.id === 'llm');
-    await runNdjsonTurn('/api/chat/sessions/' + encodeURIComponent(s.id) + '/message', {
-      message: trimmed,
-      mode: s.mode,
-      permissionMode: s.permissionMode,
-      projectId: state.activeProjectId || null,
-      model: s.model || llmSlot?.model || undefined
-    });
+    syncChrome();
+    pendingFinalize = { snapshot, streamError, optimisticText, priorMessageCount: startCount, streamCancelling: state.streamCancelling };
+    state.streamDoneReceived = true;
+    const { visible } = splitThinkTags(state.streamText);
+    const mustFlush = Boolean(streamError) || ['cancelled', 'failed'].includes(snapshot?.status);
+    if (mustFlush || state.streamShown.length >= visible.length) {
+      state.streamShown = visible;
+      finishStreamVisuals();
+    }
   }
 
-  async function sendApprovalDecision(decision, allowScope = 'once', feedback = '') {
-    const pending = state.activeSession?.pendingApproval;
-    if (!pending) return;
-    await runNdjsonTurn('/api/chat/sessions/' + encodeURIComponent(state.activeSession.id) + '/approve', {
-      approvalId: pending.approvalId,
-      decision,
-      allowScope,
-      feedback,
-      args: pending.args
-    });
+  async function sendMessage(text) {
+    const trimmed = String(text || '').trim(); if (!trimmed) return;
+    try {
+      if (trimmed.startsWith('/') && !state.streaming && await handleSlash(trimmed)) return;
+      if (state.streaming) {
+        const s = await ensureSession();
+        await api('POST', '/api/chat/sessions/' + encodeURIComponent(s.id) + '/steer', { text: trimmed, delivery: 'steer' });
+        toast('Steering note queued.', 'ok');
+        return;
+      }
+      const priorMessageCount = Array.isArray(state.activeSession?.messages) ? state.activeSession.messages.length : 0;
+      // Show optimistic prompt + Thinking… immediately before session creation or DPAPI decrypt.
+      beginStreamUi(trimmed);
+      let s;
+      try {
+        s = await ensureSession();
+      } catch (err) {
+        pendingFinalize = { snapshot: null, streamError: err, optimisticText: trimmed, priorMessageCount, streamCancelling: false };
+        finishStreamVisuals();
+        return;
+      }
+      const llm = state.providers?.slots?.find(x => x.id === 'llm');
+      await runStream(
+        '/api/chat/sessions/' + encodeURIComponent(s.id) + '/message',
+        { message: trimmed, mode: s.mode, permissionMode: s.permissionMode, model: s.model || llm?.model || undefined },
+        { optimisticText: trimmed, alreadyStarted: true, priorMessageCount }
+      );
+    } catch (err) {
+      restoreComposerDraft(text);
+      throw err;
+    }
+  }
+  async function approve(decision, allowScope = 'once', feedback = '') {
+    const p = state.activeSession?.pendingApproval; if (!p) return;
+    await runStream('/api/chat/sessions/' + encodeURIComponent(state.activeSession.id) + '/approve', { approvalId: p.approvalId, decision, allowScope, feedback, args: p.args });
   }
 
-  async function stopActiveTurn() {
-    if (!state.activeSessionId) return;
-    await api('POST', '/api/chat/sessions/' + encodeURIComponent(state.activeSessionId) + '/cancel').catch(() => {});
-  }
-
-  function scrollChatBottom() {
+  function scrollEnd() {
     requestAnimationFrame(() => {
-      const elScroll = document.getElementById('chat-timeline-scroll');
-      if (elScroll) elScroll.scrollTop = elScroll.scrollHeight;
+      const b = document.getElementById('thread-scroll');
+      if (b) b.scrollTop = b.scrollHeight;
     });
   }
-
-  function updateLiveStreamNode() {
-    const box = document.getElementById('live-stream-slot');
-    if (!box) return;
-    box.replaceChildren(buildLiveStreamCard());
-    scrollChatBottom();
+  function updateLive(reasonOverride) {
+    const slot = document.getElementById('live-slot');
+    if (!slot) return;
+    const stick = isNearBottom(document.getElementById('thread-scroll'));
+    slot.replaceChildren(buildLiveNode(reasonOverride));
+    if (stick) scrollEnd();
   }
-
-  function buildLiveStreamCard() {
-    const children = [
-      el('div', { class: 'msg-assistant-head' }, [
-        el('span', { class: 'badge accent', text: 'Working' }),
-        el('span', { class: 'mono', text: state.activeSession?.model || '' })
+  function buildLiveNode(reasonOverride) {
+    const parsed = splitThinkTags(state.streamText);
+    const reasoning = reasonOverride !== undefined ? reasonOverride : (state.streamReasoning || parsed.think);
+    const elapsed = ((Date.now() - state.streamStartedAt) / 1000).toFixed(1) + 's';
+    const runningTool = state.streamTools.find(t => t.status === 'running');
+    const statusLabel = state.streamCancelling ? 'Stopping…' : runningTool ? `Running ${runningTool.name}` : (state.streamShown ? 'Writing' : 'Thinking');
+    const kids = [
+      el('div', { class: 'live-status' }, [
+        el('span', { class: 'think-pulse', 'aria-hidden': 'true' }),
+        el('span', { class: 'think-shimmer', text: statusLabel }),
+        el('span', { class: 'live-elapsed', id: 'live-elapsed', text: elapsed })
       ])
     ];
-    if (state.streamReasoning) {
-      children.push(el('details', { class: 'reasoning-box', open: true }, [
-        el('summary', { text: 'Thinking' }),
-        el('div', { class: 'reasoning-body', text: state.streamReasoning })
+    if (reasoning) {
+      const thinkOpen = state.thinkUserOpen !== null ? state.thinkUserOpen : !state.streamShown;
+      const thinkSummary = el('summary', { onclick: () => { state.thinkUserOpen = !thinkOpen; } }, [el('span', { text: state.streamShown ? 'Thought process' : 'Thinking…' })]);
+      kids.push(el('details', { class: 'think-card', open: thinkOpen }, [
+        thinkSummary,
+        el('div', { class: 'think-card-body', text: reasoning })
       ]));
     }
-    for (const tool of state.streamTools) {
-      children.push(el('div', { class: 'tool-card' }, [
-        el('div', { style: 'padding:7px 11px;display:flex;justify-content:space-between;font-size:12px' }, [
-          el('span', { class: 'mono', text: tool.name }),
-          el('span', { class: 'badge ' + (tool.status === 'ok' ? 'ok' : tool.status === 'error' || tool.status === 'denied' ? 'err' : 'warn'), text: tool.status === 'running' ? 'running…' : `${tool.status}${tool.durationMs ? ' · ' + tool.durationMs + 'ms' : ''}` })
-        ])
+    for (const t of state.streamTools) {
+      kids.push(el('div', { class: 'tool-live-row' }, [
+        el('span', { class: t.status === 'running' ? 'think-pulse' : ('dot ' + (t.status === 'ok' ? 'ok' : 'err')) }),
+        el('span', { class: 'mono', text: t.name }),
+        el('span', { class: 'dim', text: t.status === 'running' ? 'working…' : `${t.status}${t.durationMs ? ' · ' + t.durationMs + 'ms' : ''}` })
       ]));
     }
-    if (state.streamText) {
-      const prose = el('div', { class: 'assistant-prose' });
-      prose.appendChild(renderSafeMarkdown(state.streamText));
-      children.push(prose);
+    if (state.streamShown) {
+      const p = el('div', { class: 'ai-prose' });
+      const frag = renderMd(state.streamShown);
+      const cursor = el('span', { class: 'stream-cursor', 'aria-hidden': 'true' });
+      p.appendChild(frag);
+      const lastBlock = p.lastElementChild;
+      if (lastBlock && ['P', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE'].includes(lastBlock.tagName)) lastBlock.appendChild(cursor);
+      else p.appendChild(cursor);
+      kids.push(p);
     }
-    return el('div', { class: 'msg-assistant' }, children);
+    return el('div', { class: 'msg-ai' }, kids);
   }
 
   function render() {
-    if (!state.token) {
-      root.replaceChildren(el('div', { class: 'page-scroll' }, el('div', { class: 'empty-box', text: 'Unlock Motion Studio to open your agent harness, projects, video preview, and provider settings.' })));
+    if (state.token) stopPlaybackIfHidden();
+    const focus = captureFocus();
+    if (!state.token || (state.bootstrapError && !state.overview)) {
+      const msg = state.bootstrapError || 'Connect to local Motion Studio runtime to start.';
+      root.replaceChildren(el('div', { class: 'page-scroll' }, el('div', { class: 'empty-state', style: 'display:flex;flex-direction:column;align-items:center;gap:12px' }, [
+        el('div', { text: msg }),
+        el('button', { type: 'button', class: 'btn btn-primary small', text: state.token ? 'Retry connection' : 'Enter runtime token', onclick: () => { if (state.token) bootstrap(); else openDialog(unlockDialog); } })
+      ])));
+      restoreFocus(focus);
       return;
     }
-    if (state.view === 'studio') return renderStudio();
-    if (state.view === 'projects') return renderProjects();
-    if (state.view === 'workbench') return renderWorkbench();
-    if (state.view === 'providers') return renderProviders();
-    if (state.view === 'models') return renderModels();
+    if (state.view === 'studio') renderStudio();
+    else if (state.view === 'projects') renderProjects();
+    else if (state.view === 'workbench') renderWorkbench();
+    else if (state.view === 'settings') renderSettings();
+    restoreFocus(focus);
   }
 
-  function renderStudio() {
-    const layout = el('div', { class: 'studio-layout' + (state.inspectorOpen ? '' : ' no-inspector') });
-
-    // Left rail: Sessions + Projects
-    const rail = el('aside', { class: 'studio-rail', 'aria-label': 'Sessions and projects' }, [
-      el('div', { class: 'rail-head' }, [
-        el('button', { type: 'button', class: 'primary', onclick: createNewChat }, [svgIcon(ICONS.plus, 13), 'New Chat']),
-        el('button', { type: 'button', title: 'New Project', onclick: () => npDialog.showModal() }, [svgIcon(ICONS.folder, 13)])
-      ]),
-      el('div', { class: 'rail-scroll' }, [
-        el('div', {}, [
-          el('div', { class: 'rail-section-title' }, [el('span', { text: 'Sessions' }), el('span', { class: 'num', text: String(state.sessions.length) })]),
-          el('div', { class: 'rail-list' }, state.sessions.length
-            ? state.sessions.map(s => el('div', { class: 'rail-item', role: 'button', tabindex: '0', 'aria-current': String(s.id === state.activeSessionId), onclick: () => selectSession(s.id), onkeydown: e => { if (e.key === 'Enter') selectSession(s.id); } }, [
-                el('div', { class: 'rail-item-main' }, [
-                  el('div', { class: 'rail-item-title', text: s.title || s.id }),
-                  el('div', { class: 'rail-item-sub mono', text: `${s.mode} · ${s.messageCount} msgs${s.hasPendingApproval ? ' · approval' : ''}` })
-                ]),
-                el('div', { class: 'rail-item-actions' }, [
-                  s.hasPendingApproval ? el('span', { class: 'status-dot', title: 'Pending approval' }) : null,
-                  el('button', { type: 'button', class: 'icon-mini', title: 'Fork session', onclick: async e => {
-                    e.stopPropagation();
-                    const f = await api('POST', '/api/chat/sessions/' + encodeURIComponent(s.id) + '/fork', {});
-                    await refreshSessions();
-                    await selectSession(f.session.id);
-                  } }, [svgIcon(ICONS.fork, 12)]),
-                  el('button', { type: 'button', class: 'icon-mini', title: 'Delete session', onclick: async e => {
-                    e.stopPropagation();
-                    await api('DELETE', '/api/chat/sessions/' + encodeURIComponent(s.id));
-                    await refreshSessions();
-                    if (state.activeSessionId === s.id) {
-                      state.activeSessionId = state.sessions[0]?.id || null;
-                      state.activeSession = state.activeSessionId ? (await api('GET', '/api/chat/sessions/' + encodeURIComponent(state.activeSessionId))).session : null;
-                    }
-                    render();
-                  } }, [svgIcon(ICONS.trash, 12)])
-                ])
-              ]))
-            : el('div', { class: 'muted', style: 'padding:6px 9px;font-size:12px', text: 'No chats yet.' })
-          )
-        ]),
-        el('div', {}, [
-          el('div', { class: 'rail-section-title' }, [el('span', { text: 'Projects' }), el('span', { class: 'num', text: String((state.overview?.projects || []).length) })]),
-          el('div', { class: 'rail-list' }, (state.overview?.projects || []).slice(0, 18).map(p =>
-            el('button', { type: 'button', class: 'rail-item', 'aria-current': String(p.id === state.activeProjectId), onclick: () => selectProject(p.id) }, [
-              el('div', { class: 'rail-item-main' }, [
-                el('div', { class: 'rail-item-title', text: p.name || p.id }),
-                el('div', { class: 'rail-item-sub mono num', text: `${p.sceneCount} ${p.sceneCount === 1 ? 'scene' : 'scenes'} · ${p.durationSeconds ? p.durationSeconds.toFixed(1) + 's' : '—'}` })
-              ]),
-              p.deliveryStatus === 'accepted' ? el('span', { class: 'status-dot ok', title: 'Accepted delivery' }) : null
-            ])
-          ))
-        ])
-      ])
-    ]);
-
-    // Center: Agent Chat Harness
-    const active = state.activeSession;
-    const chatSubbar = el('div', { class: 'chat-subbar' }, [
-      el('div', { class: 'chat-title-wrap' }, [
-        el('h2', { class: 'chat-title', text: active ? active.title : 'Motion Studio Agent' }),
-        active?.sessionPermissions?.length ? el('span', { class: 'badge ok', text: `${active.sessionPermissions.length} session grants` }) : null
-      ]),
-      el('div', { class: 'chat-meta' }, [
-        active ? el('button', { type: 'button', class: 'ghost-btn small', text: 'Compact', onclick: () => handleSlashCommand('/compact') }) : null,
-        active ? el('button', { type: 'button', class: 'ghost-btn small', text: 'Fork', onclick: () => handleSlashCommand('/fork') }) : null
-      ])
-    ]);
-
-    const streamInner = el('div', { class: 'chat-stream-inner' });
-    const messages = active?.messages || [];
-    if (!messages.length && !state.streaming) {
-      streamInner.appendChild(el('div', { class: 'chat-welcome' }, [
-        el('h2', { text: 'Direct Motion Studio with your own agent harness' }),
-        el('p', { text: 'Plan scripts, validate Canonical Video IR, route scenes across HyperFrames, EffectCraft, Blender, Three.js, and FilmCraft, generate narration, and inspect QA — with digest-bound approvals.' }),
-        el('div', { class: 'prompt-chips' }, [
-          'Audit the active project QA and list defects',
-          'Route all scenes and explain engine choices',
-          'List EffectCraft glow and blur effects',
-          '/doctor'
-        ].map(prompt => el('button', { type: 'button', class: 'chip-btn', text: prompt, onclick: () => sendChatMessage(prompt) })))
-      ]));
-    } else {
-      const toolResultsById = new Map();
-      for (const m of messages) if (m.role === 'tool' && m.toolCallId) toolResultsById.set(m.toolCallId, m);
-
-      for (const m of messages) {
-        if (m.role === 'user') {
-          streamInner.appendChild(el('div', { class: 'msg-user', text: m.content || '' }));
-        } else if (m.role === 'assistant') {
-          const kids = [
-            el('div', { class: 'msg-assistant-head' }, [
-              el('span', { style: 'font-weight:600;color:var(--text-soft)', text: 'Motion Studio Agent' }),
-              m.createdAt ? el('span', { class: 'mono', text: new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }) : null
-            ])
-          ];
-          if (m.reasoning) {
-            kids.push(el('details', { class: 'reasoning-box' }, [
-              el('summary', { text: 'Reasoning' }),
-              el('div', { class: 'reasoning-body', text: m.reasoning })
-            ]));
-          }
-          if (m.content) {
-            const prose = el('div', { class: 'assistant-prose' });
-            prose.appendChild(renderSafeMarkdown(m.content));
-            kids.push(prose);
-          }
-          for (const tc of m.toolCalls || []) {
-            const tr = toolResultsById.get(tc.id);
-            const meta = tr?.meta || {};
-            const statusLabel = !tr ? 'pending' : (meta.denied ? 'denied' : (meta.ok === false ? 'error' : 'ok'));
-            const badgeClass = statusLabel === 'ok' ? 'ok' : (statusLabel === 'pending' ? 'warn' : 'err');
-            kids.push(el('details', { class: 'tool-card' }, [
-              el('summary', {}, [
-                el('div', { class: 'tool-summary-left' }, [
-                  el('span', { class: 'mono', style: 'color:var(--text)', text: tc.name }),
-                  meta.risk ? el('span', { class: 'badge', text: meta.risk }) : null
-                ]),
-                el('div', { class: 'tool-summary-right' }, [
-                  meta.durationMs ? el('span', { class: 'mono num', text: `${meta.durationMs}ms` }) : null,
-                  el('span', { class: 'badge ' + badgeClass, text: statusLabel })
-                ])
-              ]),
-              el('div', { class: 'tool-body', text: 'ARGS:\n' + JSON.stringify(tc.args ?? {}, null, 2) + (tr ? '\n\nRESULT:\n' + tr.content : '') })
-            ]));
-          }
-          streamInner.appendChild(el('div', { class: 'msg-assistant' }, kids));
-        }
-      }
-    }
-
-    if (active?.pendingApproval && !state.streaming) {
-      const p = active.pendingApproval;
-      const fbInput = el('input', { type: 'text', class: 'approval-feedback', placeholder: 'Optional guidance if denying…', 'aria-label': 'Feedback if denying' });
-      streamInner.appendChild(el('div', { class: 'approval-card', role: 'region', 'aria-label': 'Approval required' }, [
-        el('div', { class: 'approval-head' }, [
-          el('div', { class: 'approval-title' }, [svgIcon(ICONS.shield, 15), `Approval required: ${p.toolName}`]),
-          el('span', { class: 'badge warn', text: p.risk })
-        ]),
-        el('pre', { class: 'approval-pre', text: JSON.stringify(p.args ?? {}, null, 2) }),
-        el('div', { class: 'approval-digest mono', text: 'SHA-256: ' + (p.argumentsSha256 || '') }),
-        el('div', { class: 'approval-actions' }, [
-          el('button', { type: 'button', class: 'primary', text: 'Allow once', onclick: () => sendApprovalDecision('allow', 'once') }),
-          p.canAllowSession ? el('button', { type: 'button', class: 'approve-session', text: 'Allow in session', onclick: () => sendApprovalDecision('allow', 'session') }) : null,
-          fbInput,
-          el('button', { type: 'button', class: 'danger', text: 'Deny', onclick: () => sendApprovalDecision('deny', 'once', fbInput.value) })
-        ])
-      ]));
-    }
-
-    if (state.streaming) {
-      streamInner.appendChild(el('div', { id: 'live-stream-slot' }, buildLiveStreamCard()));
-    }
-
-    const timeline = el('div', { class: 'chat-timeline', id: 'chat-timeline-scroll' }, streamInner);
-
-    // Docked composer with IME-safe Enter, slash palette, mode/perm/model pickers
-    const slashMenu = el('div', { class: 'slash-menu', role: 'listbox', hidden: true });
-    const textarea = el('textarea', {
-      id: 'chat-composer-input',
-      rows: 2,
-      placeholder: state.streaming ? 'Send a steering note for the next step…' : 'Ask Motion Studio to inspect, plan, render, or type / for commands…',
-      'aria-label': 'Message to Motion Studio agent'
+  function buildComposer({ centered = false } = {}) {
+    const s = state.activeSession;
+    const savedDraft = state.composerDrafts.get(draftKey()) || '';
+    const slashPop = el('div', { class: 'slash-pop', id: 'slash-pop', role: 'listbox', 'aria-label': 'Slash commands', hidden: true });
+    const ta = el('textarea', {
+      id: 'composer-input', rows: centered ? 3 : 2,
+      placeholder: state.streaming ? 'Steer the agent…' : 'Ask Motion Studio to plan, edit IR, render, or run QA…',
+      'aria-label': 'Prompt', role: 'combobox', 'aria-autocomplete': 'list',
+      'aria-controls': 'slash-pop', 'aria-expanded': 'false'
     });
-    const form = el('form', { class: 'composer-box' }, []);
+    ta.value = savedDraft;
+    const form = el('form', { class: 'composer' });
+    let slashItems = [];
+    let slashIdx = 0;
+    let cmdBtn = null;
 
-    const updateSlash = () => {
-      const val = textarea.value;
-      if (val.startsWith('/') && !val.includes(' ')) {
-        const q = val.slice(1).toLowerCase();
-        const matches = state.commands.filter(c => c.name.startsWith(q));
-        if (matches.length) {
-          slashMenu.hidden = false;
-          slashMenu.replaceChildren(...matches.map((c, idx) =>
-            el('button', { type: 'button', class: 'slash-item', 'aria-selected': String(idx === 0), onclick: () => {
-              textarea.value = '/' + c.name + (c.name === 'effects' ? ' ' : '');
-              slashMenu.hidden = true;
-              textarea.focus();
-            } }, [el('span', { class: 'mono', style: 'color:var(--accent)', text: '/' + c.name }), el('span', { class: 'muted', text: c.description })])
-          ));
-          return;
-        }
+    function setSlashExpanded(open) {
+      slashPop.hidden = !open;
+      ta.setAttribute('aria-expanded', String(open));
+      if (!open) ta.removeAttribute('aria-activedescendant');
+      if (cmdBtn) cmdBtn.setAttribute('aria-expanded', String(open));
+    }
+    function setSlashIndex(next) {
+      if (!slashItems.length) return;
+      slashIdx = (next + slashItems.length) % slashItems.length;
+      for (let i = 0; i < slashPop.children.length; i++) {
+        slashPop.children[i].setAttribute('aria-selected', String(i === slashIdx));
       }
-      slashMenu.hidden = true;
-    };
-    textarea.addEventListener('input', updateSlash);
-    textarea.addEventListener('keydown', event => {
-      if (event.key === 'Enter' && !event.shiftKey) {
-        event.preventDefault();
-        if (event.isComposing || event.keyCode === 229) return;
-        form.requestSubmit();
+      ta.setAttribute('aria-activedescendant', 'slash-opt-' + slashIdx);
+      slashPop.querySelector('#slash-opt-' + slashIdx)?.scrollIntoView({ block: 'nearest' });
+    }
+    function chooseSlash(cmd) {
+      if (!cmd) return;
+      ta.value = '/' + cmd.name + (cmd.name === 'effects' ? ' ' : '');
+      state.composerDrafts.set(draftKey(), ta.value);
+      setSlashExpanded(false);
+      ta.focus();
+      try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch {}
+    }
+    function showSlash(filter) {
+      slashItems = state.commands.filter(c => !filter || c.name.startsWith(filter));
+      slashIdx = 0;
+      if (!slashItems.length) { setSlashExpanded(false); return; }
+      slashPop.replaceChildren(...slashItems.map((c, i) =>
+        el('div', {
+          id: 'slash-opt-' + i, role: 'option', class: 'slash-opt', 'aria-selected': String(i === 0),
+          onmousedown: e => { e.preventDefault(); chooseSlash(c); },
+          onmousemove: () => { if (slashIdx !== i) setSlashIndex(i); }
+        }, [
+          el('span', { class: 'mono slash-opt-name', text: '/' + c.name }),
+          el('span', { class: 'dim slash-opt-desc', text: c.description })
+        ])
+      ));
+      setSlashExpanded(true);
+      setSlashIndex(0);
+    }
+
+    ta.addEventListener('input', () => {
+      state.composerDrafts.set(draftKey(), ta.value);
+      if (ta.value.startsWith('/') && !ta.value.includes(' ') && !ta.value.includes('\n')) showSlash(ta.value.slice(1).toLowerCase());
+      else if (!slashPop.hidden) setSlashExpanded(false);
+    });
+    ta.addEventListener('keydown', e => {
+      if (e.isComposing || e.keyCode === 229) return; // never hijack IME composition before preventDefault
+      if (!slashPop.hidden && slashItems.length) {
+        if (e.key === 'ArrowDown') { e.preventDefault(); setSlashIndex(slashIdx + 1); return; }
+        if (e.key === 'ArrowUp') { e.preventDefault(); setSlashIndex(slashIdx - 1); return; }
+        if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); chooseSlash(slashItems[slashIdx]); return; }
+        if (e.key === 'Escape') { e.preventDefault(); setSlashExpanded(false); return; }
       }
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+    });
+    ta.addEventListener('blur', () => {
+      setTimeout(() => { if (document.activeElement !== ta && !slashPop.hidden) setSlashExpanded(false); }, 0);
     });
     form.addEventListener('submit', e => {
       e.preventDefault();
-      const val = textarea.value;
-      if (!val.trim()) return;
-      textarea.value = '';
-      slashMenu.hidden = true;
-      sendChatMessage(val);
+      const v = ta.value; if (!v.trim()) return;
+      state.composerDrafts.delete(draftKey());
+      ta.value = '';
+      setSlashExpanded(false);
+      runAction(() => sendMessage(v))();
     });
 
-    const curMode = active?.mode || 'build';
-    const curPerm = active?.permissionMode || 'ask';
-    const llmSlot = state.providers?.slots?.find(s => s.id === 'llm');
-    const modelOptions = state.llmModels.length ? state.llmModels : (llmSlot?.model ? [{ id: llmSlot.model, label: llmSlot.model }] : []);
-    const activeModelId = active?.model || llmSlot?.model || '';
-    const modelSelect = el('select', { class: 'composer-select mono', 'aria-label': 'LLM model', onchange: async e => {
-      const s = await ensureSession();
-      const res = await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(s.id), { model: e.target.value });
-      state.activeSession = res.session;
-      syncChrome();
-    } }, modelOptions.map(m => el('option', { value: m.id, text: m.label || m.id, selected: m.id === activeModelId })));
+    const curMode = s?.mode || 'build';
+    const curPerm = s?.permissionMode || 'ask';
+    const llmSlot = state.providers?.slots?.find(x => x.id === 'llm');
+    const modelOpts = state.llmModels.length ? state.llmModels : (llmSlot?.model ? [{ id: llmSlot.model, label: llmSlot.model }] : []);
+    const activeMod = s?.model || llmSlot?.model || '';
+
+    cmdBtn = el('button', {
+      type: 'button', class: 'icon-btn', title: 'Commands (/)', 'aria-label': 'Show commands', 'aria-haspopup': 'listbox', 'aria-expanded': 'false',
+      onclick: () => {
+        if (!slashPop.hidden) { setSlashExpanded(false); }
+        else { showSlash(''); ta.focus(); }
+      }
+    }, svg(I.plus, 15));
 
     form.append(
-      el('label', { for: 'chat-composer-input', class: 'visually-hidden', text: 'Message' }),
-      textarea,
-      el('div', { class: 'composer-toolbar' }, [
-        el('div', { class: 'composer-controls' }, [
-          el('div', { class: 'segmented', role: 'group', 'aria-label': 'Agent mode' }, ['build', 'plan'].map(m =>
-            el('button', { type: 'button', 'aria-pressed': String(curMode === m), text: m === 'build' ? 'Build' : 'Plan', onclick: async () => {
-              const s = await ensureSession();
-              const res = await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(s.id), { mode: m });
-              state.activeSession = res.session;
-              render();
-            } })
-          )),
-          el('div', { class: 'segmented', role: 'group', 'aria-label': 'Permission mode' }, [['ask', 'Ask'], ['allow-workspace', 'Workspace']].map(([v, label]) =>
-            el('button', { type: 'button', 'aria-pressed': String(curPerm === v), text: label, onclick: async () => {
-              const s = await ensureSession();
-              const res = await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(s.id), { permissionMode: v });
-              state.activeSession = res.session;
-              render();
-            } })
-          )),
-          modelOptions.length ? modelSelect : null
+      el('label', { for: 'composer-input', class: 'visually-hidden', text: 'Message' }),
+      ta,
+      el('div', { class: 'composer-bar' }, [
+        el('div', { class: 'composer-left' }, [
+          cmdBtn,
+          modelOpts.length ? el('select', {
+            class: 'c-model-select', 'aria-label': 'Model',
+            onchange: async e => {
+              const sel = e.currentTarget;
+              await withBusy(sel, async () => {
+                const ss = await ensureSession();
+                state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { model: sel.value })).session;
+                syncChrome();
+              });
+              if (sel.isConnected) render();
+            }
+          }, modelOpts.map(m => el('option', { value: m.id, text: m.label || m.id, selected: m.id === activeMod }))) : null,
+          el('button', {
+            type: 'button', class: 'c-pill', 'aria-pressed': String(curMode === 'plan'), 'data-focus-key': 'composer-mode',
+            text: curMode === 'plan' ? 'Plan' : 'Build', title: 'Toggle Plan (read-only) / Build',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const ss = await ensureSession();
+              state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { mode: curMode === 'plan' ? 'build' : 'plan' })).session;
+              syncChrome(); render();
+            })
+          }),
+          el('button', {
+            type: 'button', class: 'c-pill', 'aria-pressed': String(curPerm === 'allow-workspace'), 'data-focus-key': 'composer-perm',
+            text: curPerm === 'allow-workspace' ? 'Auto workspace' : 'Ask before edits', title: 'Toggle approval mode',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const ss = await ensureSession();
+              state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { permissionMode: curPerm === 'allow-workspace' ? 'ask' : 'allow-workspace' })).session;
+              syncChrome(); render();
+            })
+          })
         ]),
-        el('div', { class: 'btn-row' }, [
-          state.streaming ? el('button', { type: 'button', class: 'danger small', onclick: stopActiveTurn }, [svgIcon(ICONS.stop, 12), 'Stop']) : null,
-          el('button', { type: 'submit', class: 'primary small' }, [svgIcon(ICONS.send, 12), state.streaming ? 'Steer' : 'Send'])
+        el('div', { class: 'composer-right' }, [
+          state.streaming
+            ? el('button', {
+              type: 'button', class: 'send-btn stop',
+              title: state.streamCancelling ? 'Stopping…' : 'Stop',
+              'aria-label': state.streamCancelling ? 'Stopping generation' : 'Stop generation',
+              disabled: state.streamCancelling, 'aria-busy': state.streamCancelling ? 'true' : null,
+              onclick: e => withBusy(e.currentTarget, cancelTurn)
+            }, svg(I.stop, 12))
+            : el('button', { type: 'submit', class: 'send-btn', title: 'Send', 'aria-label': 'Send message' }, svg(I.arrowUp, 15))
         ])
       ])
     );
 
-    const dock = el('div', { class: 'composer-dock' }, el('div', { class: 'composer-inner' }, [
-      slashMenu,
-      form,
-      el('div', { class: 'composer-hint' }, [
-        el('span', { text: 'Enter to send · Shift+Enter newline · / commands · Ctrl+K palette' }),
-        el('span', { class: 'mono', text: state.activeProjectId ? `@${state.activeProjectId}` : 'No active project' })
+    return el('div', { style: 'position:relative' }, [
+      slashPop, form,
+      el('div', { class: 'composer-sub' }, [
+        el('span', { text: 'Local harness · craft-only stack' }),
+        el('span', { class: 'mono', text: state.activeProjectId ? `@${state.activeProjectId}` : '' })
       ])
-    ]));
-
-    const chatStage = el('section', { class: 'chat-stage', 'aria-label': 'Agent chat' }, [chatSubbar, timeline, dock]);
-    layout.append(rail, chatStage);
-    if (state.inspectorOpen) layout.appendChild(buildInspector());
-    root.replaceChildren(layout);
-    scrollChatBottom();
+    ]);
   }
 
-  function buildInspector() {
-    const tabs = el('div', { class: 'inspector-tabs', role: 'tablist', 'aria-label': 'Inspector' }, [
-      ['preview', 'Preview & Scenes'],
-      ['deliverables', `Files (${state.activeArtifacts.length})`],
-      ['qa', 'QA']
-    ].map(([id, label]) => el('button', { type: 'button', role: 'tab', class: 'inspector-tab', 'aria-selected': String(state.inspectorTab === id), text: label, onclick: () => { state.inspectorTab = id; render(); } })));
+  function renderStudio() {
+    const hasDrawer = Boolean(state.drawerTab);
+    const split = el('div', { class: 'codex-split' + (hasDrawer ? ' has-drawer' : '') });
+    const pane = el('section', { class: 'thread-pane', 'aria-label': 'Agent thread' });
 
-    const body = el('div', { class: 'inspector-body' });
-    const proj = state.activeProject;
+    const s = state.activeSession;
+    const msgs = s?.messages || [];
 
-    if (!proj) {
-      body.appendChild(el('div', { class: 'empty-box', text: 'Select or create a project to preview renders, scrub scenes, and inspect QA.' }));
-    } else if (state.inspectorTab === 'preview') {
-      const w = proj.project?.canvas?.width || 1920;
-      const h = proj.project?.canvas?.height || 1080;
-      const fpsNum = proj.project?.frameRate?.numerator || 30;
-      const fpsDen = proj.project?.frameRate?.denominator || 1;
-      const totalFrames = Number(proj.project?.totalDurationFrames) || (proj.scenes || []).reduce((s, sc) => s + (Number(sc.durationFrames) || 0), 0) || 1;
-      const mediaItem = state.activeArtifacts.find(a => a.relPath === state.selectedMediaRel);
-
-      const frame = el('div', { class: 'stage-frame' + (h > w ? ' portrait' : '') });
-      if (mediaItem?.kind === 'video') {
-        const video = el('video', { src: mediaItem.url, controls: true, preload: 'metadata' });
-        frame.appendChild(video);
-      } else if (mediaItem?.kind === 'image') {
-        frame.appendChild(el('img', { src: mediaItem.url, alt: mediaItem.name }));
-      } else {
-        const sc = (proj.scenes || [])[state.selectedSceneIdx];
-        frame.appendChild(el('div', { class: 'stage-placeholder' }, [
-          el('strong', { text: sc?.name || proj.project?.name || state.activeProjectId }),
-          el('span', { class: 'mono', text: `${w}×${h} · ${fpsNum}/${fpsDen} fps · ${totalFrames} frames` }),
-          el('span', { style: 'font-size:12px', text: 'No rendered video selected yet. Render via Agent Chat or pick an asset under Files.' })
-        ]));
-      }
-      body.appendChild(frame);
-
-      const scenes = proj.scenes || [];
-      const tcLabel = el('span', { class: 'mono num muted', text: formatTimecode(0, fpsNum, fpsDen) + ' / ' + formatTimecode(totalFrames, fpsNum, fpsDen) });
-      const scrub = el('input', { type: 'range', class: 'scrub-slider', min: 0, max: Math.max(1, totalFrames), value: 0, 'aria-label': 'Timeline frame scrubber' });
-      const syncSlider = () => {
-        scrub.style.setProperty('--attr-min', scrub.min || '0');
-        scrub.style.setProperty('--attr-max', scrub.max || '100');
-        scrub.style.setProperty('--control-value', scrub.value);
-        tcLabel.textContent = formatTimecode(scrub.value, fpsNum, fpsDen) + ' / ' + formatTimecode(totalFrames, fpsNum, fpsDen);
-        const video = frame.querySelector('video');
-        if (video && Number.isFinite(video.duration) && video.duration > 0) {
-          video.currentTime = (Number(scrub.value) / Math.max(1, totalFrames)) * video.duration;
-        }
-      };
-      scrub.addEventListener('input', syncSlider);
-      scrub.style.setProperty('--attr-min', '0');
-      scrub.style.setProperty('--attr-max', String(Math.max(1, totalFrames)));
-      scrub.style.setProperty('--control-value', '0');
-
-      body.appendChild(el('div', { style: 'display:flex;flex-direction:column;gap:6px' }, [
-        el('div', { style: 'display:flex;justify-content:space-between;align-items:center' }, [
-          el('span', { style: 'font-size:12px;font-weight:600', text: `Scenes (${scenes.length})` }),
-          tcLabel
-        ]),
-        scrub,
-        el('div', { class: 'timeline-track' }, scenes.map((sc, idx) => {
-          const flex = Math.max(1, Number(sc.durationFrames) || 30);
-          return el('button', { type: 'button', class: 'timeline-clip', style: `flex:${flex}`, 'aria-pressed': String(idx === state.selectedSceneIdx), title: `${sc.name || sc.id} (${sc.durationFrames || 0}f)`, text: sc.name || sc.id, onclick: () => { state.selectedSceneIdx = idx; render(); } });
-        }))
-      ]));
-
-      const activeScene = scenes[state.selectedSceneIdx];
-      if (activeScene) {
-        body.appendChild(el('div', { class: 'panel' }, el('div', { class: 'panel-row' }, [
-          el('div', { class: 'row-head' }, [
-            el('div', {}, [
-              el('h3', { class: 'row-title', text: activeScene.name || activeScene.id }),
-              el('p', { class: 'row-desc', text: activeScene.intent || 'No intent recorded.' })
-            ]),
-            el('span', { class: 'badge mono', text: `${activeScene.durationFrames || 0}f` })
-          ]),
-          el('div', { class: 'muted', style: 'font-size:12px;margin-bottom:10px', text: `Layers: ${(activeScene.layers || []).map(l => `${l.kind || l.type || l.id || 'layer'}${l.engineHint ? ' (' + l.engineHint + ')' : ''}`).join(', ') || 'none'}` }),
-          el('button', { type: 'button', class: 'small', text: 'Ask Agent to review scene', onclick: () => sendChatMessage(`Inspect scene "${activeScene.id}" in project "${state.activeProjectId}" and suggest visual/timing improvements.`) })
-        ])));
-      }
-    } else if (state.inspectorTab === 'deliverables') {
-      if (!state.activeArtifacts.length) {
-        body.appendChild(el('div', { class: 'empty-box', text: 'No renders or deliverables in this project yet.' }));
-      } else {
-        for (const a of state.activeArtifacts) {
-          body.appendChild(el('div', { class: 'artifact-item' }, [
-            el('div', { style: 'min-inline-size:0;flex:1' }, [
-              el('div', { class: 'rail-item-title mono', text: a.name }),
-              el('div', { class: 'rail-item-sub mono', text: `${a.kind} · ${formatBytes(a.sizeBytes)}` })
-            ]),
-            el('div', { class: 'btn-row' }, [
-              (a.kind === 'video' || a.kind === 'image') ? el('button', { type: 'button', class: 'small', text: 'Play', onclick: () => { state.selectedMediaRel = a.relPath; state.inspectorTab = 'preview'; render(); } }) : null,
-              el('a', { href: a.url, target: '_blank', rel: 'noreferrer', class: 'mono', style: 'font-size:11px', text: 'Open' })
+    if (!msgs.length && !state.streaming) {
+      const projects = state.overview?.projects || [];
+      const hero = el('div', { class: 'hero-wrap' }, [
+        el('div', { class: 'hero-head' }, [
+          el('h1', { class: 'hero-title', text: 'What shall we build?' }),
+          el('div', { class: 'hero-proj-row' }, [
+            el('span', { text: 'in' }),
+            el('select', {
+              class: 'hero-proj-select', 'aria-label': 'Active project',
+              onchange: e => { const value = e.target.value; runAction(async () => { await switchProjectContext(value); syncChrome(); render(); })(); }
+            }, [
+              el('option', { value: '', text: 'No project' }),
+              ...projects.map(p => el('option', { value: p.id, text: p.name || p.id, selected: p.id === state.activeProjectId }))
             ])
-          ]));
+          ])
+        ]),
+        el('div', { class: 'hero-composer-slot' }, buildComposer({ centered: true })),
+        el('div', { class: 'hero-chips' }, [
+          ['Audit QA defects', '/qa'],
+          ['Route scenes', '/route'],
+          ['Open video preview', '__preview'],
+          ['Search EffectCraft fx', '/effects glow'],
+          ['Check engines', '/doctor']
+        ].map(([label, cmd]) => el('button', { type: 'button', class: 'hero-chip', text: label, onclick: () => {
+          if (cmd === '__preview') { state.view = 'studio'; setDrawerTab('preview'); }
+          else runAction(() => sendMessage(cmd))();
+        } })))
+      ]);
+      pane.appendChild(hero);
+    } else {
+      const inner = el('div', { class: 'thread-inner' });
+      const toolMap = new Map();
+      for (const m of msgs) if (m.role === 'tool' && m.toolCallId) toolMap.set(m.toolCallId, m);
+      for (const m of msgs) {
+        if (m.role === 'user') {
+          inner.appendChild(el('div', { class: 'msg-user' + (m.localOnly ? ' not-sent' : ''), text: m.content || '' }));
+          if (m.localOnly) inner.appendChild(el('div', { class: 'msg-note', text: 'Not delivered — the request failed before reaching the runtime.' }));
+        }
+        else if (m.role === 'assistant') {
+          const kids = [];
+          const splitRes = splitThinkTags(m.content || '');
+          const reasonText = m.reasoning || splitRes.think;
+          const durMeta = m.createdAt ? state.lastDurationByMsg.get(m.createdAt) : null;
+          if (reasonText) {
+            kids.push(el('details', { class: 'think-card' }, [
+              el('summary', { text: durMeta ? `Thought for ${durMeta.elapsedSec}s` : 'Thought process' }),
+              el('div', { class: 'think-card-body', text: reasonText })
+            ]));
+          } else if (durMeta) {
+            kids.push(el('div', { class: 'dim', style: 'font-size:12px', text: `${durMeta.hasTools ? 'Worked' : 'Thought'} for ${durMeta.elapsedSec}s` }));
+          }
+          for (const tc of m.toolCalls || []) {
+            const tr = toolMap.get(tc.id); const meta = tr?.meta || {};
+            const st = !tr ? 'pending' : (meta.denied ? 'denied' : meta.ok === false ? 'error' : 'ok');
+            kids.push(el('details', { class: 'trace-row' }, [
+              el('summary', {}, [el('span', { class: 'dot ' + (st === 'ok' ? 'ok' : st === 'pending' ? '' : 'err') }), el('span', { class: 'mono', text: tc.name }), meta.durationMs ? el('span', { class: 'dim', text: `${meta.durationMs}ms` }) : null]),
+              el('div', { class: 'trace-body', text: JSON.stringify(tc.args ?? {}, null, 2) + (tr ? '\n\n' + tr.content : '') })
+            ]));
+          }
+          if (splitRes.visible) { const p = el('div', { class: 'ai-prose' }); p.appendChild(renderMd(splitRes.visible)); kids.push(p); }
+          if (m.localInterrupted) {
+            kids.push(el('div', { class: 'msg-note', text: m.localInterrupted === 'cancelled' ? 'Stopped before completion. This partial reply is shown in this view only.' : 'Interrupted by an error. This partial reply is shown in this view only.' }));
+          }
+          inner.appendChild(el('div', { class: 'msg-ai' + (m.localInterrupted ? ' interrupted' : '') }, kids));
         }
       }
-    } else if (state.inspectorTab === 'qa') {
-      body.appendChild(el('button', { type: 'button', class: 'primary small', text: 'Run Deterministic QA', onclick: async () => {
-        try {
-          state.activeQa = await api('POST', '/api/qa', { project: proj });
-          render();
-        } catch (err) { showBanner(err.message, 'err'); }
-      } }));
-      if (!state.activeQa) {
-        body.appendChild(el('div', { class: 'empty-box', text: 'Click Run Deterministic QA to inspect schema validation, routing, and defects.' }));
-      } else {
-        const qa = state.activeQa.qa || {};
-        const defects = qa.defects || [];
-        body.appendChild(el('div', { class: 'badges' }, [
-          el('span', { class: 'badge ' + (state.activeQa.validation?.valid ? 'ok' : 'err'), text: state.activeQa.validation?.valid ? 'IR Valid' : 'IR Invalid' }),
-          el('span', { class: 'badge ' + (defects.length ? 'warn' : 'ok'), text: `${defects.length} defects` })
+      if (state.optimisticUser) inner.appendChild(el('div', { class: 'msg-user', text: state.optimisticUser }));
+      if (s?.pendingApproval && !state.streaming) {
+        const p = s.pendingApproval;
+        const fb = el('input', { type: 'text', placeholder: 'Optional guidance if denying…', 'aria-label': 'Optional guidance if denying' });
+        inner.appendChild(el('div', { class: 'approval-card', role: 'group', 'aria-label': `Approve ${p.toolName || 'tool'}` }, [
+          el('div', { class: 'approval-head' }, [el('span', { style: 'display:flex;align-items:center;gap:7px' }, [svg(I.shield, 14), `Approve ${p.toolName}`]), el('span', { class: 'tag warn', text: p.risk })]),
+          el('pre', { class: 'approval-pre', text: JSON.stringify(p.args ?? {}, null, 2) }),
+          el('div', { class: 'approval-hash', text: 'sha256: ' + (p.argumentsSha256 || '') }),
+          el('div', { class: 'approval-btns' }, [
+            el('button', { type: 'button', class: 'btn small btn-primary', text: 'Allow', disabled: state.streaming, onclick: e => withBusy(e.currentTarget, () => approve('allow', 'once')) }),
+            p.canAllowSession ? el('button', { type: 'button', class: 'btn small btn-ok', text: 'Allow session', disabled: state.streaming, onclick: e => withBusy(e.currentTarget, () => approve('allow', 'session')) }) : null,
+            fb,
+            el('button', { type: 'button', class: 'btn small btn-danger', text: 'Deny', disabled: state.streaming, onclick: e => withBusy(e.currentTarget, () => approve('deny', 'once', fb.value)) })
+          ])
         ]));
-        for (const d of defects) {
-          body.appendChild(el('div', { class: 'defect-item' }, [
-            el('div', { style: 'display:flex;justify-content:space-between;gap:8px' }, [
-              el('strong', { style: 'font-size:12px', text: d.code || d.type || 'Defect' }),
-              el('span', { class: 'badge ' + (d.severity === 'high' ? 'err' : 'warn'), text: d.severity || 'warn' })
-            ]),
-            el('span', { class: 'muted', style: 'font-size:12px', text: d.message || JSON.stringify(d) })
-          ]));
-        }
-        if (defects.length) {
-          body.appendChild(el('button', { type: 'button', class: 'small', text: 'Ask Agent to fix defects', onclick: () => sendChatMessage(`Fix these QA defects in project "${state.activeProjectId}": ${defects.slice(0, 6).map(d => d.message || d.code).join('; ')}`) }));
-        }
       }
+      if (state.streaming) inner.appendChild(el('div', { id: 'live-slot' }, buildLiveNode()));
+      if (state.lastError && !state.streaming) {
+        inner.appendChild(el('div', { class: 'approval-card error-card', role: 'alert' }, [
+          el('div', { class: 'approval-head error-head' }, [el('span', { text: 'Turn failed' }), el('button', { type: 'button', class: 'btn small', text: 'Open Settings', onclick: () => { state.view = 'settings'; state.settingsTab = 'llm'; syncChrome(); render(); } })]),
+          el('div', { class: 'muted', style: 'font-size:12.5px;word-break:break-word', text: state.lastError })
+        ]));
+      }
+      if (state.lastNotice && !state.streaming) {
+        inner.appendChild(el('div', { class: 'turn-notice dim', role: 'status', text: state.lastNotice }));
+      }
+      pane.append(el('div', { class: 'thread-scroll', id: 'thread-scroll' }, inner), el('div', { class: 'composer-dock' }, el('div', { class: 'composer-dock-inner' }, buildComposer())));
     }
 
-    return el('aside', { class: 'inspector', 'aria-label': 'Preview and inspector' }, [tabs, body]);
+    split.appendChild(pane);
+    if (hasDrawer) {
+      const MIN_DRAWER = 320, MAX_DRAWER = 720;
+      const handle = el('div', {
+        class: 'resizer-v', role: 'separator', tabindex: '0', 'aria-orientation': 'vertical',
+        'aria-label': 'Resize inspector panel', 'aria-valuemin': String(MIN_DRAWER),
+        'aria-valuemax': String(MAX_DRAWER), 'aria-valuenow': String(state.drawerW)
+      });
+      const setDrawerWidth = (width, persist = false) => {
+        state.drawerW = clampNumber(width, MIN_DRAWER, MAX_DRAWER, state.drawerW);
+        document.documentElement.style.setProperty('--drawer-w', state.drawerW + 'px');
+        handle.setAttribute('aria-valuenow', String(Math.round(state.drawerW)));
+        if (persist) persistWidth(DRAWER_W_KEY, state.drawerW);
+      };
+      handle.addEventListener('pointerdown', e => {
+        e.preventDefault(); handle.classList.add('dragging');
+        try { handle.setPointerCapture(e.pointerId); } catch {}
+        const startX = e.clientX, startW = state.drawerW;
+        const move = ev => setDrawerWidth(startW + (startX - ev.clientX));
+        const up = () => {
+          handle.classList.remove('dragging');
+          handle.removeEventListener('pointermove', move);
+          handle.removeEventListener('pointerup', up);
+          handle.removeEventListener('pointercancel', up);
+          persistWidth(DRAWER_W_KEY, state.drawerW);
+        };
+        handle.addEventListener('pointermove', move);
+        handle.addEventListener('pointerup', up);
+        handle.addEventListener('pointercancel', up);
+      });
+      handle.addEventListener('keydown', e => {
+        const step = e.shiftKey ? 48 : 16;
+        if (e.key === 'ArrowLeft') { e.preventDefault(); setDrawerWidth(state.drawerW + step, true); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); setDrawerWidth(state.drawerW - step, true); }
+        else if (e.key === 'Home') { e.preventDefault(); setDrawerWidth(MIN_DRAWER, true); }
+        else if (e.key === 'End') { e.preventDefault(); setDrawerWidth(MAX_DRAWER, true); }
+      });
+      split.append(handle, buildDrawer());
+    }
+
+    const prevScrollEl = document.getElementById('thread-scroll');
+    const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : null;
+    const prevNearBottom = prevScrollEl ? isNearBottom(prevScrollEl) : true;
+    root.replaceChildren(split);
+    const nextScrollEl = document.getElementById('thread-scroll');
+    if (nextScrollEl) {
+      if (prevNearBottom || prevScrollTop === null) nextScrollEl.scrollTop = nextScrollEl.scrollHeight;
+      else nextScrollEl.scrollTop = prevScrollTop;
+    }
+    if (hasDrawer && state.drawerTab === 'preview' && state.activeProject) requestAnimationFrame(syncPlayUi);
+  }
+
+  function buildDrawer() {
+    const titles = { preview: 'Preview', files: 'Files', qa: 'QA Checks' };
+    const head = el('div', { class: 'drawer-head' }, [
+      el('span', { class: 'drawer-title', text: titles[state.drawerTab] || 'Inspector' }),
+      el('button', { type: 'button', class: 'icon-btn', title: 'Close panel', 'aria-label': 'Close panel', onclick: () => setDrawerTab(null) }, svg(I.x, 14))
+    ]);
+    const body = el('div', { class: 'drawer-body' });
+    const proj = state.activeProject;
+
+    if (!proj) body.appendChild(el('div', { class: 'empty-state', text: 'Select a project to inspect preview, files, and QA.' }));
+    else if (state.drawerTab === 'preview') {
+      const meta = projectMeta(proj);
+      const cw = Math.max(1, Math.round(Number(meta.w) || 1920));
+      const ch = Math.max(1, Math.round(Number(meta.h) || 1080));
+      const media = state.activeArtifacts.find(a => a.relPath === state.selectedMediaRel && (a.kind === 'video' || a.kind === 'image'));
+      const visualArtifacts = state.activeArtifacts.filter(a => a.kind === 'video' || a.kind === 'image');
+      const box = el('div', { class: 'stage-box', style: `aspect-ratio:${cw}/${ch}` });
+      if (media?.kind === 'video') {
+        if (state.videoErrorUrl === media.url) {
+          box.appendChild(el('div', { class: 'empty-state', style: 'border:0;display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;height:100%' }, [
+            el('div', { text: 'Video preview unavailable.' }),
+            el('div', { class: 'toolbar-row' }, [
+              el('button', { type: 'button', class: 'btn small', text: 'Retry', onclick: runAction(async () => { await api('POST', '/api/auth/media-cookie').catch(() => {}); state.videoErrorUrl = null; state.videoCookieRetried = false; render(); }) }),
+              el('button', { type: 'button', class: 'btn small btn-primary', text: 'Switch to live canvas', onclick: () => { stopPlayback(); state.videoErrorUrl = null; state.selectedMediaRel = null; render(); } })
+            ])
+          ]));
+        } else {
+          box.appendChild(el('video', {
+            id: 'stage-video', src: media.url, controls: true, preload: 'metadata', playsinline: true,
+            onplay: () => {
+              if (state.rafId) { cancelAnimationFrame(state.rafId); state.rafId = null; }
+              state.playing = true; syncPlayUi();
+            },
+            onpause: () => { state.playing = false; syncPlayUi(); },
+            onended: () => { state.playing = false; state.playFrame = meta.totalFrames; syncPlayUi(); },
+            onerror: () => {
+              state.playing = false;
+              if (!state.videoCookieRetried) {
+                state.videoCookieRetried = true;
+                api('POST', '/api/auth/media-cookie').then(() => render()).catch(() => { state.videoErrorUrl = media.url; render(); });
+              } else {
+                state.videoErrorUrl = media.url;
+                render();
+              }
+            },
+            ontimeupdate: e => {
+              const v = e.currentTarget;
+              const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : (meta.totalFrames / Math.max(0.001, meta.fps));
+              state.playFrame = Math.max(0, Math.min(meta.totalFrames, (v.currentTime / Math.max(0.001, dur)) * meta.totalFrames));
+              syncTimeUi(meta);
+            }
+          }));
+        }
+      } else if (media?.kind === 'image') box.appendChild(el('img', { src: media.url, alt: media.name || 'Rendered image' }));
+      else box.appendChild(el('canvas', { id: 'stage-canvas', role: 'img', 'aria-label': 'Live preview of the current scene' }));
+      if (state.safeGuides) box.appendChild(el('div', { class: 'safe-overlay', 'aria-hidden': 'true' }, [el('div', { class: 'a' }), el('div', { class: 't' })]));
+
+      const startPct = Math.max(0, Math.min(1, state.playFrame / Math.max(1, meta.totalFrames)));
+      const scrub = el('input', {
+        id: 'tr-scrub', type: 'range', class: 'scrub-slider', min: 0, max: Math.max(1, meta.totalFrames), step: 1,
+        value: Math.round(Math.max(0, Math.min(meta.totalFrames, state.playFrame))),
+        style: `--pct:${(startPct * 100).toFixed(2)}%`, 'aria-label': 'Scrub timeline'
+      });
+      scrub.addEventListener('input', () => {
+        state.playFrame = Math.max(0, Math.min(meta.totalFrames, Number(scrub.value) || 0));
+        const vid = document.getElementById('stage-video');
+        if (vid) {
+          const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : (meta.totalFrames / Math.max(0.001, meta.fps));
+          try { vid.currentTime = (state.playFrame / Math.max(1, meta.totalFrames)) * dur; } catch {}
+        } else if (state.playing) state.lastTick = performance.now();
+        syncPlayUi();
+      });
+
+      const sourceRow = visualArtifacts.length ? el('div', { class: 'stage-sources', role: 'group', 'aria-label': 'Preview source' }, [
+        el('button', {
+          type: 'button', class: 'c-pill', 'aria-pressed': String(!media), 'data-focus-key': 'preview-source-canvas', text: 'Live canvas', title: 'Live preview rendered from the project IR',
+          onclick: () => { if (!state.selectedMediaRel) return; stopPlayback(); state.selectedMediaRel = null; state.playFrame = 0; render(); }
+        }),
+        ...visualArtifacts.map(a => el('button', {
+          type: 'button', class: 'c-pill source-pill', 'aria-pressed': String(state.selectedMediaRel === a.relPath),
+          'data-focus-key': 'preview-source-' + a.relPath, text: a.name, title: 'Rendered output: ' + a.relPath,
+          onclick: () => { if (state.selectedMediaRel === a.relPath) return; stopPlayback(); state.selectedMediaRel = a.relPath; state.playFrame = 0; render(); }
+        }))
+      ]) : null;
+
+      body.append(
+        ...(sourceRow ? [sourceRow] : []),
+        box,
+        el('div', { class: 'tr-bar' }, [
+          el('button', { type: 'button', id: 'tr-play-btn', class: 'tr-play', 'aria-label': state.playing ? 'Pause preview' : 'Play preview', title: state.playing ? 'Pause' : 'Play', onclick: togglePlayback }, svg(state.playing ? I.pause : I.play, 12)),
+          el('span', { class: 'tr-tc' }, [el('span', { id: 'tr-tc-now', text: fmtTc(state.playFrame, meta.fpsNum, meta.fpsDen) }), ` / ${fmtTc(meta.totalFrames, meta.fpsNum, meta.fpsDen)}`]),
+          scrub,
+          el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.safeGuides), 'data-focus-key': 'preview-guides', text: 'Guides', title: 'Toggle safe-area guides', onclick: () => { state.safeGuides = !state.safeGuides; render(); } })
+        ]),
+        el('div', { class: 'tl-lane', 'aria-label': 'Scenes' }, [
+          el('div', { class: 'tl-needle', id: 'tl-needle', 'aria-hidden': 'true', style: `left:${(startPct * 100).toFixed(3)}%` }),
+          ...(() => {
+            const span = Math.max(1, meta.totalFrames);
+            let cursor = 0;
+            return meta.scenes.map((sc, idx) => {
+              const sceneStart = Number.isFinite(sc.startFrame) ? sc.startFrame : cursor;
+              const sceneDur = Math.max(1, Number(sc.durationFrames) || 30);
+              cursor = Math.max(cursor, sceneStart + sceneDur);
+              const leftPct = Math.max(0, Math.min(100, (sceneStart / span) * 100));
+              const widthPct = Math.max(1.5, Math.min(100 - leftPct, (sceneDur / span) * 100));
+              return el('button', {
+                type: 'button', class: 'tl-clip', 'data-scene-idx': String(idx), 'data-focus-key': 'tl-clip-' + idx,
+                style: `left:${leftPct.toFixed(2)}%;width:calc(${widthPct.toFixed(2)}% - 2px)`, 'aria-pressed': String(idx === state.selectedSceneIdx),
+                title: `${sc.name || sc.id} · ${sceneDur}f @ ${fmtTc(sceneStart, meta.fpsNum, meta.fpsDen)}`,
+                text: sc.name || sc.id,
+                onclick: () => {
+                  state.selectedSceneIdx = idx;
+                  state.playFrame = sceneStart;
+                  if (state.selectedMediaRel) { stopPlayback(); state.selectedMediaRel = null; }
+                  render();
+                }
+              });
+            });
+          })()
+        ])
+      );
+      const sc = meta.scenes[state.selectedSceneIdx];
+      if (sc) {
+        body.appendChild(el('div', { class: 'list-card scene-card', id: 'scene-info-card' }, [
+          el('strong', { class: 'scene-title', 'data-scene-title': '', text: sc.name || sc.id }),
+          el('span', { class: 'dim scene-intent', 'data-scene-intent': '', text: sc.intent || 'No intent recorded.' }),
+          el('span', { class: 'mono dim', 'data-scene-meta': '', text: `${sc.durationFrames || 0}f · ${(sc.layers || []).map(l => l.kind || l.type || 'layer').join(', ')}` })
+        ]));
+      }
+    } else if (state.drawerTab === 'files') {
+      if (!state.activeArtifacts.length) body.appendChild(el('div', { class: 'empty-state', text: 'No renders or deliverables yet.' }));
+      else for (const a of state.activeArtifacts) {
+        body.appendChild(el('div', { class: 'list-card' }, [
+          el('div', { style: 'min-inline-size:0;flex:1' }, [el('div', { class: 'mono', style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap', text: a.name }), el('div', { class: 'dim', style: 'font-size:11px', text: `${a.kind} · ${formatBytes(a.sizeBytes)}` })]),
+          (a.kind === 'video' || a.kind === 'image')
+            ? el('button', { type: 'button', class: 'btn small', 'data-focus-key': 'preview-source-' + a.relPath, text: 'Preview', onclick: () => { state.selectedMediaRel = a.relPath; state.playFrame = 0; setDrawerTab('preview'); } })
+            : el('a', { href: a.url, target: '_blank', rel: 'noreferrer', class: 'mono', style: 'font-size:11px', text: 'Open' })
+        ]));
+      }
+    } else if (state.drawerTab === 'qa') {
+      body.appendChild(el('button', {
+        type: 'button', class: 'btn btn-primary small', 'data-focus-key': 'qa-run', text: 'Run QA check',
+        onclick: e => withBusy(e.currentTarget, async () => { state.activeQa = await api('POST', '/api/qa', { project: proj }); render(); })
+      }));
+      if (state.activeQa) {
+        const defs = state.activeQa.qa?.defects || [];
+        body.appendChild(el('span', { class: 'tag ' + (state.activeQa.validation?.valid ? 'ok' : 'err'), text: `${state.activeQa.validation?.valid ? 'IR Valid' : 'IR Invalid'} · ${defs.length} defects` }));
+        for (const d of defs) body.appendChild(el('div', { class: 'list-card', style: 'flex-direction:column;align-items:flex-start;gap:4px' }, [el('strong', { style: 'font-size:12px', text: d.code || 'Defect' }), el('span', { class: 'dim', style: 'font-size:12px', text: d.message || '' })]));
+      }
+    }
+    return el('aside', { class: 'drawer', 'aria-label': 'Project inspector' }, [head, body]);
+  }
+
+  function renderProjectsResults(openProject) {
+    const q = state.projectQuery.trim().toLowerCase();
+    const list = (state.overview?.projects || []).filter(p => !q || (p.name || p.id).toLowerCase().includes(q) || p.id.toLowerCase().includes(q));
+    if (!list.length) return el('div', { class: 'empty-state', text: state.projectQuery.trim() ? 'No matching projects.' : 'No projects yet. Create one to get started.' });
+    if (state.projectLayout === 'grid') {
+      return el('div', { class: 'proj-grid' }, list.map(p => {
+        const bg = safeHex(p.brandColors?.background, '#141418');
+        const fg = safeHex(p.brandColors?.text, '#f4f4f5');
+        const acc = safeHex(p.brandColors?.accent || p.brandColors?.primary, '#38bdf8');
+        return el('article', { class: 'proj-card' }, [
+          el('button', {
+            type: 'button', class: 'proj-thumb', 'aria-label': `Open ${p.name || p.id} in preview`, title: `Open ${p.name || p.id}`,
+            style: `background:radial-gradient(circle at 50% 40%, ${withAlpha(acc, '22')}, transparent 70%), ${bg};color:${fg}`,
+            onclick: () => openProject(p.id)
+          }, [
+            el('span', { class: 'proj-thumb-pill', text: `${p.width || 1920}×${p.height || 1080}` }),
+            el('span', { class: 'proj-thumb-title', text: p.previewTitle || p.name || p.id }),
+            el('span', { class: 'proj-thumb-line', style: `background:${acc}` })
+          ]),
+          el('div', { class: 'proj-card-body' }, [
+            el('div', { class: 'proj-card-title', text: p.name || p.id }),
+            el('div', { class: 'proj-card-meta' }, [
+              el('span', { class: 'mono num', text: `${p.sceneCount} ${p.sceneCount === 1 ? 'scene' : 'scenes'} · ${p.durationSeconds ? p.durationSeconds.toFixed(1) + 's' : '—'}` }),
+              p.deliveryStatus === 'accepted' ? el('span', { class: 'tag ok', text: 'accepted' }) : el('span', { class: 'tag', text: 'draft' })
+            ])
+          ])
+        ]);
+      }));
+    }
+    return el('div', { class: 'table-wrap' }, el('table', {}, [
+      el('thead', {}, el('tr', {}, ['Project', 'Canvas', 'Scenes', 'Duration', 'Status', ''].map(h => el('th', { text: h })))),
+      el('tbody', {}, list.map(p => el('tr', {}, [
+        el('td', {}, [el('div', { style: 'font-weight:500', text: p.name || p.id }), el('div', { class: 'mono dim', text: p.id })]),
+        el('td', { class: 'mono num', text: `${p.width || 1920}×${p.height || 1080}` }),
+        el('td', { class: 'num', text: String(p.sceneCount ?? 0) }),
+        el('td', { class: 'mono num', text: p.durationSeconds ? p.durationSeconds.toFixed(1) + 's' : '—' }),
+        el('td', {}, el('span', { class: 'tag ' + (p.deliveryStatus === 'accepted' ? 'ok' : ''), text: p.deliveryStatus || 'draft' })),
+        el('td', { style: 'text-align:right' }, el('button', { type: 'button', class: 'btn small', text: 'Open', 'aria-label': `Open ${p.name || p.id} in preview`, onclick: () => openProject(p.id) }))
+      ])))
+    ]));
   }
 
   function renderProjects() {
-    const projects = state.overview?.projects || [];
-    const inner = el('div', { class: 'page-inner' }, [
+    const openProject = id => runAction(async () => {
+      if (!(await switchProjectContext(id))) return;
+      state.view = 'studio'; state.drawerTab = 'preview'; syncChrome(); render();
+    })();
+    const resultsHost = el('div', { id: 'proj-results' }, renderProjectsResults(openProject));
+    const search = el('input', {
+      id: 'proj-search', type: 'search', value: state.projectQuery, placeholder: 'Search projects…',
+      class: 'page-search', autocomplete: 'off', 'aria-label': 'Search projects',
+      oninput: e => {
+        state.projectQuery = e.currentTarget.value;
+        // Update only the results list so typing / IME composition keeps the live input node intact.
+        resultsHost.replaceChildren(renderProjectsResults(openProject));
+      }
+    });
+    const wrap = el('div', { class: 'page-wrap' }, [
       el('div', { class: 'page-head' }, [
-        el('div', {}, [
-          el('h1', { class: 'page-title', text: 'Projects' }),
-          el('p', { class: 'page-desc', text: `Local projects under projects/ (${projects.length} found). Open any project in Studio for Agent Chat, preview, and timeline inspection.` })
-        ]),
-        el('button', { type: 'button', class: 'primary', onclick: () => npDialog.showModal() }, [svgIcon(ICONS.plus, 13), 'New Project'])
-      ])
+        el('div', {}, [el('h1', { class: 'page-title', text: 'Projects' }), el('p', { class: 'page-sub', text: `${(state.overview?.projects || []).length} local productions` })]),
+        el('div', { class: 'toolbar-row' }, [
+          search,
+          el('button', { type: 'button', class: 'icon-btn', title: 'Grid view', 'aria-label': 'Grid view', 'aria-pressed': String(state.projectLayout === 'grid'), 'data-focus-key': 'proj-grid', onclick: () => { state.projectLayout = 'grid'; render(); } }, svg(I.grid, 14)),
+          el('button', { type: 'button', class: 'icon-btn', title: 'List view', 'aria-label': 'List view', 'aria-pressed': String(state.projectLayout === 'table'), 'data-focus-key': 'proj-list', onclick: () => { state.projectLayout = 'table'; render(); } }, svg(I.list, 14)),
+          el('button', { type: 'button', class: 'btn btn-primary', onclick: () => openDialog(npDialog) }, [svg(I.plus, 13), 'New project'])
+        ])
+      ]),
+      resultsHost
     ]);
-    if (!projects.length) {
-      inner.appendChild(el('div', { class: 'empty-box', text: 'No projects yet. Create one from a starter template to get started.' }));
-    } else {
-      inner.appendChild(el('div', { class: 'panel' }, el('table', {}, [
-        el('thead', {}, el('tr', {}, ['Project', 'Canvas', 'Scenes', 'Duration', 'Delivery', 'Actions'].map(h => el('th', { text: h })))),
-        el('tbody', {}, projects.map(p => el('tr', {}, [
-          el('td', {}, [el('div', { style: 'font-weight:600', text: p.name || p.id }), el('div', { class: 'mono muted', text: p.id })]),
-          el('td', { class: 'mono num', text: `${p.width || 1920}×${p.height || 1080}` }),
-          el('td', { class: 'num', text: String(p.sceneCount ?? 0) }),
-          el('td', { class: 'num', text: p.durationSeconds ? p.durationSeconds.toFixed(1) + 's' : '—' }),
-          el('td', {}, el('span', { class: 'badge ' + (p.deliveryStatus === 'accepted' ? 'ok' : ''), text: p.deliveryStatus || 'draft' })),
-          el('td', {}, el('div', { class: 'btn-row' }, [
-            el('button', { type: 'button', class: 'small', text: 'Open in Studio', onclick: async () => { await selectProject(p.id, false); state.view = 'studio'; syncChrome(); render(); } }),
-            el('button', { type: 'button', class: 'ghost-btn small', text: 'Edit IR', onclick: async () => { await selectProject(p.id, false); state.view = 'workbench'; syncChrome(); render(); } })
-          ]))
-        ])))
-      ])));
-    }
-    root.replaceChildren(el('div', { class: 'page-scroll' }, inner));
+    root.replaceChildren(el('div', { class: 'page-scroll' }, wrap));
   }
 
   function renderWorkbench() {
-    const textarea = el('textarea', { class: 'mono', style: 'min-block-size:520px', 'aria-label': 'Canonical Video IR JSON' });
-    textarea.value = state.workbenchText || '{\n  "schemaVersion": "1.0.0"\n}';
-    textarea.addEventListener('input', () => { state.workbenchText = textarea.value; });
-    const out = el('pre', { class: 'output-pre', text: state.workbenchResult || 'Run Validate, Route, or QA to inspect output here.' });
-
-    const run = async (endpoint, label) => {
-      try {
-        const project = JSON.parse(textarea.value);
-        const res = await api('POST', endpoint, { project });
-        state.workbenchResult = JSON.stringify(res, null, 2);
-        out.textContent = state.workbenchResult;
-        showBanner(`${label} finished.`, 'ok');
-      } catch (err) { showBanner(err.message, 'err'); }
+    const ed = el('textarea', { class: 'ir-editor', 'aria-label': 'Canonical Video IR JSON', spellcheck: 'false', autocomplete: 'off' });
+    ed.value = state.workbenchText || '{\n  "schemaVersion": "1.0.0"\n}';
+    ed.addEventListener('input', () => { state.workbenchText = ed.value; state.workbenchDirty = true; });
+    const parseIr = () => {
+      try { return JSON.parse(ed.value); } catch (e) { toast('IR JSON is not valid: ' + e.message, 'err'); return null; }
     };
-    const saveIr = async () => {
-      if (!state.activeProjectId) { showBanner('Select an active project first.', 'err'); return; }
-      try {
-        const project = JSON.parse(textarea.value);
-        const res = await api('PUT', '/api/projects/' + encodeURIComponent(state.activeProjectId), { project });
-        state.activeProject = project;
-        state.workbenchResult = JSON.stringify(res, null, 2);
-        out.textContent = state.workbenchResult;
-        showBanner(`Saved ${state.activeProjectId}/project.json.`, 'ok');
-      } catch (err) { showBanner(err.message, 'err'); }
+    const run = async (ep, lbl) => {
+      const proj = parseIr(); if (!proj) return;
+      state.workbenchOut = await api('POST', ep, { project: proj });
+      toast(`${lbl} done.`, 'ok');
+      render();
     };
-
-    const inner = el('div', { class: 'page-inner' }, [
-      el('div', { class: 'page-head' }, [
-        el('div', {}, [
-          el('h1', { class: 'page-title', text: 'Canonical Video IR Workbench' }),
-          el('p', { class: 'page-desc', text: state.activeProjectId ? `Editing ${state.activeProjectId}/project.json — integer frame timing is the single source of truth.` : 'Paste or select a project to validate, route, or inspect QA.' })
+    const save = async () => {
+      if (!state.activeProjectId) { toast('Select a project first.', 'err'); return; }
+      const proj = parseIr(); if (!proj) return;
+      const payload = { project: proj };
+      if (Number.isInteger(state.activeProject?.project?.revision)) payload.expectedRevision = state.activeProject.project.revision;
+      try {
+        const saved = await api('PUT', '/api/projects/' + encodeURIComponent(state.activeProjectId), payload);
+        if (Number.isInteger(saved.revision)) {
+          proj.project = proj.project && typeof proj.project === 'object' ? proj.project : {};
+          proj.project.revision = saved.revision;
+        }
+        state.workbenchOut = { saved: true, revision: saved.revision ?? null, validation: saved.validation || null };
+        state.activeProject = proj;
+        state.workbenchDirty = false;
+        state.workbenchText = JSON.stringify(proj, null, 2);
+        toast('Saved.', 'ok');
+        render();
+      } catch (e) {
+        if (/revision conflict/i.test(e.message || '')) {
+          state.lastError = null;
+          state.workbenchDirty = true;
+          toast('This project changed elsewhere. Copy your edits, then reload the project before saving.', 'err');
+          render();
+          return;
+        }
+        throw e;
+      }
+    };
+    const runBtn = (label, ep, lbl) => el('button', {
+      type: 'button', class: 'btn small btn-ghost', 'data-focus-key': 'wb-' + ep, text: label,
+      onclick: e => withBusy(e.currentTarget, () => run(ep, lbl))
+    });
+    const outValid = state.workbenchOut?.valid ?? state.workbenchOut?.validation?.valid;
+    root.replaceChildren(el('div', { class: 'ir-layout' }, [
+      el('div', { class: 'ir-pane' }, [
+        el('div', { class: 'ir-bar' }, [
+          el('span', { class: 'mono', text: (state.activeProjectId ? `${state.activeProjectId}/project.json` : 'Unlinked IR') + (state.workbenchDirty ? ' • unsaved' : '') }),
+          el('button', { type: 'button', class: 'btn small btn-primary', 'data-focus-key': 'wb-save', text: 'Save', onclick: e => withBusy(e.currentTarget, save) })
         ]),
-        el('div', { class: 'btn-row' }, [
-          el('button', { type: 'button', text: 'Validate', onclick: () => run('/api/validate', 'Validation') }),
-          el('button', { type: 'button', text: 'Route Scenes', onclick: () => run('/api/route', 'Routing') }),
-          el('button', { type: 'button', text: 'Run QA', onclick: () => run('/api/qa', 'QA') }),
-          el('button', { type: 'button', class: 'primary', text: 'Save IR', onclick: saveIr })
-        ])
+        ed
       ]),
-      el('div', { class: 'workbench-grid' }, [textarea, out])
-    ]);
-    root.replaceChildren(el('div', { class: 'page-scroll' }, inner));
+      el('div', { class: 'ir-pane' }, [
+        el('div', { class: 'ir-bar' }, [
+          el('div', { class: 'toolbar-row' }, [
+            runBtn('Validate', '/api/validate', 'Validation'),
+            runBtn('Route', '/api/route', 'Routing'),
+            runBtn('QA', '/api/qa', 'QA')
+          ]),
+          outValid ? el('span', { class: 'tag ok', text: 'Valid' }) : null
+        ]),
+        el('pre', { class: 'ir-out', text: state.workbenchOut ? JSON.stringify(state.workbenchOut, null, 2) : 'Run Validate, Route, or QA.' })
+      ])
+    ]));
   }
 
-  function renderProviders() {
+  function renderSettings() {
     const slots = state.providers?.slots || [];
-    const groups = [['all', `All (${slots.length})`], ['ai', 'AI & Web Search'], ['images', 'Images'], ['video', 'Video'], ['audio', 'Audio & MCP']];
-    const visible = state.providerGroup === 'all' ? slots : slots.filter(s => s.group === state.providerGroup);
-
-    const inner = el('div', { class: 'page-inner' }, [
-      el('div', { class: 'page-head' }, [
-        el('div', {}, [
-          el('h1', { class: 'page-title', text: 'Providers & API Keys' }),
-          el('p', { class: 'page-desc', text: 'Configure built-in and custom endpoints across every AI, image, video, audio, and web-search capability. Keys stay exclusively in your local secret store.' })
-        ])
+    const navItem = (id, key, children) => el('button', {
+      type: 'button', class: 'settings-item', 'data-focus-key': 'settings-tab-' + key,
+      'aria-current': String(state.settingsTab === id),
+      onclick: () => { state.settingsTab = id; render(); }
+    }, children);
+    const nav = el('nav', { class: 'settings-nav', 'aria-label': 'Settings' }, [
+      el('div', {}, [
+        el('div', { class: 'settings-lbl', text: 'Providers & APIs' }),
+        ...slots.map(s => navItem(s.id, s.id, [
+          el('span', { text: s.label.replace(' / Stock', '').replace(', Chat & Agent Harness', ' & Chat') }),
+          el('span', { class: 'dot ' + ((s.hasApiKey || s.hasAuthToken) ? 'ok' : 'idle'), 'aria-hidden': 'true' })
+        ]))
       ]),
-      el('div', { class: 'filter-bar', role: 'toolbar', 'aria-label': 'Filter providers' }, groups.map(([id, label]) =>
-        el('button', { type: 'button', class: 'filter-tab', 'aria-pressed': String(state.providerGroup === id), text: label, onclick: () => { state.providerGroup = id; renderProviders(); } })
-      )),
-      el('div', { class: 'panel' }, visible.map(buildProviderRow))
+      el('div', {}, [
+        el('div', { class: 'settings-lbl', text: 'System' }),
+        navItem('models', 'models', [el('span', { text: 'Audio & Music Models' }), el('span', { class: 'dim mono', text: String((state.models?.models || []).length) })]),
+        navItem('engines', 'engines', [el('span', { text: 'Engines & Diagnostics' }), el('span', { class: 'dot ' + (state.doctor?.missing?.length ? '' : 'ok'), 'aria-hidden': 'true' })])
+      ])
     ]);
-    root.replaceChildren(el('div', { class: 'page-scroll' }, inner));
+    const body = el('div', { class: 'settings-body' });
+    if (state.settingsTab === 'models') body.appendChild(buildModelsPane());
+    else if (state.settingsTab === 'engines') body.appendChild(buildEnginesPane());
+    else { const slot = slots.find(s => s.id === state.settingsTab) || slots[0]; if (slot) body.appendChild(buildSlotPane(slot)); }
+    root.replaceChildren(el('div', { class: 'settings-layout' }, [nav, body]));
   }
 
-  function buildProviderRow(slot) {
-    const providerSel = el('select', {}, slot.providers.map(p => el('option', { value: p, text: p, selected: p === slot.provider })));
-    const authSel = el('select', {}, ['auto', 'api-key', 'bearer', 'none'].map(m => el('option', { value: m, text: m, selected: m === slot.authMode })));
-    const baseInput = el('input', { type: 'url', class: 'mono', value: slot.baseUrl || '', placeholder: 'https://...' });
-    const modelInput = el('input', { type: 'text', class: 'mono', value: slot.model || '', placeholder: 'model identifier' });
-    const apiKeyInput = el('input', { type: 'password', autocomplete: 'off', placeholder: slot.hasApiKey ? 'Stored — enter to replace' : 'Enter ' + slot.apiKeySecretName });
-    const tokInput = el('input', { type: 'password', autocomplete: 'off', placeholder: slot.hasAuthToken ? 'Stored — enter to replace' : 'Enter ' + slot.authTokenSecretName });
-
+  function buildSlotPane(slot) {
+    const idp = 'slot-' + slot.id;
+    const pSel = el('select', { id: idp + '-provider' }, slot.providers.map(p => el('option', { value: p, text: p, selected: p === slot.provider })));
+    const aSel = el('select', { id: idp + '-auth' }, ['auto', 'api-key', 'bearer', 'none'].map(m => el('option', { value: m, text: m, selected: m === slot.authMode })));
+    const base = el('input', { id: idp + '-base', type: 'url', class: 'mono', value: slot.baseUrl || '', placeholder: 'https://...' });
+    const modListId = slot.id === 'llm' ? 'llm-model-datalist' : null;
+    const mod = el('input', { id: idp + '-model', type: 'text', class: 'mono', value: slot.model || '', placeholder: 'Model ID', ...(modListId ? { list: modListId } : {}) });
+    const modDatalist = modListId ? el('datalist', { id: modListId }, state.llmModels.map(m => el('option', { value: m.id, text: m.label || m.id }))) : null;
+    const key = el('input', { id: idp + '-key', type: 'password', autocomplete: 'off', placeholder: slot.hasApiKey ? 'Stored — enter to replace' : 'API key' });
+    const tok = el('input', { id: idp + '-token', type: 'password', autocomplete: 'off', placeholder: slot.hasAuthToken ? 'Stored — enter to replace' : 'Bearer token' });
     const grid = el('div', { class: 'form-grid' }, [
-      el('div', { class: 'field' }, [el('label', { text: 'Provider' }), providerSel]),
-      el('div', { class: 'field' }, [el('label', { text: 'Auth mode' }), authSel]),
-      el('div', { class: 'field' }, [el('label', { text: 'Base URL (HTTPS or loopback)' }), baseInput]),
-      el('div', { class: 'field' }, [el('label', { text: 'Model' }), modelInput]),
-      el('div', { class: 'field' }, [el('label', {}, ['API Key', el('span', { class: 'mono', text: slot.apiKeySecretName })]), apiKeyInput]),
-      el('div', { class: 'field' }, [el('label', {}, ['Bearer Token', el('span', { class: 'mono', text: slot.authTokenSecretName })]), tokInput])
+      el('div', { class: 'field' }, [el('label', { for: idp + '-provider', text: 'Provider' }), pSel]),
+      el('div', { class: 'field' }, [el('label', { for: idp + '-auth', text: 'Auth mode' }), aSel]),
+      el('div', { class: 'field full' }, [el('label', { for: idp + '-base', text: 'Base URL' }), base]),
+      el('div', { class: 'field full' }, [
+        el('div', { class: 'field-head' }, [
+          el('label', { for: idp + '-model', text: 'Model ID' }),
+          slot.id === 'llm' ? el('button', {
+            type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:1px 6px;border-radius:4px', text: 'Load live models',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const r = await api('GET', '/api/chat/models');
+              state.llmModels = r.models || [];
+              render();
+              toast(r.models?.length ? `Loaded ${r.models.length} live models.` : (r.warning || 'No models returned.'), r.models?.length ? 'ok' : '');
+            })
+          }) : null
+        ]),
+        mod, modDatalist
+      ]),
+      el('div', { class: 'field' }, [el('label', { for: idp + '-key' }, ['API Key ', el('span', { class: 'mono dim', text: slot.apiKeySecretName })]), key]),
+      el('div', { class: 'field' }, [el('label', { for: idp + '-token' }, ['Bearer Token ', el('span', { class: 'mono dim', text: slot.authTokenSecretName })]), tok])
     ]);
-
-    let transportSel, mcpUrlInput, mcpToolInput, voiceInput, enabledInput;
+    let trSel, mcpUrl, mcpTool, voiceIn, optIn;
     if (slot.supportsTransport) {
-      transportSel = el('select', {}, ['api', 'mcp'].map(t => el('option', { value: t, text: t, selected: t === slot.transport })));
-      mcpUrlInput = el('input', { type: 'url', class: 'mono', value: slot.mcpUrl || '', placeholder: 'https://mcp.example.com/mcp' });
-      mcpToolInput = el('input', { type: 'text', class: 'mono', value: slot.mcpTool || 'text_to_speech' });
+      trSel = el('select', { id: idp + '-transport' }, ['api', 'mcp'].map(t => el('option', { value: t, text: t, selected: t === slot.transport })));
+      mcpUrl = el('input', { id: idp + '-mcp-url', type: 'url', class: 'mono', value: slot.mcpUrl || '', placeholder: 'https://mcp.example.com/mcp' });
+      mcpTool = el('input', { id: idp + '-mcp-tool', type: 'text', class: 'mono', value: slot.mcpTool || 'text_to_speech' });
       grid.append(
-        el('div', { class: 'field' }, [el('label', { text: 'Transport' }), transportSel]),
-        el('div', { class: 'field' }, [el('label', { text: 'MCP URL' }), mcpUrlInput]),
-        el('div', { class: 'field' }, [el('label', { text: 'MCP Tool' }), mcpToolInput])
+        el('div', { class: 'field' }, [el('label', { for: idp + '-transport', text: 'Transport' }), trSel]),
+        el('div', { class: 'field' }, [el('label', { for: idp + '-mcp-tool', text: 'MCP Tool' }), mcpTool]),
+        el('div', { class: 'field full' }, [el('label', { for: idp + '-mcp-url', text: 'MCP URL' }), mcpUrl])
       );
     }
     if (slot.supportsVoice) {
-      voiceInput = el('input', { type: 'text', class: 'mono', value: slot.voiceId || '', placeholder: 'Optional voice ID' });
-      grid.appendChild(el('div', { class: 'field' }, [el('label', { text: 'Default Voice ID' }), voiceInput]));
+      voiceIn = el('input', { id: idp + '-voice', type: 'text', class: 'mono', value: slot.voiceId || '', placeholder: 'Voice ID (optional)' });
+      grid.appendChild(el('div', { class: 'field full' }, [el('label', { for: idp + '-voice', text: 'Voice ID' }), voiceIn]));
     }
-    if (slot.supportsOptIn) enabledInput = el('input', { type: 'checkbox', checked: Boolean(slot.enabled) });
-
+    if (slot.supportsOptIn) optIn = el('input', { id: idp + '-enabled', type: 'checkbox', checked: Boolean(slot.enabled) });
     const hasVault = (slot.apiKeySource && slot.apiKeySource !== 'env') || (slot.authTokenSource && slot.authTokenSource !== 'env');
-    return el('section', { class: 'panel-row', 'data-slot': slot.id }, [
-      el('div', { class: 'row-head' }, [
-        el('div', {}, [el('h2', { class: 'row-title', text: slot.label }), el('p', { class: 'row-desc', text: slot.description })]),
-        el('div', { class: 'badges' }, [
-          el('span', { class: 'badge ' + (slot.hasApiKey ? 'ok' : ''), text: 'Key: ' + (slot.hasApiKey ? slot.apiKeySource : 'unset') }),
-          el('span', { class: 'badge ' + (slot.hasAuthToken ? 'ok' : ''), text: 'Bearer: ' + (slot.hasAuthToken ? slot.authTokenSource : 'unset') })
+    return el('div', { class: 'settings-card' }, [
+      el('div', { class: 'settings-head' }, [
+        el('div', {}, [el('h1', { text: slot.label }), el('p', { text: slot.description })]),
+        el('div', { class: 'toolbar-row' }, [
+          el('span', { class: 'tag ' + (slot.hasApiKey ? 'ok' : ''), text: 'Key: ' + (slot.hasApiKey ? slot.apiKeySource : 'unset') }),
+          el('span', { class: 'tag ' + (slot.hasAuthToken ? 'ok' : ''), text: 'Bearer: ' + (slot.hasAuthToken ? slot.authTokenSource : 'unset') })
         ])
       ]),
       grid,
-      el('div', { class: 'row-actions' }, [
-        slot.supportsOptIn ? el('label', { class: 'check' }, [enabledInput, 'Enable external calls (opt-in)']) : el('span', { class: 'mono muted', text: 'Saved via secret store / env' }),
-        el('div', { class: 'btn-row' }, [
-          el('button', { type: 'button', text: 'Test', onclick: async () => {
-            try {
+      el('div', { class: 'settings-foot' }, [
+        slot.supportsOptIn
+          ? el('label', { for: idp + '-enabled', style: 'display:inline-flex;align-items:center;gap:8px;cursor:pointer' }, [optIn, 'Enable external calls'])
+          : el('span', { class: 'dim mono', text: 'Vault: ' + (state.providers?.secretBackend || 'local') }),
+        el('div', { class: 'toolbar-row' }, [
+          el('button', {
+            type: 'button', class: 'btn', text: 'Test', 'data-focus-key': 'slot-test',
+            onclick: e => withBusy(e.currentTarget, async () => {
               const r = await api('POST', '/api/providers/' + encodeURIComponent(slot.id) + '/test', {});
-              showBanner(`${slot.label}: OK${r.modelCount !== undefined ? ` (${r.modelCount} models discovered)` : ''}.`, 'ok');
-            } catch (err) { showBanner(`${slot.label}: ${err.message}`, 'err'); }
-          } }),
-          el('button', { type: 'button', class: 'danger', text: 'Clear secrets', disabled: !hasVault, onclick: async () => {
-            state.providers = await api('DELETE', '/api/providers/' + encodeURIComponent(slot.id) + '/secret?kind=all');
-            renderProviders();
-            showBanner(`Cleared secrets for ${slot.label}.`, 'ok');
-          } }),
-          el('button', { type: 'button', class: 'primary', text: 'Save', onclick: async () => {
-            try {
-              const patch = { provider: providerSel.value, authMode: authSel.value, baseUrl: baseInput.value.trim(), model: modelInput.value.trim() };
-              if (slot.supportsOptIn) patch.enabled = enabledInput.checked;
-              if (slot.supportsTransport) { patch.transport = transportSel.value; patch.mcpUrl = mcpUrlInput.value.trim(); patch.mcpTool = mcpToolInput.value.trim(); }
-              if (slot.supportsVoice) patch.voiceId = voiceInput.value.trim();
-              if (apiKeyInput.value.trim()) patch.apiKey = apiKeyInput.value.trim();
-              if (tokInput.value.trim()) patch.authToken = tokInput.value.trim();
+              toast(`OK${r.modelCount !== undefined ? ` (${r.modelCount} models)` : ''}.`, 'ok');
+            })
+          }),
+          el('button', {
+            type: 'button', class: 'btn btn-danger', text: 'Clear secrets', 'data-focus-key': 'slot-clear', disabled: !hasVault,
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const ok = await confirmAction({
+                title: 'Clear stored secrets?',
+                message: `This removes the saved API key and bearer token for ${slot.label}. Configured URLs and model settings are kept.`,
+                confirmLabel: 'Clear secrets'
+              });
+              if (!ok) return;
+              state.providers = await api('DELETE', '/api/providers/' + encodeURIComponent(slot.id) + '/secret?kind=all');
+              render();
+              toast('Secrets cleared.', 'ok');
+            })
+          }),
+          el('button', {
+            type: 'button', class: 'btn btn-primary', text: 'Save', 'data-focus-key': 'slot-save',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const patch = { provider: pSel.value, authMode: aSel.value, baseUrl: base.value.trim(), model: mod.value.trim() };
+              if (slot.supportsOptIn) patch.enabled = optIn.checked;
+              if (slot.supportsTransport) { patch.transport = trSel.value; patch.mcpUrl = mcpUrl.value.trim(); patch.mcpTool = mcpTool.value.trim(); }
+              if (slot.supportsVoice) patch.voiceId = voiceIn.value.trim();
+              if (key.value.trim()) patch.apiKey = key.value.trim();
+              if (tok.value.trim()) patch.authToken = tok.value.trim();
               state.providers = await api('PUT', '/api/providers', { slots: { [slot.id]: patch } });
-              if (slot.id === 'llm') refreshLlmModels();
-              syncChrome();
-              renderProviders();
-              showBanner(`Saved ${slot.label}.`, 'ok');
-            } catch (err) { showBanner(`${slot.label}: ${err.message}`, 'err'); }
-          } })
+              if (slot.id === 'llm') api('GET', '/api/chat/models').then(r => { state.llmModels = r.models || []; }).catch(() => {});
+              render();
+              toast('Saved.', 'ok');
+            })
+          })
         ])
       ])
     ]);
   }
 
-  function renderModels() {
+  function buildModelsPane() {
     const models = state.models?.models || [];
-    const visible = state.modelCategory === 'all' ? models : models.filter(m => m.category === state.modelCategory);
-    const idIn = el('input', { type: 'text', class: 'mono', placeholder: 'my-music-model' });
-    const nameIn = el('input', { type: 'text', placeholder: 'My Music Model' });
-    const catIn = el('select', {}, ['music', 'sfx', 'voice'].map(c => el('option', { value: c, text: c })));
-    const urlIn = el('input', { type: 'url', class: 'mono', placeholder: 'https://.../model.safetensors' });
-    const usageIn = el('input', { type: 'text', placeholder: 'Short instrumental beds' });
-    const licIn = el('input', { type: 'text', placeholder: 'Apache-2.0' });
-
-    const inner = el('div', { class: 'page-inner' }, [
-      el('div', { class: 'page-head' }, [
-        el('div', {}, [
-          el('h1', { class: 'page-title', text: 'Optional Audio & Music Models' }),
-          el('p', { class: 'page-desc', text: 'Large voice and music models (including Kokoro) stay uninstalled by default. Download only what your project and hardware need.' })
-        ])
+    const vis = state.modelCategory === 'all' ? models : models.filter(m => m.category === state.modelCategory);
+    const idIn = el('input', { id: 'model-reg-id', type: 'text', class: 'mono', placeholder: 'my-music-model' });
+    const nameIn = el('input', { id: 'model-reg-name', type: 'text', placeholder: 'Display name' });
+    const catIn = el('select', { id: 'model-reg-category' }, ['music', 'sfx', 'voice'].map(c => el('option', { value: c, text: c })));
+    const urlIn = el('input', { id: 'model-reg-url', type: 'url', class: 'mono', placeholder: 'https://.../model.safetensors' });
+    const licIn = el('input', { id: 'model-reg-license', type: 'text', placeholder: 'Apache-2.0' });
+    return el('div', { class: 'settings-card' }, [
+      el('div', { class: 'settings-head' }, [
+        el('div', {}, [el('h1', { text: 'Audio & Music Models' }), el('p', { text: 'Opt-in only — Kokoro and large music models are not installed by default.' })]),
+        el('div', { class: 'toolbar-row', role: 'group', 'aria-label': 'Filter models by category' }, [['all', 'All'], ['music', 'Music'], ['sfx', 'SFX'], ['voice', 'Voice']].map(([id, lbl]) => el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.modelCategory === id), 'data-focus-key': 'model-cat-' + id, text: lbl, onclick: () => { state.modelCategory = id; render(); } })))
       ]),
-      el('div', { class: 'filter-bar' }, [['all', `All (${models.length})`], ['music', 'Music'], ['sfx', 'SFX'], ['voice', 'Optional Voice']].map(([id, label]) =>
-        el('button', { type: 'button', class: 'filter-tab', 'aria-pressed': String(state.modelCategory === id), text: label, onclick: () => { state.modelCategory = id; renderModels(); } })
-      )),
-      el('div', { class: 'panel' }, visible.map(m => {
-        const directIn = m.downloadKind === 'external-repo' ? el('input', { type: 'url', class: 'mono model-url-input', placeholder: 'Direct HTTPS file URL (optional)' }) : null;
-        return el('section', { class: 'panel-row', 'data-model': m.id }, [
-          el('div', { class: 'row-head' }, [
-            el('div', {}, [el('h2', { class: 'row-title', text: m.name }), el('p', { class: 'row-desc', text: m.usage })]),
-            el('div', { class: 'badges' }, [
-              el('span', { class: 'badge', text: m.category }),
-              el('span', { class: 'badge', text: m.sizeLabel }),
-              el('span', { class: 'badge ' + (m.installed ? 'ok' : ''), text: m.installed ? 'Installed' : 'Not installed' })
-            ])
+      el('div', { class: 'model-list' }, vis.map(m => {
+        const directIn = m.downloadKind === 'external-repo' ? el('input', { type: 'url', class: 'mono', placeholder: 'Direct HTTPS file URL (optional)', 'aria-label': `Direct download URL for ${m.name}` }) : null;
+        return el('div', { class: 'model-row' }, [
+          el('div', { class: 'model-top' }, [
+            el('div', {}, [el('div', { style: 'font-weight:600', text: m.name }), el('div', { class: 'muted', style: 'font-size:12px', text: m.usage })]),
+            el('div', { class: 'toolbar-row' }, [el('span', { class: 'tag', text: m.sizeLabel }), el('span', { class: 'tag ' + (m.installed ? 'ok' : ''), text: m.installed ? 'Installed' : 'Not installed' })])
           ]),
-          el('div', { class: 'muted', style: 'display:flex;gap:14px;flex-wrap:wrap;font-size:12px' }, [
-            el('span', { text: 'Hardware: ' + m.vramHint }),
-            el('span', { text: 'License: ' + m.license })
-          ]),
-          m.downloadKind !== 'builtin' ? el('div', { class: 'row-actions' }, [
-            directIn || el('span', { class: 'mono muted', text: m.downloadKind === 'filmcraft-tts' ? 'Optional FilmCraft package' : 'Opt-in download' }),
-            el('div', { class: 'btn-row' }, [
-              (m.installed || !m.builtin) ? el('button', { type: 'button', class: 'danger', text: m.installed ? 'Remove' : 'Delete', onclick: async () => {
+          el('div', { class: 'dim', style: 'font-size:11.5px', text: `${m.vramHint} · ${m.license}` }),
+          m.downloadKind !== 'builtin' ? el('div', { class: 'model-ops' }, [
+            directIn || el('span', { class: 'dim mono', style: 'flex:1', text: m.downloadKind === 'filmcraft-tts' ? 'Optional FilmCraft package' : 'Opt-in download' }),
+            (m.installed || !m.builtin) ? el('button', {
+              type: 'button', class: 'btn small btn-danger', 'data-focus-key': 'model-del-' + m.id, text: m.installed ? 'Remove' : 'Delete',
+              onclick: e => withBusy(e.currentTarget, async () => {
+                const ok = await confirmAction({
+                  title: m.installed ? `Remove ${m.name}?` : `Delete ${m.name}?`,
+                  message: m.installed ? `Deletes the downloaded model files for ${m.name}. You can download them again later.` : 'Removes this custom model entry and any downloaded files.',
+                  confirmLabel: m.installed ? 'Remove' : 'Delete'
+                });
+                if (!ok) return;
                 state.models = await api('DELETE', '/api/models/' + encodeURIComponent(m.id) + (!m.builtin ? '?entry=true' : ''));
-                renderModels();
-                showBanner(`Removed ${m.name}.`, 'ok');
-              } }) : null,
-              !m.installed ? el('button', { type: 'button', class: 'primary', text: 'Download', onclick: async () => {
-                try {
-                  await api('POST', '/api/models/' + encodeURIComponent(m.id) + '/download', directIn?.value.trim() ? { downloadUrl: directIn.value.trim() } : {});
-                  state.models = await api('GET', '/api/models');
-                  renderModels();
-                  showBanner(`Downloaded ${m.name}.`, 'ok');
-                } catch (err) { showBanner(err.message, 'err'); }
-              } }) : null
-            ])
+                render();
+                toast(m.installed ? 'Removed.' : 'Deleted.', 'ok');
+              })
+            }) : null,
+            !m.installed ? el('button', {
+              type: 'button', class: 'btn small btn-primary', 'data-focus-key': 'model-download-' + m.id, text: 'Download',
+              onclick: e => withBusy(e.currentTarget, async () => {
+                await api('POST', '/api/models/' + encodeURIComponent(m.id) + '/download', directIn?.value.trim() ? { downloadUrl: directIn.value.trim() } : {});
+                state.models = await api('GET', '/api/models');
+                render();
+                toast('Downloaded.', 'ok');
+              })
+            }) : null
           ]) : null
         ]);
       })),
-      el('div', { class: 'panel', style: 'margin-top:18px' }, el('div', { class: 'panel-row' }, [
-        el('h2', { class: 'row-title', style: 'margin-bottom:10px', text: 'Register custom model download' }),
-        el('div', { class: 'form-grid' }, [
-          el('div', { class: 'field' }, [el('label', { text: 'Model ID' }), idIn]),
-          el('div', { class: 'field' }, [el('label', { text: 'Display name' }), nameIn]),
-          el('div', { class: 'field' }, [el('label', { text: 'Category' }), catIn]),
-          el('div', { class: 'field' }, [el('label', { text: 'Direct HTTPS URL' }), urlIn]),
-          el('div', { class: 'field' }, [el('label', { text: 'Usage' }), usageIn]),
-          el('div', { class: 'field' }, [el('label', { text: 'License' }), licIn])
-        ]),
-        el('div', { class: 'row-actions' }, [
-          el('span', { class: 'mono muted', text: state.models?.modelsDir || '~/.motion-studio-models' }),
-          el('button', { type: 'button', class: 'primary', text: 'Add Model', onclick: async () => {
-            try {
-              state.models = await api('POST', '/api/models', { id: idIn.value.trim(), name: nameIn.value.trim(), category: catIn.value, downloadUrl: urlIn.value.trim(), usage: usageIn.value.trim(), license: licIn.value.trim() });
-              renderModels();
-              showBanner(`Added "${idIn.value.trim()}".`, 'ok');
-            } catch (err) { showBanner(err.message, 'err'); }
-          } })
+      el('details', { class: 'trace-row', style: 'margin-top:16px' }, [
+        el('summary', { style: 'color:var(--text-2);font-weight:500', text: '+ Register custom model download URL' }),
+        el('div', { class: 'trace-body', style: 'font-family:var(--font-ui);white-space:normal' }, [
+          el('div', { class: 'form-grid' }, [
+            el('div', { class: 'field' }, [el('label', { for: 'model-reg-id', text: 'ID' }), idIn]),
+            el('div', { class: 'field' }, [el('label', { for: 'model-reg-name', text: 'Name' }), nameIn]),
+            el('div', { class: 'field' }, [el('label', { for: 'model-reg-category', text: 'Category' }), catIn]),
+            el('div', { class: 'field' }, [el('label', { for: 'model-reg-license', text: 'License' }), licIn]),
+            el('div', { class: 'field full' }, [el('label', { for: 'model-reg-url', text: 'Direct HTTPS URL' }), urlIn])
+          ]),
+          el('div', { style: 'display:flex;justify-content:flex-end;margin-top:12px' }, el('button', {
+            type: 'button', class: 'btn btn-primary small', text: 'Add model', 'data-focus-key': 'model-reg-add',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              state.models = await api('POST', '/api/models', { id: idIn.value.trim(), name: nameIn.value.trim(), category: catIn.value, downloadUrl: urlIn.value.trim(), license: licIn.value.trim() });
+              render();
+              toast('Added.', 'ok');
+            })
+          }))
         ])
-      ]))
+      ])
     ]);
-    root.replaceChildren(el('div', { class: 'page-scroll' }, inner));
   }
 
-  // ---- Command Palette ----
-  function openCommandPalette() {
+  function buildEnginesPane() {
+    const d = state.doctor; const rows = [];
+    if (d) {
+      for (const c of d.checks || []) rows.push({ name: c.name, ok: Boolean(c.available), ver: c.version || '—' });
+      if (d.npmPackages?.hyperframes) rows.push({ name: 'HyperFrames', ok: Boolean(d.npmPackages.hyperframes.installed), ver: d.npmPackages.hyperframes.version || '—' });
+      if (d.hyperframesBrowser) rows.push({ name: 'HyperFrames Browser', ok: Boolean(d.hyperframesBrowser.prepared), ver: d.hyperframesBrowser.source || 'not prepared' });
+      if (d.craft?.effectcraft) rows.push({ name: 'EffectCraft CLI', ok: Boolean(d.craft.effectcraft.installed), ver: d.craft.effectcraft.version || '—' });
+      if (d.craft?.filmcraft) rows.push({ name: 'FilmCraft CLI', ok: Boolean(d.craft.filmcraft.installed), ver: d.craft.filmcraft.version || '—' });
+    }
+    return el('div', { class: 'settings-card' }, [
+      el('div', { class: 'settings-head' }, [
+        el('div', {}, [el('h1', { text: 'Engines & Diagnostics' }), el('p', { text: 'Craft-only local toolchain status.' })]),
+        el('button', {
+          type: 'button', class: 'btn', text: 'Re-run check', 'data-focus-key': 'doctor-rerun',
+          onclick: e => withBusy(e.currentTarget, async () => {
+            state.doctor = await api('GET', '/api/doctor');
+            state.doctorError = null;
+            syncChrome(); render();
+            toast('Updated.', 'ok');
+          })
+        })
+      ]),
+      d
+        ? el('div', { class: 'table-wrap' }, el('table', {}, [el('thead', {}, el('tr', {}, ['Component', 'Status', 'Version'].map(h => el('th', { text: h })))), el('tbody', {}, rows.map(r => el('tr', {}, [el('td', { style: 'font-weight:500', text: r.name }), el('td', {}, el('span', { class: 'tag ' + (r.ok ? 'ok' : 'err'), text: r.ok ? 'Ready' : 'Missing' })), el('td', { class: 'mono dim', text: r.ver })])))]))
+        : el('div', { class: 'empty-state', text: state.doctorError ? `Diagnostics check failed: ${state.doctorError}` : 'Probing engines…' })
+    ]);
+  }
+
+  function applyCmdSelection() {
+    const buttons = cmdList.querySelectorAll('button[role="option"]');
+    let active = null;
+    for (let i = 0; i < buttons.length; i++) {
+      const on = i === state.cmdIndex;
+      buttons[i].setAttribute('aria-selected', String(on));
+      buttons[i].classList.toggle('selected', on);
+      if (on) active = buttons[i];
+    }
+    if (active) {
+      cmdSearch.setAttribute('aria-activedescendant', active.id);
+      active.scrollIntoView({ block: 'nearest' });
+    } else {
+      cmdSearch.removeAttribute('aria-activedescendant');
+    }
+  }
+  function runCmdItem(item) {
+    if (!item) return;
+    if (cmdDialog.open) cmdDialog.close();
+    runAction(() => item.run())();
+  }
+  function openPalette() {
     if (!state.token) return;
     cmdSearch.value = '';
-    renderCmdList('');
+    renderCmds('', true);
     if (!cmdDialog.open) cmdDialog.showModal();
     cmdSearch.focus();
   }
-
-  function buildCmdEntries() {
+  function renderCmds(q, resetIndex = false) {
+    const n = q.trim().toLowerCase();
     const items = [
-      { label: 'New Agent Chat', hint: 'Ctrl+N', run: createNewChat },
-      { label: 'New Project from Template', hint: 'Project', run: () => npDialog.showModal() },
-      { label: 'View: Studio (Chat + Preview)', hint: 'View', run: () => { state.view = 'studio'; syncChrome(); render(); } },
-      { label: 'View: Projects', hint: 'View', run: () => { state.view = 'projects'; syncChrome(); render(); } },
-      { label: 'View: IR Workbench', hint: 'View', run: () => { state.view = 'workbench'; syncChrome(); render(); } },
-      { label: 'View: Providers & API Keys', hint: 'View', run: () => { state.view = 'providers'; syncChrome(); render(); } },
-      { label: 'View: Audio & Music Models', hint: 'View', run: () => { state.view = 'models'; syncChrome(); render(); } },
-      { label: 'Run Environment Doctor', hint: '/doctor', run: () => handleSlashCommand('/doctor') },
-      { label: 'Switch to Plan Mode (Read-only)', hint: '/plan', run: () => handleSlashCommand('/plan') },
-      { label: 'Switch to Build Mode', hint: '/build', run: () => handleSlashCommand('/build') }
-    ];
-    for (const p of state.overview?.projects || []) {
-      items.push({ label: `Open project: ${p.name || p.id}`, hint: p.id, run: async () => { await selectProject(p.id, false); state.view = 'studio'; syncChrome(); render(); } });
-    }
-    return items;
+      { label: 'New thread', hint: 'Ctrl+N', run: () => createNewThread() },
+      { label: 'New project', hint: 'Project', run: () => openDialog(npDialog) },
+      { label: 'Toggle Preview drawer', hint: 'Ctrl+P', run: () => { state.view = 'studio'; setDrawerTab(state.drawerTab ? null : 'preview'); } },
+      { label: 'Toggle light / dark theme', hint: 'Theme', run: () => { const next = document.body.dataset.theme === 'dark' ? 'light' : 'dark'; document.body.dataset.theme = next; localStorage.setItem(THEME_KEY, next); } },
+      { label: 'Projects', hint: 'View', run: () => { state.view = 'projects'; syncChrome(); render(); } },
+      { label: 'IR Editor', hint: 'View', run: () => { state.view = 'workbench'; syncChrome(); render(); } },
+      { label: 'Settings: Providers', hint: 'Settings', run: () => { state.view = 'settings'; state.settingsTab = 'llm'; syncChrome(); render(); } },
+      { label: 'Settings: Audio Models', hint: 'Settings', run: () => { state.view = 'settings'; state.settingsTab = 'models'; syncChrome(); render(); } },
+      { label: 'Settings: Engines', hint: '/doctor', run: () => { state.view = 'settings'; state.settingsTab = 'engines'; syncChrome(); render(); } },
+      ...(state.overview?.projects || []).map(p => ({ label: `Open ${p.name || p.id}`, hint: p.id, run: async () => { await switchProjectContext(p.id); state.view = 'studio'; syncChrome(); render(); } }))
+    ].filter(x => !n || x.label.toLowerCase().includes(n) || x.hint.toLowerCase().includes(n));
+    state.cmdItems = items;
+    state.cmdIndex = resetIndex ? 0 : Math.max(0, Math.min(state.cmdIndex, items.length - 1));
+    cmdList.replaceChildren(...items.map((x, i) => el('li', { role: 'presentation' }, el('button', {
+      type: 'button', role: 'option', id: 'cmd-opt-' + i, 'aria-selected': 'false', tabindex: '-1',
+      onmousemove: () => { if (state.cmdIndex !== i) { state.cmdIndex = i; applyCmdSelection(); } },
+      onclick: () => runCmdItem(x)
+    }, [el('span', { text: x.label }), el('span', { class: 'mono dim', text: x.hint })]))));
+    applyCmdSelection();
   }
-
-  function renderCmdList(query) {
-    const q = query.trim().toLowerCase();
-    const matches = buildCmdEntries().filter(item => !q || item.label.toLowerCase().includes(q) || item.hint.toLowerCase().includes(q));
-    cmdList.replaceChildren(...matches.map((item, idx) =>
-      el('li', {}, el('button', { type: 'button', 'aria-selected': String(idx === 0), onclick: () => { cmdDialog.close(); item.run(); } }, [
-        el('span', { text: item.label }),
-        el('span', { class: 'mono muted', text: item.hint })
-      ]))
-    ));
-  }
-
-  cmdSearch.addEventListener('input', () => renderCmdList(cmdSearch.value));
+  cmdSearch.addEventListener('input', () => renderCmds(cmdSearch.value, true));
   cmdSearch.addEventListener('keydown', e => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      if (e.isComposing || e.keyCode === 229) return;
-      cmdList.querySelector('button')?.click();
-    }
+    if (e.isComposing || e.keyCode === 229) return;
+    const count = state.cmdItems.length;
+    if (e.key === 'ArrowDown' && count) { e.preventDefault(); state.cmdIndex = (state.cmdIndex + 1) % count; applyCmdSelection(); }
+    else if (e.key === 'ArrowUp' && count) { e.preventDefault(); state.cmdIndex = (state.cmdIndex - 1 + count) % count; applyCmdSelection(); }
+    else if (e.key === 'Enter') { e.preventDefault(); runCmdItem(state.cmdItems[state.cmdIndex]); }
   });
+  cmdDialog.addEventListener('close', () => { cmdSearch.removeAttribute('aria-activedescendant'); state.cmdIndex = 0; });
 
-  // ---- Wire Global Controls ----
-  for (const tab of document.querySelectorAll('.nav-tab')) {
-    tab.addEventListener('click', () => { state.view = tab.dataset.view; syncChrome(); render(); });
+  // Global wiring
+  const sidebarEl = document.getElementById('sidebar');
+  const sbResizer = document.getElementById('sb-resizer');
+  const sbScrim = document.getElementById('sb-scrim');
+  const mobileQuery = window.matchMedia('(max-width: 900px)');
+  function syncMobileChrome() {
+    const mobile = mobileQuery.matches;
+    if (sidebarEl) sidebarEl.inert = !state.sidebarOpen;
+    if (sbScrim) sbScrim.hidden = !(mobile && state.sidebarOpen);
+    shell.classList.toggle('sb-mobile', mobile);
   }
-  projectSelect.addEventListener('change', () => selectProject(projectSelect.value));
-  document.getElementById('cmd-palette-btn').addEventListener('click', openCommandPalette);
-  document.getElementById('inspector-toggle-btn').addEventListener('click', () => { state.inspectorOpen = !state.inspectorOpen; render(); });
-  authStatusBtn.addEventListener('click', () => unlockDialog.showModal());
-  document.getElementById('np-cancel-btn').addEventListener('click', () => npDialog.close());
-
-  npForm.addEventListener('submit', async e => {
-    e.preventDefault();
-    const fd = new FormData(npForm);
-    try {
-      const created = await api('POST', '/api/projects', {
-        id: String(fd.get('id') || '').trim(),
-        name: String(fd.get('name') || '').trim(),
-        templateId: String(fd.get('templateId') || 'blank')
-      });
-      npDialog.close();
-      npForm.reset();
-      state.overview = await api('GET', '/api/overview');
-      await selectProject(created.id, false);
-      state.view = 'studio';
-      syncChrome();
-      render();
-      showBanner(`Created project "${created.id}".`, 'ok');
-    } catch (err) { showBanner(err.message, 'err'); }
-  });
-
-  unlockForm.addEventListener('submit', e => {
-    e.preventDefault();
-    const tok = unlockInput.value.trim();
-    if (!tok) return;
-    sessionStorage.setItem(TOKEN_KEY, tok);
-    state.token = tok;
-    unlockInput.value = '';
-    unlockDialog.close();
-    bootstrap();
-  });
-
-  document.addEventListener('keydown', e => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCommandPalette(); }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); createNewChat(); }
-  });
-
-  // Listen for native menu accelerators from Electron shell
-  if (desktop && typeof desktop.onMenuAction === 'function') {
-    desktop.onMenuAction(action => {
-      if (action === 'command-palette') openCommandPalette();
-      else if (action === 'new-chat') createNewChat();
-      else if (action === 'new-project') npDialog.showModal();
-      else if (action === 'view-providers') { state.view = 'providers'; syncChrome(); render(); }
-      else if (action === 'view-models') { state.view = 'models'; syncChrome(); render(); }
-      else if (action === 'run-doctor') handleSlashCommand('/doctor');
+  document.getElementById('sb-collapse-btn').addEventListener('click', () => { state.sidebarOpen = false; syncChrome(); sbOpenBtn.focus(); });
+  document.getElementById('sb-open-btn').addEventListener('click', () => { state.sidebarOpen = true; syncChrome(); document.getElementById('sb-collapse-btn')?.focus(); });
+  if (sbScrim) sbScrim.addEventListener('click', () => { state.sidebarOpen = false; syncChrome(); });
+  if (sbResizer && sidebarEl) {
+    const MIN_SB = 200, MAX_SB = 420;
+    const setSidebarWidth = (width, persist = false) => {
+      state.sidebarW = clampNumber(width, MIN_SB, MAX_SB, state.sidebarW);
+      applyLayoutVars();
+      sbResizer.setAttribute('aria-valuenow', String(Math.round(state.sidebarW)));
+      if (persist) persistWidth(SIDEBAR_W_KEY, state.sidebarW);
+    };
+    sbResizer.addEventListener('pointerdown', e => {
+      if (e.button !== undefined && e.button !== 0) return;
+      e.preventDefault(); sbResizer.classList.add('dragging');
+      try { sbResizer.setPointerCapture(e.pointerId); } catch {}
+      const startX = e.clientX, startW = state.sidebarW;
+      const move = ev => setSidebarWidth(startW + (ev.clientX - startX));
+      const up = () => {
+        sbResizer.classList.remove('dragging');
+        sbResizer.removeEventListener('pointermove', move);
+        sbResizer.removeEventListener('pointerup', up);
+        sbResizer.removeEventListener('pointercancel', up);
+        persistWidth(SIDEBAR_W_KEY, state.sidebarW);
+      };
+      sbResizer.addEventListener('pointermove', move);
+      sbResizer.addEventListener('pointerup', up);
+      sbResizer.addEventListener('pointercancel', up);
+    });
+    sbResizer.addEventListener('keydown', e => {
+      const step = e.shiftKey ? 48 : 16;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        setSidebarWidth(state.sidebarW + (e.key === 'ArrowRight' ? step : -step), true);
+      } else if (e.key === 'Home') { e.preventDefault(); setSidebarWidth(MIN_SB, true); }
+      else if (e.key === 'End') { e.preventDefault(); setSidebarWidth(MAX_SB, true); }
     });
   }
+  if (typeof mobileQuery.addEventListener === 'function') {
+    mobileQuery.addEventListener('change', ev => {
+      // On phones/tablets the sidebar starts closed so the thread stays readable.
+      if (ev.matches) { state.sidebarOpen = false; }
+      syncChrome();
+    });
+    if (mobileQuery.matches) state.sidebarOpen = false;
+  } else if (mobileQuery.matches) {
+    state.sidebarOpen = false;
+  }
 
+  document.getElementById('home-brand-btn').addEventListener('click', () => { state.view = 'studio'; syncChrome(); render(); });
+  document.getElementById('sb-new-thread-btn').addEventListener('click', runAction(() => createNewThread()));
+  document.getElementById('sb-search-btn').addEventListener('click', openPalette);
+  document.getElementById('theme-toggle-btn').addEventListener('click', () => {
+    const next = document.body.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.body.dataset.theme = next; localStorage.setItem(THEME_KEY, next);
+  });
+  for (const b of document.querySelectorAll('[data-nav]')) {
+    b.addEventListener('click', () => {
+      state.view = b.dataset.nav;
+      if (state.view !== 'studio') stopPlayback();
+      if (mobileQuery.matches) state.sidebarOpen = false;
+      syncChrome(); render();
+    });
+  }
+  for (const p of drawerPills.querySelectorAll('[data-drawer]')) {
+    p.addEventListener('click', () => { setDrawerTab(state.drawerTab === p.dataset.drawer ? null : p.dataset.drawer); });
+  }
+  authStatusBtn.addEventListener('click', () => openDialog(unlockDialog));
+  window.addEventListener('beforeunload', e => {
+    if (state.workbenchDirty) { e.preventDefault(); e.returnValue = ''; }
+  });
+  document.getElementById('np-cancel-btn').addEventListener('click', () => npDialog.close());
+  npForm.addEventListener('submit', e => {
+    e.preventDefault();
+    const submitBtn = npForm.querySelector('button[type="submit"]');
+    const runCreate = async () => {
+      const fd = new FormData(npForm);
+      const created = await api('POST', '/api/projects', { id: String(fd.get('id') || '').trim(), name: String(fd.get('name') || '').trim(), templateId: String(fd.get('templateId') || 'blank') });
+      npDialog.close(); npForm.reset(); state.overview = await api('GET', '/api/overview');
+      await selectProject(created.id, false); state.view = 'studio'; state.drawerTab = 'preview'; syncChrome(); render(); toast(`Created ${created.id}.`, 'ok');
+    };
+    withBusy(submitBtn, runCreate);
+  });
+  unlockForm.addEventListener('submit', e => {
+    e.preventDefault(); const t = unlockInput.value.trim(); if (!t) return;
+    sessionStorage.setItem(TOKEN_KEY, t); state.token = t; unlockInput.value = ''; unlockDialog.close(); bootstrap();
+  });
+  document.addEventListener('keydown', e => {
+    const active = document.activeElement;
+    const tag = (active?.tagName || '').toLowerCase();
+    const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(active?.isContentEditable);
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (mod && key === 'k') { e.preventDefault(); openPalette(); }
+    else if (mod && key === 'n') { e.preventDefault(); runAction(() => createNewThread())(); }
+    else if (mod && key === 'b') { e.preventDefault(); state.sidebarOpen = !state.sidebarOpen; syncChrome(); }
+    else if (mod && key === 'p' && state.view === 'studio' && !e.shiftKey && !e.altKey) { e.preventDefault(); setDrawerTab(state.drawerTab ? null : 'preview'); }
+    else if (e.code === 'Space' && !typing && !e.repeat && !mod && !e.altKey && state.view === 'studio' && state.drawerTab === 'preview' && !document.querySelector('dialog[open]')) {
+      const interactive = ['button', 'a', 'summary', 'input', 'textarea', 'select'].includes(tag) || active?.getAttribute?.('role') === 'button';
+      if (interactive) return;
+      e.preventDefault(); togglePlayback();
+    }
+  });
+  if (desktop?.onMenuAction) {
+    desktop.onMenuAction(a => {
+      runAction(async () => {
+        if (a === 'command-palette') openPalette();
+        else if (a === 'new-chat') await createNewThread();
+        else if (a === 'new-project') openDialog(npDialog);
+        else if (a === 'view-providers') { state.view = 'settings'; state.settingsTab = 'llm'; syncChrome(); render(); }
+        else if (a === 'view-models') { state.view = 'settings'; state.settingsTab = 'models'; syncChrome(); render(); }
+        else if (a === 'run-doctor') { state.view = 'settings'; state.settingsTab = 'engines'; syncChrome(); render(); }
+      })();
+    });
+  }
   bootstrap();
 })();
