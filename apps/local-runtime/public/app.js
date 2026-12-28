@@ -21,14 +21,31 @@
     }
   }
 
+  const SIDEBAR_W_KEY = 'ms_sidebar_w';
+  const DRAWER_W_KEY = 'ms_drawer_w';
+  const clampNumber = (value, min, max, fallback) => {
+    if (value === null || value === undefined || value === '') return fallback;
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+  };
   const initialRaw = document.body.dataset.initialView || 'studio';
   const state = {
     token: desktop ? '' : (sessionStorage.getItem(TOKEN_KEY) || ''),
     view: initialRaw === 'models' || initialRaw === 'providers' ? 'settings' : initialRaw,
     settingsTab: initialRaw === 'models' ? 'models' : 'llm',
     sidebarOpen: true,
+    sidebarW: clampNumber(localStorage.getItem(SIDEBAR_W_KEY), 200, 420, 256),
     drawerTab: null, // null = serene centered Codex canvas; 'preview' | 'files' | 'qa'
-    drawerW: 450,
+    drawerW: clampNumber(localStorage.getItem(DRAWER_W_KEY), 320, 720, 450),
+    composerDrafts: new Map(),
+    workbenchDirty: false,
+    streamSessionId: null,
+    streamCancelling: false,
+    streamLiveTimer: null,
+    partialReply: null,
+    actionBusy: false,
+    cmdItems: [],
+    cmdIndex: 0,
     expandedProjects: new Set(),
     projectQuery: '',
     projectLayout: 'grid',
@@ -67,7 +84,10 @@
     streamDoneReceived: false,
     optimisticUser: null,
     lastDurationByMsg: new Map(),
-    lastError: null
+    lastError: null,
+    lastNotice: null,
+    projectSeq: 0,
+    sessionSeq: 0
   };
 
   const shell = document.getElementById('app');
@@ -147,15 +167,55 @@
     toastTimer = setTimeout(() => { toastHost.hidden = true; }, kind === 'err' ? 6000 : 3200);
   }
 
+  function reportError(err) {
+    const message = err?.message || String(err || 'Something went wrong.');
+    toast(message, 'err');
+  }
+  // Wraps an async event handler so rejected promises never surface as unhandled rejections.
+  function runAction(fn) {
+    return async (...args) => {
+      try { return await fn(...args); } catch (err) { reportError(err); }
+    };
+  }
+  // Disables a control while an async task is in flight (prevents double submits / double approvals).
+  async function withBusy(btn, task) {
+    if (btn && btn.disabled) return;
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      if (btn.dataset && !btn.dataset.label) btn.dataset.label = btn.textContent || '';
+    }
+    try {
+      return await task();
+    } catch (err) {
+      reportError(err);
+    } finally {
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+      }
+    }
+  }
+  window.addEventListener('unhandledrejection', event => {
+    event.preventDefault();
+    reportError(event.reason);
+  });
+
   function formatBytes(n) {
     if (!Number.isFinite(n)) return '—';
     return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
   }
   function fmtTc(frame, fpsNum = 30, fpsDen = 1) {
-    const f = Math.max(0, Math.round(Number(frame) || 0));
-    const fps = Math.max(1, Math.round((fpsNum || 30) / (fpsDen || 1)));
-    const sec = Math.floor(f / fps);
-    return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}:${String(f % fps).padStart(2, '0')}`;
+    const f = Math.max(0, Number(frame) || 0);
+    const num = Number(fpsNum) > 0 ? Number(fpsNum) : 30;
+    const den = Number(fpsDen) > 0 ? Number(fpsDen) : 1;
+    const fps = num / den; // keep rational fps (e.g. 30000/1001 = 29.97) instead of forcing an integer
+    const totalSeconds = f / fps;
+    const whole = Math.floor(totalSeconds + 1e-9);
+    const ff = Math.max(0, Math.min(Math.ceil(fps) - 1, Math.floor((totalSeconds - whole) * fps + 1e-6)));
+    const ss = whole % 60;
+    const mm = Math.floor(whole / 60);
+    return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}:${String(ff).padStart(2, '0')}`;
   }
   function projectMeta(proj) {
     const w = proj?.project?.canvas?.width || 1920;
@@ -212,117 +272,615 @@
   }
 
   // ---- Live IR Canvas Preview ----
-  function drawSceneFrame(canvas, proj, frame) {
-    const { w, h, scenes, totalFrames } = projectMeta(proj);
-    const scale = Math.min(480 / w, 270 / h);
-    const cw = Math.max(220, Math.round(w * scale));
-    const ch = Math.max(124, Math.round(h * scale));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    canvas.width = cw * dpr; canvas.height = ch * dpr;
-    canvas.style.width = '100%'; canvas.style.height = '100%';
-    const ctx = canvas.getContext('2d');
-    ctx.scale(dpr, dpr);
+  const HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+  function safeHex(value, fallback) {
+    return typeof value === 'string' && HEX_COLOR.test(value.trim()) ? value.trim() : fallback;
+  }
+  function withAlpha(hex, alphaHex = '22') {
+    const clean = String(hex).replace('#', '');
+    const rgb = clean.length <= 4
+      ? clean.slice(0, 3).split('').map(c => c + c).join('')
+      : clean.slice(0, 6);
+    return '#' + rgb + alphaHex;
+  }
+  const PREVIEW_EASINGS = {
+    linear: t => t,
+    none: t => t,
+    'power1.out': t => 1 - (1 - t),
+    'power2.out': t => 1 - (1 - t) ** 2,
+    'power3.out': t => 1 - (1 - t) ** 3,
+    'power4.out': t => 1 - (1 - t) ** 4,
+    'back.out(1.7)': t => { const c = 1.70158; return 1 + (c + 1) * (t - 1) ** 3 + c * (t - 1) ** 2; },
+    'sine.out': t => Math.sin((t * Math.PI) / 2),
+    'circ.out': t => Math.sqrt(Math.max(0, 1 - (t - 1) ** 2))
+  };
+  const previewImageCache = new Map();
+  const previewJsonCache = new Map();
 
-    const colors = proj?.brand?.colors || {};
-    const bgHex = colors.background || '#101013';
-    const accHex = colors.accent || colors.primary || '#38bdf8';
-    const txtHex = colors.text || '#f4f4f5';
-
-    let cursor = 0, activeScene = scenes[0] || null, localFrame = 0;
-    for (const sc of scenes) {
-      const start = Number.isFinite(sc.startFrame) ? sc.startFrame : cursor;
-      const dur = Number(sc.durationFrames) || 30;
-      if (frame >= start && frame < start + dur) { activeScene = sc; localFrame = frame - start; break; }
+  function mediaUrlForAsset(proj, asset) {
+    if (!asset?.uri || !state.activeProjectId) return null;
+    const encoded = String(asset.uri).replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/');
+    return `/api/projects/${encodeURIComponent(state.activeProjectId)}/media/${encoded}`;
+  }
+  function assetById(proj, id) {
+    if (!id) return null;
+    return (Array.isArray(proj?.assets) ? proj.assets : []).find(a => a?.id === id) || null;
+  }
+  function loadPreviewImage(url, onReady) {
+    let entry = previewImageCache.get(url);
+    if (!entry) {
+      const img = new Image();
+      entry = { status: 'loading', img };
+      previewImageCache.set(url, entry);
+      img.onload = () => { entry.status = 'loaded'; if (typeof onReady === 'function') onReady(); };
+      img.onerror = () => { entry.status = 'error'; };
+      img.src = url;
+    }
+    return entry;
+  }
+  function loadPreviewJson(url, onReady) {
+    let entry = previewJsonCache.get(url);
+    if (!entry) {
+      entry = { status: 'loading', data: null };
+      previewJsonCache.set(url, entry);
+      fetch(url, { headers: state.token ? { Authorization: 'Bearer ' + state.token } : {} })
+        .then(r => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
+        .then(data => { entry.data = data; entry.status = 'loaded'; if (typeof onReady === 'function') onReady(); })
+        .catch(() => { entry.status = 'error'; });
+    }
+    return entry;
+  }
+  function sceneAtFrame(meta, frame) {
+    const scenes = meta.scenes;
+    if (!scenes.length) return { scene: null, index: -1, localFrame: 0 };
+    let cursor = 0;
+    for (let i = 0; i < scenes.length; i++) {
+      const sc = scenes[i];
+      const start = Number.isFinite(sc?.startFrame) ? sc.startFrame : cursor;
+      const dur = Math.max(1, Number(sc?.durationFrames) || 30);
+      if (frame >= start && frame < start + dur) return { scene: sc, index: i, localFrame: frame - start };
       cursor = Math.max(cursor, start + dur);
     }
+    const idx = frame < 0 ? 0 : scenes.length - 1;
+    const sc = scenes[idx];
+    const start = Number.isFinite(sc?.startFrame) ? sc.startFrame : 0;
+    return { scene: sc, index: idx, localFrame: Math.max(0, frame - start) };
+  }
+  function layerMotion(layer, layerFrame, sceneDur, cw, ch) {
+    const motion = layer?.motion || {};
+    const preset = typeof motion.preset === 'string' ? motion.preset : 'none';
+    const dur = Math.max(1, Number(motion.durationFrames) || Math.min(24, sceneDur));
+    const delay = Math.max(0, Number(motion.delayFrames) || 0);
+    const raw = Math.max(0, Math.min(1, (layerFrame - delay) / dur));
+    const easeFn = PREVIEW_EASINGS[motion.easing] || PREVIEW_EASINGS['power2.out'];
+    const e = easeFn(raw);
+    const out = { dx: 0, dy: 0, scale: 1, rot: 0, alpha: 1 };
+    if (preset === 'fade') out.alpha = e;
+    else if (preset === 'fade-up') { out.alpha = e; out.dy = (1 - e) * ch * 0.06; }
+    else if (preset === 'slide-up') out.dy = (1 - e) * ch * 0.12;
+    else if (preset === 'slide-left') out.dx = -(1 - e) * cw * 0.12;
+    else if (preset === 'slide-right') out.dx = (1 - e) * cw * 0.12;
+    else if (preset === 'zoom') { out.scale = 0.86 + 0.14 * e; out.alpha = Math.min(1, e * 1.4); }
+    else if (preset === 'rotate') { out.rot = (1 - e) * -0.22; out.alpha = e; }
+    else if (preset === 'float') out.dy = Math.sin((layerFrame / Math.max(8, dur * 2)) * Math.PI * 2) * ch * 0.012;
+    else if (preset === 'pulse') out.scale = 1 + Math.sin(raw * Math.PI) * 0.045;
+    return out;
+  }
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+  function wrapCanvasLines(ctx, text, maxWidth, maxLines) {
+    const paragraphs = String(text).split(/\r?\n/);
+    const lines = [];
+    for (const para of paragraphs) {
+      const words = para.split(/\s+/).filter(Boolean);
+      if (!words.length) { lines.push(''); continue; }
+      let line = '';
+      for (const word of words) {
+        const candidate = line ? line + ' ' + word : word;
+        if (line && ctx.measureText(candidate).width > maxWidth) {
+          lines.push(line);
+          line = word;
+        } else line = candidate;
+      }
+      if (line) lines.push(line);
+    }
+    if (maxLines > 0 && lines.length > maxLines) {
+      const kept = lines.slice(0, maxLines);
+      let last = kept[maxLines - 1] || '';
+      while (last.length > 1 && ctx.measureText(last + '…').width > maxWidth) last = last.slice(0, -1);
+      kept[maxLines - 1] = last.replace(/\s+$/, '') + '…';
+      return kept;
+    }
+    return lines;
+  }
+  function drawPlaceholder(ctx, x, y, w, h, label, labelColor) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,255,255,0.045)';
+    roundRectPath(ctx, x, y, w, h, Math.max(2, Math.min(w, h) * 0.06));
+    ctx.fill();
+    ctx.setLineDash([Math.max(2, w * 0.02), Math.max(2, w * 0.015)]);
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = labelColor;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const fs = Math.max(5, Math.min(h * 0.2, w * 0.07, 13));
+    ctx.font = `600 ${fs}px "Segoe UI Variable Text", system-ui, sans-serif`;
+    ctx.fillText(String(label).slice(0, 48), x + w / 2, y + h / 2, Math.max(1, w * 0.9));
+    ctx.restore();
+  }
+
+  function drawSceneFrame(canvas, proj, frame) {
+    const meta = projectMeta(proj);
+    const { w, h, totalFrames } = meta;
+    // Preserve the project's real aspect ratio in the backing bitmap (no min-width clamp / stretching).
+    const maxDim = 480;
+    const aspect = Math.max(0.05, w / Math.max(1, h));
+    const cw = aspect >= 1 ? maxDim : Math.max(1, Math.round(maxDim * aspect));
+    const ch = aspect >= 1 ? Math.max(1, Math.round(maxDim / aspect)) : maxDim;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const bw = Math.max(1, Math.round(cw * dpr));
+    const bh = Math.max(1, Math.round(ch * dpr));
+    if (canvas.width !== bw) canvas.width = bw;
+    if (canvas.height !== bh) canvas.height = bh;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cw, ch);
+
+    const colors = proj?.brand?.colors || {};
+    const bgHex = safeHex(colors.background, '#101013');
+    const accHex = safeHex(colors.accent || colors.primary, '#38bdf8');
+    const txtHex = safeHex(colors.text, '#f4f4f5');
+
+    const { scene: activeScene, localFrame } = sceneAtFrame(meta, frame);
+    const sceneDur = Math.max(1, Number(activeScene?.durationFrames) || 30);
+    const s = cw / Math.max(1, w); // uniform scale because the bitmap preserves aspect ratio
+    const redraw = () => { if (document.getElementById('stage-canvas')) syncPlayUi(); };
 
     ctx.fillStyle = bgHex;
     ctx.fillRect(0, 0, cw, ch);
-    const sx = cw / w, sy = ch / h;
-    let drewText = false;
+
+    let drewContent = false;
     for (const layer of activeScene?.layers || []) {
-      const kind = layer?.kind || layer?.type || '';
-      const tr = layer?.transform || {};
-      const lx = Number.isFinite(tr.x) ? tr.x * sx : cw * 0.08;
-      const ly = Number.isFinite(tr.y) ? tr.y * sy : ch * 0.14;
-      const lw = Number.isFinite(tr.width) ? tr.width * sx : cw * 0.84;
-      const lh = Number.isFinite(tr.height) ? tr.height * sy : ch * 0.25;
-      if (kind === 'shape') { ctx.fillStyle = layer?.style?.backgroundColor || 'rgba(255,255,255,0.05)'; ctx.fillRect(lx, ly, lw, lh); }
-      else if (kind === 'chart' || kind === 'audio') {
-        const count = kind === 'chart' ? 28 : 40;
-        const gap = Math.max(2, lw / (count * 3.5));
-        const bw = Math.max(2, (lw - gap * count) / count);
-        const baseY = kind === 'audio' ? ch * 0.86 : (ly + lh * 0.88);
-        const maxH = kind === 'audio' ? ch * 0.14 : Math.max(30, lh * 0.72);
-        ctx.fillStyle = accHex; ctx.globalAlpha = kind === 'audio' ? 0.36 : 0.88;
-        for (let i = 0; i < count; i++) {
-          const ph = (i / count) * Math.PI * 3.2 + localFrame * 0.14;
-          const bh = Math.max(3, maxH * (0.2 + 0.8 * Math.abs(Math.sin(ph) * Math.cos(ph * 0.45 + i * 0.18))));
-          ctx.fillRect(lx + i * (bw + gap), baseY - bh, bw, bh);
+      if (!layer || typeof layer !== 'object') continue;
+      const kind = layer.kind || layer.type || '';
+      if (kind === 'audio') continue; // audio has no visual surface
+      const lStart = Number.isFinite(layer.startFrame) && layer.startFrame >= 0 ? layer.startFrame : 0;
+      const lDur = Number.isFinite(layer.durationFrames) && layer.durationFrames > 0 ? layer.durationFrames : sceneDur;
+      if (localFrame < lStart || localFrame >= lStart + lDur) continue; // layer is outside its time range
+      const layerFrame = localFrame - lStart;
+      const tr = layer.transform || {};
+      const lx = (Number.isFinite(tr.x) ? tr.x : 0) * s;
+      const ly = (Number.isFinite(tr.y) ? tr.y : 0) * s;
+      const lw = Math.max(1, (Number.isFinite(tr.width) ? tr.width : Math.round(w * 0.84)) * s);
+      const lh = Math.max(1, (Number.isFinite(tr.height) ? tr.height : Math.round(h * 0.2)) * s);
+      const mot = layerMotion(layer, layerFrame, sceneDur, cw, ch);
+      const opacity = Math.max(0, Math.min(1, (Number.isFinite(layer.opacity) ? layer.opacity : 1) * mot.alpha));
+      if (opacity <= 0.001) continue;
+
+      ctx.save();
+      ctx.globalAlpha = opacity;
+      ctx.translate(lx + lw / 2 + mot.dx, ly + lh / 2 + mot.dy);
+      if (mot.rot) ctx.rotate(mot.rot);
+      if (mot.scale !== 1) ctx.scale(mot.scale, mot.scale);
+      const x = -lw / 2, y = -lh / 2;
+
+      if (kind === 'shape') {
+        const style = layer.style || {};
+        ctx.fillStyle = safeHex(style.backgroundColor || style.fill || style.color, 'rgba(255,255,255,0.06)');
+        const radius = Number(style.borderRadius) > 0 ? Number(style.borderRadius) * s : 0;
+        if (radius > 0) { roundRectPath(ctx, x, y, lw, lh, radius); ctx.fill(); }
+        else ctx.fillRect(x, y, lw, lh);
+        if (style.borderColor) {
+          ctx.strokeStyle = safeHex(style.borderColor, 'rgba(255,255,255,0.2)');
+          ctx.lineWidth = 1;
+          ctx.strokeRect(x, y, lw, lh);
         }
-        ctx.globalAlpha = 1;
+        drewContent = true;
       } else if (kind === 'text') {
-        drewText = true;
-        const txt = typeof layer?.content === 'string' ? layer.content : (layer?.content?.text || '');
+        const ty = layer.typography || {};
+        const txt = typeof layer.content === 'string' ? layer.content : (layer.content?.text || layer.text || '');
         if (txt) {
-          ctx.fillStyle = layer?.style?.color || txtHex;
-          const fz = Math.max(12, Math.min(28, Math.round((Number(layer?.typography?.sizePx) || 50) * sy)));
-          ctx.font = `600 ${fz}px "Segoe UI Variable Display", system-ui, sans-serif`;
-          ctx.textAlign = 'center'; ctx.textBaseline = 'top';
-          ctx.fillText(String(txt).slice(0, 56), cw / 2, Math.max(ch * 0.14, Math.min(ch * 0.62, ly + lh * 0.15)), cw * 0.84);
+          const sizePx = Math.max(1, (Number(ty.sizePx) || 48) * s);
+          const weight = Math.max(100, Math.min(900, Number(ty.weight) || 600));
+          const lineHeight = Math.max(0.6, Number(ty.lineHeight) || 1.15);
+          const family = typeof ty.family === 'string' && ty.family.trim()
+            ? `"${ty.family.replace(/["\\]/g, '')}", "Segoe UI Variable Display", system-ui, sans-serif`
+            : '"Segoe UI Variable Display", system-ui, sans-serif';
+          ctx.font = `${weight} ${sizePx}px ${family}`;
+          if ('letterSpacing' in ctx) ctx.letterSpacing = `${((Number(ty.tracking) || 0) * s).toFixed(2)}px`;
+          ctx.fillStyle = safeHex(layer.style?.color || ty.color, txtHex);
+          ctx.textBaseline = 'top';
+          const align = ty.alignment === 'center' || ty.alignment === 'right' ? ty.alignment : 'left';
+          ctx.textAlign = align;
+          const tx = align === 'center' ? x + lw / 2 : align === 'right' ? x + lw : x;
+          const lineStep = sizePx * lineHeight;
+          const maxByHeight = Math.max(1, Math.floor((lh + lineStep * 0.18) / lineStep));
+          const cap = Number(ty.maxLines) > 0 ? Number(ty.maxLines) : maxByHeight;
+          const lines = wrapCanvasLines(ctx, txt, lw, Math.max(1, Math.min(cap, maxByHeight)));
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x - sizePx * 0.25, y - sizePx * 0.25, lw + sizePx * 0.5, lh + sizePx * 0.6);
+          ctx.clip();
+          lines.forEach((lineText, i) => ctx.fillText(lineText, tx, y + i * lineStep));
+          ctx.restore();
+          if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
         }
+        drewContent = true;
+      } else if (kind === 'image') {
+        const asset = assetById(proj, layer.assetId || layer.sourceAssetId);
+        const url = mediaUrlForAsset(proj, asset);
+        if (url) {
+          const entry = loadPreviewImage(url, redraw);
+          if (entry.status === 'loaded' && entry.img?.naturalWidth) {
+            const img = entry.img;
+            const fit = Math.max(lw / img.naturalWidth, lh / img.naturalHeight);
+            const dw = img.naturalWidth * fit, dh = img.naturalHeight * fit;
+            ctx.drawImage(img, x + (lw - dw) / 2, y + (lh - dh) / 2, dw, dh);
+          } else {
+            drawPlaceholder(ctx, x, y, lw, lh, `${layer.name || 'Image'} · ${entry.status === 'error' ? 'unavailable' : 'loading'}`, txtHex);
+          }
+        } else {
+          drawPlaceholder(ctx, x, y, lw, lh, 'Image · ' + (layer.name || layer.id || 'asset'), txtHex);
+        }
+        drewContent = true;
+      } else if (kind === 'video') {
+        const asset = assetById(proj, layer.sourceAssetId || layer.assetId);
+        ctx.fillStyle = 'rgba(255,255,255,0.06)';
+        roundRectPath(ctx, x, y, lw, lh, Math.max(1, Math.min(lw, lh) * 0.05));
+        ctx.fill();
+        ctx.strokeStyle = accHex;
+        ctx.lineWidth = Math.max(1, Math.min(lw, lh) * 0.015);
+        ctx.stroke();
+        ctx.fillStyle = accHex;
+        const notch = Math.max(1, lh * 0.07);
+        for (let i = 0; i < 6; i++) ctx.fillRect(x + lw * (0.08 + i * 0.15), y + lh * 0.08, notch * 1.6, notch);
+        ctx.fillStyle = txtHex;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.font = `600 ${Math.max(4, Math.min(lh * 0.16, lw * 0.06, 12))}px "Segoe UI Variable Text", system-ui, sans-serif`;
+        ctx.fillText(('Video · ' + (layer.name || asset?.uri?.split('/').pop() || layer.sourceAssetId || layer.id || 'clip')).slice(0, 44), x + lw / 2, y + lh / 2, Math.max(1, lw * 0.9));
+        if (Number.isFinite(layer.inFrame)) {
+          ctx.fillStyle = accHex; ctx.textAlign = 'right'; ctx.textBaseline = 'top';
+          ctx.font = `500 ${Math.max(4, Math.min(9, lh * 0.1))}px "Cascadia Mono", monospace`;
+          ctx.fillText(`in ${layer.inFrame}f`, x + lw - lw * 0.03, y + lh * 0.18, lw * 0.4);
+        }
+        drewContent = true;
+      } else if (kind === '3d') {
+        const content = layer.content || {};
+        const color = safeHex(content.color, accHex);
+        const primitive = content.primitive || 'cube';
+        let ry = layerFrame * 0.02, rx = 0.35, rz = 0;
+        const keys = Array.isArray(content.keyframes) ? content.keyframes.filter(k => k && Array.isArray(k.rotation)) : [];
+        if (keys.length) {
+          const sorted = [...keys].sort((a, b) => (Number(a.frame) || 0) - (Number(b.frame) || 0));
+          let a = sorted[0], b = sorted[sorted.length - 1];
+          for (let i = 0; i < sorted.length - 1; i++) {
+            if (layerFrame >= (Number(sorted[i].frame) || 0) && layerFrame <= (Number(sorted[i + 1].frame) || 0)) { a = sorted[i]; b = sorted[i + 1]; break; }
+          }
+          const fa = Number(a.frame) || 0, fb = Number(b.frame) || 0;
+          const t = fb > fa ? Math.max(0, Math.min(1, (layerFrame - fa) / (fb - fa))) : 0;
+          const lerp = k => (Number(a.rotation?.[k]) || 0) + ((Number(b.rotation?.[k]) || 0) - (Number(a.rotation?.[k]) || 0)) * t;
+          rx = lerp(0); ry = lerp(1); rz = lerp(2);
+        }
+        const radius = Math.min(lw, lh) * 0.3;
+        ctx.strokeStyle = color; ctx.fillStyle = color;
+        ctx.lineWidth = Math.max(1, Math.min(lw, lh) * 0.018);
+        if (primitive === 'uv_sphere') {
+          ctx.beginPath(); ctx.arc(x + lw / 2, y + lh / 2, radius, 0, Math.PI * 2); ctx.stroke();
+          ctx.beginPath(); ctx.ellipse(x + lw / 2, y + lh / 2, radius, Math.max(1, radius * Math.abs(Math.cos(ry || 0.35))), 0, 0, Math.PI * 2); ctx.stroke();
+        } else if (primitive === 'cone') {
+          ctx.beginPath();
+          ctx.moveTo(x + lw / 2, y + lh / 2 - radius);
+          ctx.lineTo(x + lw / 2 + radius * 0.8, y + lh / 2 + radius * 0.7);
+          ctx.lineTo(x + lw / 2 - radius * 0.8, y + lh / 2 + radius * 0.7);
+          ctx.closePath(); ctx.stroke();
+        } else {
+          const verts = [[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]];
+          const cy = Math.cos(ry), sy = Math.sin(ry), cx = Math.cos(rx), sx = Math.sin(rx), cz = Math.cos(rz), sz = Math.sin(rz);
+          const pts = verts.map(([vx, vy, vz]) => {
+            let X = vx * cy + vz * sy; let Z = -vx * sy + vz * cy;
+            let Y = vy * cx - Z * sx; Z = vy * sx + Z * cx;
+            const X2 = X * cz - Y * sz; const Y2 = X * sz + Y * cz;
+            const persp = 3 / (3 + Z);
+            return [x + lw / 2 + X2 * radius * persp, y + lh / 2 + Y2 * radius * persp];
+          });
+          const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+          ctx.beginPath();
+          for (const [i, j] of edges) { ctx.moveTo(pts[i][0], pts[i][1]); ctx.lineTo(pts[j][0], pts[j][1]); }
+          ctx.stroke();
+        }
+        const particles = content.particles;
+        if (particles && Number(particles.count) > 0) {
+          ctx.fillStyle = safeHex(particles.color, color);
+          const count = Math.min(80, Math.max(6, Math.round(Number(particles.count) / 4)));
+          for (let i = 0; i < count; i++) {
+            const a = (i * 2.399963 + layerFrame * 0.02) % (Math.PI * 2);
+            const rr = radius * (0.5 + ((i * 37) % 100) / 140);
+            ctx.beginPath(); ctx.arc(x + lw / 2 + Math.cos(a) * rr, y + lh / 2 + Math.sin(a) * rr * 0.7, 1.3, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+        ctx.fillStyle = txtHex; ctx.globalAlpha = opacity * 0.7;
+        ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+        ctx.font = `500 ${Math.max(4, Math.min(10, lh * 0.09))}px "Segoe UI Variable Text", system-ui, sans-serif`;
+        ctx.fillText('3D · ' + primitive, x, y + lh, lw);
+        ctx.globalAlpha = opacity;
+        drewContent = true;
+      } else if (kind === 'chart') {
+        const content = layer.content || {};
+        const chartColor = safeHex(layer.style?.color || content.color, accHex);
+        const title = content.title || layer.name || '';
+        let values = null;
+        if (Array.isArray(content.data) && content.data.length) {
+          values = content.data.map(d => {
+            const raw = d && typeof d === 'object' ? (d[content.yKey] ?? d.value) : d;
+            return Number.isFinite(Number(raw)) ? Number(raw) : 0;
+          });
+        } else if (content.audioEnvelope) {
+          const envAsset = assetById(proj, content.audioEnvelope);
+          const envUrl = mediaUrlForAsset(proj, envAsset);
+          const entry = envUrl ? loadPreviewJson(envUrl, redraw) : null;
+          const windows = Array.isArray(entry?.data?.windows) ? entry.data.windows : null;
+          if (entry?.status === 'loaded' && windows?.length) {
+            const maxFrame = Math.max(1, Number(entry.data.durationFrames) || 1);
+            const barCount = Math.max(12, Math.min(40, Math.round(lw / 9)));
+            values = [];
+            for (let i = 0; i < barCount; i++) {
+              const f0 = (i / barCount) * maxFrame;
+              const f1 = ((i + 1) / barCount) * maxFrame;
+              const hits = windows.filter(win => win && Number(win.endFrame) > f0 && Number(win.startFrame) < f1);
+              const rms = hits.length
+                ? hits.reduce((sum, win) => sum + (Number.isFinite(Number(win.rmsDb)) ? Number(win.rmsDb) : -60), 0) / hits.length
+                : -60;
+              values.push(Math.max(0, Math.min(1, (rms + 60) / 60)));
+            }
+          }
+        }
+        if (values && values.length) {
+          const padTop = title ? lh * 0.16 : 0;
+          const baseY = y + lh * 0.88;
+          const usableH = Math.max(1, lh - padTop - lh * 0.12);
+          const maxAbs = Math.max(1e-9, ...values.map(v => Math.abs(v)));
+          const n = values.length;
+          const slot = lw / n;
+          if (content.chartType === 'line') {
+            ctx.strokeStyle = chartColor; ctx.fillStyle = chartColor;
+            ctx.lineWidth = Math.max(1, lw * 0.006);
+            ctx.beginPath();
+            values.forEach((v, i) => {
+              const px = x + slot * (i + 0.5);
+              const py = baseY - (Math.abs(v) / maxAbs) * usableH;
+              if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+            });
+            ctx.stroke();
+            values.forEach((v, i) => {
+              const px = x + slot * (i + 0.5);
+              const py = baseY - (Math.abs(v) / maxAbs) * usableH;
+              ctx.beginPath(); ctx.arc(px, py, Math.max(1.2, lw * 0.008), 0, Math.PI * 2); ctx.fill();
+            });
+          } else {
+            const gap = Math.min(slot * 0.35, 4);
+            const bw = Math.max(1, slot - gap);
+            const grow = Math.min(1, Math.max(0.15, (layerFrame + 1) / Math.max(1, Math.min(18, lDur))));
+            ctx.fillStyle = chartColor;
+            values.forEach((v, i) => {
+              const bh = Math.max(1, (Math.abs(v) / maxAbs) * usableH);
+              ctx.fillRect(x + slot * i + gap / 2, baseY - bh * grow, bw, bh * grow);
+            });
+          }
+          if (title) {
+            ctx.fillStyle = txtHex; ctx.globalAlpha = opacity * 0.82;
+            ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+            ctx.font = `600 ${Math.max(4, Math.min(11, lh * 0.11))}px "Segoe UI Variable Text", system-ui, sans-serif`;
+            ctx.fillText(String(title).slice(0, 64), x, y, lw);
+            ctx.globalAlpha = opacity;
+          }
+          drewContent = true;
+        } else if (content.audioEnvelope) {
+          drawPlaceholder(ctx, x, y, lw, lh, 'Chart · waiting for envelope data', txtHex);
+        } else {
+          drawPlaceholder(ctx, x, y, lw, lh, 'Chart · ' + (title || 'no data'), txtHex);
+        }
+        drewContent = true;
       }
+      ctx.restore();
     }
-    if (!drewText) {
+
+    if (!drewContent && activeScene) {
       ctx.fillStyle = txtHex;
-      ctx.font = `600 ${Math.round(Math.min(22, ch * 0.09))}px "Segoe UI Variable Display", system-ui, sans-serif`;
+      ctx.globalAlpha = 0.82;
+      ctx.font = `600 ${Math.max(8, Math.round(Math.min(22, ch * 0.09)))}px "Segoe UI Variable Display", system-ui, sans-serif`;
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillText(String(activeScene?.name || proj?.project?.name || 'Scene').slice(0, 48), cw / 2, ch * 0.5, cw * 0.82);
+      ctx.fillText(String(activeScene.name || proj?.project?.name || 'Scene').slice(0, 48), cw / 2, ch * 0.5, cw * 0.82);
+      ctx.globalAlpha = 1;
     }
+    const barH = Math.max(1.5, ch * 0.012);
     ctx.fillStyle = accHex;
-    ctx.fillRect(0, ch - 2.5, Math.max(3, cw * (frame / Math.max(1, totalFrames))), 2.5);
+    ctx.fillRect(0, ch - barH, Math.max(2, cw * Math.min(1, Math.max(0, frame / Math.max(1, totalFrames)))), barH);
   }
 
-  function stopPlayback() { state.playing = false; if (state.rafId) { cancelAnimationFrame(state.rafId); state.rafId = null; } }
+  function stopPlayback() {
+    state.playing = false;
+    if (state.rafId) { cancelAnimationFrame(state.rafId); state.rafId = null; }
+    const vid = document.getElementById('stage-video');
+    if (vid && !vid.paused) { try { vid.pause(); } catch {} }
+  }
+  function stopPlaybackIfHidden() {
+    if (state.view !== 'studio' || state.drawerTab !== 'preview') stopPlayback();
+  }
   function togglePlayback() {
     const vid = document.getElementById('stage-video');
-    if (vid) { vid.paused ? (vid.play().catch(() => {}), state.playing = true) : (vid.pause(), state.playing = false); syncPlayUi(); return; }
+    if (vid) {
+      if (state.rafId) { cancelAnimationFrame(state.rafId); state.rafId = null; }
+      if (!vid.paused) { vid.pause(); state.playing = false; syncPlayUi(); return; }
+      if (vid.ended) { try { vid.currentTime = 0; } catch {} }
+      Promise.resolve(vid.play()).then(() => { state.playing = true; syncPlayUi(); }).catch(reportError);
+      return;
+    }
     if (!state.activeProject) return;
     if (state.playing) { stopPlayback(); syncPlayUi(); return; }
     state.playing = true; state.lastTick = performance.now(); syncPlayUi();
     const tick = now => {
-      if (!state.playing || !state.activeProject) return;
+      if (!state.playing || !state.activeProject || state.view !== 'studio' || state.drawerTab !== 'preview') { state.rafId = null; return; }
       const meta = projectMeta(state.activeProject);
-      state.playFrame = (state.playFrame + ((now - state.lastTick) / 1000) * meta.fps) % Math.max(1, meta.totalFrames);
-      state.lastTick = now; syncPlayUi();
+      const dt = Math.max(0, (now - state.lastTick) / 1000);
+      state.lastTick = now;
+      state.playFrame = (state.playFrame + dt * meta.fps) % Math.max(1, meta.totalFrames);
+      syncPlayUi();
       state.rafId = requestAnimationFrame(tick);
     };
     state.rafId = requestAnimationFrame(tick);
   }
-  function syncPlayUi() {
-    const btn = document.getElementById('tr-play-btn');
-    if (btn) btn.replaceChildren(svg(state.playing ? I.pause : I.play, 12));
-    if (!state.activeProject) return;
-    const meta = projectMeta(state.activeProject);
+  function updateActiveSceneUi(index) {
+    state.selectedSceneIdx = index;
+    for (const b of document.querySelectorAll('.tl-clip[data-scene-idx]')) {
+      b.setAttribute('aria-pressed', String(Number(b.dataset.sceneIdx) === index));
+    }
+    const meta = state.activeProject ? projectMeta(state.activeProject) : null;
+    const sc = meta?.scenes?.[index];
+    const card = document.getElementById('scene-info-card');
+    if (card && sc) {
+      const title = card.querySelector('[data-scene-title]');
+      const intent = card.querySelector('[data-scene-intent]');
+      const metaLine = card.querySelector('[data-scene-meta]');
+      if (title) title.textContent = sc.name || sc.id || '';
+      if (intent) intent.textContent = sc.intent || 'No intent recorded.';
+      if (metaLine) metaLine.textContent = `${sc.durationFrames || 0}f · ${(sc.layers || []).map(l => l.kind || l.type || 'layer').join(', ')}`;
+    }
+  }
+  function syncTimeUi(meta) {
+    const { index } = sceneAtFrame(meta, state.playFrame);
+    if (index >= 0 && index !== state.selectedSceneIdx) updateActiveSceneUi(index);
+    const clampedFrame = Math.max(0, Math.min(meta.totalFrames, state.playFrame));
+    const pct = Math.max(0, Math.min(1, clampedFrame / Math.max(1, meta.totalFrames)));
     const tc = document.getElementById('tr-tc-now');
-    if (tc) tc.textContent = fmtTc(state.playFrame, meta.fpsNum, meta.fpsDen);
+    if (tc) tc.textContent = fmtTc(clampedFrame, meta.fpsNum, meta.fpsDen);
     const needle = document.getElementById('tl-needle');
-    if (needle) needle.style.left = `${(state.playFrame / Math.max(1, meta.totalFrames)) * 100}%`;
+    if (needle) needle.style.left = `${(pct * 100).toFixed(3)}%`;
     const scrub = document.getElementById('tr-scrub');
     if (scrub) {
-      scrub.value = String(Math.round(state.playFrame));
-      scrub.style.setProperty('--attr-min', '0');
-      scrub.style.setProperty('--attr-max', String(Math.max(1, meta.totalFrames)));
-      scrub.style.setProperty('--control-value', String(Math.round(state.playFrame)));
+      const rounded = Math.round(clampedFrame);
+      if (Number(scrub.value) !== rounded) scrub.value = String(rounded);
+      scrub.style.setProperty('--pct', `${(pct * 100).toFixed(2)}%`);
+      scrub.setAttribute('aria-valuetext', `${fmtTc(clampedFrame, meta.fpsNum, meta.fpsDen)} / ${fmtTc(meta.totalFrames, meta.fpsNum, meta.fpsDen)}`);
     }
+  }
+  function syncPlayUi() {
+    const btn = document.getElementById('tr-play-btn');
+    if (btn) {
+      btn.replaceChildren(svg(state.playing ? I.pause : I.play, 12));
+      btn.setAttribute('aria-label', state.playing ? 'Pause preview' : 'Play preview');
+      btn.setAttribute('title', state.playing ? 'Pause' : 'Play');
+    }
+    if (!state.activeProject) return;
+    const meta = projectMeta(state.activeProject);
+    syncTimeUi(meta);
     const c = document.getElementById('stage-canvas');
     if (c) drawSceneFrame(c, state.activeProject, state.playFrame);
+  }
+
+  function applyLayoutVars() {
+    document.documentElement.style.setProperty('--drawer-w', state.drawerW + 'px');
+    document.documentElement.style.setProperty('--sidebar-w', state.sidebarW + 'px');
+  }
+  function persistWidth(key, value) {
+    try { localStorage.setItem(key, String(Math.round(value))); } catch {}
+  }
+  function setDrawerTab(tab) {
+    const next = tab || null;
+    if (next !== 'preview') stopPlayback();
+    state.drawerTab = next;
+    syncChrome(); render();
+  }
+  function confirmAction({ title = 'Are you sure?', message = '', confirmLabel = 'Confirm', danger = true } = {}) {
+    const dlg = document.getElementById('confirm-dialog');
+    if (!dlg || typeof dlg.showModal !== 'function') return Promise.resolve(window.confirm(message || title));
+    const titleEl = document.getElementById('confirm-title');
+    const msgEl = document.getElementById('confirm-message');
+    const okBtn = document.getElementById('confirm-ok-btn');
+    const cancelBtn = document.getElementById('confirm-cancel-btn');
+    titleEl.textContent = title;
+    msgEl.textContent = message;
+    okBtn.textContent = confirmLabel;
+    okBtn.className = 'btn btn-primary' + (danger ? ' btn-danger-solid' : '');
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        okBtn.removeEventListener('click', onOk);
+        cancelBtn.removeEventListener('click', onCancel);
+        dlg.removeEventListener('close', onClose);
+        if (dlg.open) dlg.close();
+        resolve(value);
+      };
+      const onOk = () => finish(true);
+      const onCancel = () => finish(false);
+      const onClose = () => finish(false);
+      okBtn.addEventListener('click', onOk);
+      cancelBtn.addEventListener('click', onCancel);
+      dlg.addEventListener('close', onClose);
+      dlg.showModal();
+      cancelBtn.focus();
+    });
+  }
+  // Makes a non-button element operable by keyboard as a button.
+  function activatable(onActivate) {
+    return {
+      role: 'button', tabindex: '0', onclick: onActivate,
+      onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onActivate(e); } }
+    };
+  }
+
+  function draftKey() { return state.activeSessionId || '__new__'; }
+  function restoreComposerDraft(text) {
+    const key = draftKey();
+    if (text) state.composerDrafts.set(key, text);
+    const ta = document.getElementById('composer-input');
+    if (ta && text && !ta.value) ta.value = text;
+  }
+  // Remembers which control inside the workspace had focus so a full re-render can put focus back.
+  function captureFocus() {
+    const active = document.activeElement;
+    if (!active || active === document.body || !root.contains(active)) return null;
+    let selector = null;
+    if (active.id) selector = '#' + CSS.escape(active.id);
+    else if (active.getAttribute('data-focus-key')) selector = '[data-focus-key="' + CSS.escape(active.getAttribute('data-focus-key')) + '"]';
+    if (!selector) return null;
+    const info = { selector, start: null, end: null };
+    try { if (typeof active.selectionStart === 'number') { info.start = active.selectionStart; info.end = active.selectionEnd; } } catch {}
+    return info;
+  }
+  function restoreFocus(info) {
+    if (!info) return;
+    const node = root.querySelector(info.selector);
+    if (!node || typeof node.focus !== 'function' || node.disabled) return;
+    node.focus({ preventScroll: true });
+    if (info.start !== null && typeof node.setSelectionRange === 'function') {
+      try { node.setSelectionRange(info.start, info.end); } catch {}
+    }
+  }
+
+  function isNearBottom(node, threshold = 80) {
+    if (!node) return true;
+    return node.scrollHeight - node.scrollTop - node.clientHeight <= threshold;
   }
 
   function syncChrome() {
     shell.classList.toggle('sb-closed', !state.sidebarOpen);
     sbOpenBtn.hidden = state.sidebarOpen;
-    document.documentElement.style.setProperty('--drawer-w', state.drawerW + 'px');
+    applyLayoutVars();
+    syncMobileChrome();
 
     for (const b of document.querySelectorAll('[data-nav]')) {
       b.setAttribute('aria-current', b.dataset.nav === state.view ? 'page' : 'false');
@@ -374,24 +932,29 @@
     }
     nodes.push(el('div', { class: 'sb-section-head' }, [
       el('span', { text: 'Projects' }),
-      el('button', { type: 'button', class: 'sb-proj-add', style: 'opacity:1', title: 'New project', onclick: () => npDialog.showModal() }, svg(I.plus, 12))
+      el('button', { type: 'button', class: 'sb-proj-add', style: 'opacity:1', title: 'New project', 'aria-label': 'New project', onclick: () => npDialog.showModal() }, svg(I.plus, 12))
     ]));
     for (const p of projects) {
       const threads = byProj.get(p.id) || [];
-      const isOpen = state.expandedProjects.has(p.id) || p.id === state.activeProjectId;
+      const isOpen = state.expandedProjects.has(p.id);
       nodes.push(el('div', { class: 'sb-group' }, [
-        el('div', { class: 'sb-proj-row', 'data-active': String(p.id === state.activeProjectId), role: 'button', tabindex: '0', onclick: async () => {
-          if (state.expandedProjects.has(p.id)) state.expandedProjects.delete(p.id);
-          else state.expandedProjects.add(p.id);
-          await selectProject(p.id, false);
-          if (state.view !== 'studio') state.view = 'studio';
-          syncChrome(); render();
-        } }, [
-          svg(isOpen ? I.chevD : I.chevR, 12),
-          svg(I.folder, 13),
-          el('span', { class: 'sb-proj-name', text: p.name || p.id }),
-          p.deliveryStatus === 'accepted' ? el('span', { class: 'dot ok', title: 'Accepted' }) : null,
-          el('button', { type: 'button', class: 'sb-proj-add', title: `New thread in ${p.id}`, onclick: e => { e.stopPropagation(); createNewThread(p.id); } }, svg(I.plus, 11))
+        el('div', { class: 'sb-proj-row', 'data-active': String(p.id === state.activeProjectId) }, [
+          el('button', { type: 'button', class: 'sb-proj-toggle', 'aria-expanded': String(isOpen), onclick: runAction(async () => {
+            if (state.streaming && p.id !== state.activeProjectId) { toast('A turn is running — stop it before switching projects.', ''); return; }
+            const wasOpen = state.expandedProjects.has(p.id);
+            if (wasOpen) state.expandedProjects.delete(p.id);
+            else state.expandedProjects.add(p.id);
+            await switchProjectContext(p.id);
+            if (wasOpen) state.expandedProjects.delete(p.id); // collapsing the active project sticks
+            if (state.view !== 'studio') state.view = 'studio';
+            syncChrome(); render();
+          }) }, [
+            svg(isOpen ? I.chevD : I.chevR, 12),
+            svg(I.folder, 13),
+            el('span', { class: 'sb-proj-name', text: p.name || p.id }),
+            p.deliveryStatus === 'accepted' ? el('span', { class: 'dot ok', title: 'Accepted' }) : null
+          ]),
+          el('button', { type: 'button', class: 'sb-proj-add', title: `New thread in ${p.id}`, 'aria-label': `New thread in ${p.id}`, onclick: runAction(e => { e.stopPropagation(); return createNewThread(p.id); }) }, svg(I.plus, 11))
         ]),
         ...(isOpen ? threads.map(buildThreadRow) : [])
       ]));
@@ -400,16 +963,33 @@
   }
 
   function buildThreadRow(s) {
-    return el('div', { class: 'sb-thread', role: 'button', tabindex: '0', 'aria-current': String(s.id === state.activeSessionId && state.view === 'studio'), onclick: async () => { state.view = 'studio'; await selectSession(s.id); } }, [
-      el('span', { class: 'dot ' + (s.hasPendingApproval ? '' : 'idle') }),
-      el('span', { class: 'sb-thread-title', text: s.title || s.id }),
-      el('button', { type: 'button', class: 'sb-thread-del', title: 'Delete thread', onclick: async e => {
-        e.stopPropagation();
+    const active = s.id === state.activeSessionId && state.view === 'studio';
+    return el('div', { class: 'sb-thread' }, [
+      el('button', { type: 'button', class: 'sb-thread-open', 'aria-current': String(active), onclick: runAction(async () => {
+        if (state.streaming && s.id !== state.activeSessionId) { toast('A turn is running — stop it before switching threads.', ''); return; }
+        state.view = 'studio';
+        await selectSession(s.id);
+      }) }, [
+        el('span', { class: 'dot ' + (s.hasPendingApproval ? '' : 'idle') }),
+        el('span', { class: 'sb-thread-title', text: s.title || s.id })
+      ]),
+      el('button', { type: 'button', class: 'sb-thread-del', title: 'Delete thread', 'aria-label': `Delete thread ${s.title || s.id}`, onclick: runAction(async () => {
+        if (state.streaming && state.activeSessionId === s.id) { toast('A turn is running — stop it before deleting this thread.', ''); return; }
+        const ok = await confirmAction({
+          title: 'Delete thread?',
+          message: `“${s.title || s.id}” and its message history will be permanently removed.`,
+          confirmLabel: 'Delete'
+        });
+        if (!ok) return;
         await api('DELETE', '/api/chat/sessions/' + encodeURIComponent(s.id));
+        if (state.activeSessionId === s.id) {
+          state.activeSessionId = null; state.activeSession = null;
+          state.partialReply = null; state.lastError = null;
+        }
         await refreshSessions();
-        if (state.activeSessionId === s.id) { state.activeSessionId = null; state.activeSession = null; }
         syncChrome(); render();
-      } }, svg(I.x, 10))
+        toast('Thread deleted.', 'ok');
+      }) }, svg(I.x, 10))
     ]);
   }
 
@@ -441,38 +1021,86 @@
   }
 
   async function selectProject(projectId, rerender = true) {
+    const seq = ++state.projectSeq;
     stopPlayback(); state.playFrame = 0;
-    if (!projectId) { state.activeProjectId = null; state.activeProject = null; state.activeArtifacts = []; state.selectedMediaRel = null; if (rerender) { syncChrome(); render(); } return; }
+    if (!projectId) {
+      state.activeProjectId = null; state.activeProject = null; state.activeArtifacts = []; state.selectedMediaRel = null;
+      if (rerender) { syncChrome(); render(); }
+      return;
+    }
     const [full, arts] = await Promise.all([api('GET', '/api/projects/' + encodeURIComponent(projectId)), api('GET', '/api/projects/' + encodeURIComponent(projectId) + '/artifacts')]);
+    if (seq !== state.projectSeq) return; // a newer project selection won the race
     state.activeProjectId = projectId; state.activeProject = full.project; state.expandedProjects.add(projectId);
-    state.workbenchText = JSON.stringify(full.project, null, 2); state.workbenchOut = null;
+    state.workbenchText = JSON.stringify(full.project, null, 2); state.workbenchOut = null; state.workbenchDirty = false;
     state.activeArtifacts = arts.artifacts || []; state.selectedSceneIdx = 0; state.activeQa = null;
-    const vid = state.activeArtifacts.find(a => a.kind === 'video');
-    state.selectedMediaRel = vid ? vid.relPath : null;
+    state.selectedMediaRel = null; // live IR canvas is the default preview; rendered outputs are listed in the source switcher
     if (rerender) { syncChrome(); render(); }
   }
 
+  // User-initiated project switch: also move the thread view to that project's latest thread (or a new one).
+  async function switchProjectContext(projectId) {
+    if (state.streaming) { toast('A turn is running — stop it before switching projects.', ''); return; }
+    await selectProject(projectId, false);
+    const s = state.activeSession;
+    if (s && s.projectId && s.projectId !== projectId) {
+      const next = state.sessions.find(x => x.projectId === projectId);
+      if (next) await selectSession(next.id, false);
+      else {
+        state.activeSessionId = null; state.activeSession = null;
+        state.lastError = null; state.lastNotice = null; state.partialReply = null;
+      }
+    }
+  }
+
   async function selectSession(sessionId, rerender = true) {
-    if (!sessionId) { state.activeSessionId = null; state.activeSession = null; if (rerender) { syncChrome(); render(); } return; }
+    if (state.streaming && sessionId !== state.activeSessionId) { toast('A turn is running — stop it before switching threads.', ''); return; }
+    const seq = ++state.sessionSeq;
+    if (!sessionId) {
+      state.activeSessionId = null; state.activeSession = null;
+      if (rerender) { syncChrome(); render(); }
+      return;
+    }
     const data = await api('GET', '/api/chat/sessions/' + encodeURIComponent(sessionId));
+    if (seq !== state.sessionSeq) return;
     state.activeSessionId = sessionId; state.activeSession = data.session;
+    state.lastError = null; state.lastNotice = null; state.partialReply = null;
     if (data.session?.projectId && data.session.projectId !== state.activeProjectId) await selectProject(data.session.projectId, false).catch(() => {});
     if (rerender) { syncChrome(); render(); }
   }
 
   async function ensureSession() {
-    if (state.activeSession) return state.activeSession;
-    const res = await api('POST', '/api/chat/sessions', { projectId: state.activeProjectId || null, mode: 'build', permissionMode: 'ask' });
+    const want = state.activeProjectId || null;
+    let s = state.activeSession;
+    if (s && (s.projectId || null) !== want) {
+      const empty = !(Array.isArray(s.messages) && s.messages.length) && !s.pendingApproval;
+      if (empty) {
+        // An empty thread follows the active project instead of silently sending turns to the old one.
+        const updated = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(s.id), { projectId: want })).session;
+        state.activeSession = updated;
+        state.sessions = state.sessions.map(x => x.id === updated.id ? { ...x, projectId: updated.projectId, title: updated.title || x.title } : x);
+        syncChrome();
+        return updated;
+      }
+      s = null; // thread already has history for another project: start a fresh one bound to this project
+    }
+    if (s) return s;
+    const res = await api('POST', '/api/chat/sessions', { projectId: want, mode: 'build', permissionMode: 'ask' });
     state.activeSession = res.session; state.activeSessionId = res.session.id;
-    await refreshSessions(); return res.session;
+    await refreshSessions(); syncChrome(); return res.session;
   }
   async function refreshSessions() { state.sessions = (await api('GET', '/api/chat/sessions')).sessions || []; }
 
   async function createNewThread(projectId = state.activeProjectId) {
-    if (projectId && projectId !== state.activeProjectId) await selectProject(projectId, false).catch(() => {});
-    state.activeSessionId = null; state.activeSession = null; state.view = 'studio';
-    syncChrome(); render();
-    document.getElementById('composer-input')?.focus();
+    if (state.streaming) { toast('A turn is running — stop it before starting a new thread.', ''); return; }
+    if (projectId && projectId !== state.activeProjectId) {
+      await selectProject(projectId, false).catch(err => { reportError(err); return; });
+      if (state.activeProjectId !== projectId) return;
+    }
+    state.activeSessionId = null; state.activeSession = null;
+    state.lastError = null; state.lastNotice = null; state.partialReply = null;
+    state.composerDrafts.delete('__new__');
+    state.view = 'studio'; syncChrome(); render();
+    requestAnimationFrame(() => document.getElementById('composer-input')?.focus());
   }
 
   async function handleSlash(raw) {
@@ -521,7 +1149,8 @@
       const elT = document.getElementById('live-elapsed');
       if (elT) elT.textContent = ((Date.now() - state.streamStartedAt) / 1000).toFixed(1) + 's';
     }, 100);
-    const pump = () => {
+    let lastPaint = 0;
+    const pump = now => {
       if (!state.streaming) return;
       const { think, visible } = splitThinkTags(state.streamText);
       const mergedReason = state.streamReasoning || think;
@@ -530,7 +1159,8 @@
         // Adaptive smooth reveal: word-like natural pace for normal replies, catches up quickly on long dumps.
         const step = reduceMotion ? remaining : Math.max(2, Math.min(28, Math.ceil(remaining / 10)));
         state.streamShown = visible.slice(0, state.streamShown.length + step);
-        updateLive(mergedReason);
+        // Repaint the live node at ~20fps instead of once per animation frame.
+        if (reduceMotion || now - lastPaint >= 48) { lastPaint = now; updateLive(mergedReason); }
       }
       if (state.streamDoneReceived && state.streamShown.length >= visible.length) {
         finishStreamVisuals();
@@ -545,25 +1175,105 @@
   function finishStreamVisuals() {
     clearStreamTimers();
     const done = pendingFinalize; pendingFinalize = null;
+    const elapsedSec = ((Date.now() - state.streamStartedAt) / 1000).toFixed(1);
+    const partialVisible = splitThinkTags(state.streamText || '').visible.trim();
+    const usedTools = state.streamTools.length > 0;
+    const snapshot = done?.snapshot || null;
+    const status = snapshot?.status || (done?.streamCancelling ? 'cancelled' : (done?.streamError ? 'failed' : 'completed'));
+    const cancelled = status === 'cancelled';
+    const failed = status === 'failed' || Boolean(done?.streamError && !cancelled);
     state.streaming = false;
+    state.streamCancelling = false;
+    state.streamSessionId = null;
     state.optimisticUser = null;
     state.streamDoneReceived = false;
-    if (done?.session) {
-      const elapsedSec = ((Date.now() - state.streamStartedAt) / 1000).toFixed(1);
-      const lastAi = done.session.messages?.findLast(m => m.role === 'assistant');
-      if (lastAi?.createdAt) state.lastDurationByMsg.set(lastAi.createdAt, { elapsedSec, hasTools: Boolean(state.streamTools.length) });
-      state.activeSession = done.session;
-      state.activeSessionId = done.session.id;
+
+    let snapshotSession = snapshot?.session || null;
+    if (snapshotSession && state.activeSessionId && snapshotSession.id !== state.activeSessionId) snapshotSession = null; // stale turn from another thread
+    const base = snapshotSession || state.activeSession;
+    if (base) {
+      const merged = { ...base, messages: Array.isArray(base.messages) ? [...base.messages] : [] };
+      const msgs = merged.messages;
+      if (done?.optimisticText) {
+        const prior = Math.max(0, Number(done.priorMessageCount) || 0);
+        const present = msgs.some((m, i) => i >= Math.max(0, prior - 1) && m?.role === 'user' && m.content === done.optimisticText);
+        if (!present) msgs.push({ role: 'user', content: done.optimisticText, createdAt: new Date().toISOString(), localOnly: true });
+      }
+      if ((failed || cancelled) && partialVisible) {
+        const last = msgs[msgs.length - 1];
+        if (!(last?.role === 'assistant' && last.content === partialVisible)) {
+          msgs.push({ role: 'assistant', content: partialVisible, createdAt: new Date().toISOString(), localInterrupted: cancelled ? 'cancelled' : 'failed' });
+        }
+      }
+      state.activeSession = merged;
+      if (snapshotSession) state.activeSessionId = snapshotSession.id;
+      if (snapshotSession) {
+        const lastAi = [...msgs].reverse().find(m => m.role === 'assistant' && !m.localInterrupted);
+        if (lastAi?.createdAt) state.lastDurationByMsg.set(lastAi.createdAt, { elapsedSec, hasTools: usedTools });
+      }
+    }
+
+    if (cancelled) {
+      state.lastError = null;
+      state.lastNotice = 'Generation stopped before completion.';
+    } else if (failed) {
+      state.lastNotice = null;
+      state.lastError = snapshot?.error || done?.streamError?.message || state.lastError || 'Agent turn failed.';
+      toast(state.lastError, 'err');
+    } else {
+      state.lastError = null;
+      state.lastNotice = null;
     }
     state.streamText = ''; state.streamShown = ''; state.streamReasoning = ''; state.streamTools = [];
     syncChrome(); render(); scrollEnd();
   }
 
+  async function resyncActiveProject() {
+    const pid = state.activeProjectId;
+    const [ov, full, arts] = await Promise.all([
+      api('GET', '/api/overview').catch(() => null),
+      pid ? api('GET', '/api/projects/' + encodeURIComponent(pid)).catch(() => null) : Promise.resolve(null),
+      pid ? api('GET', '/api/projects/' + encodeURIComponent(pid) + '/artifacts').catch(() => null) : Promise.resolve(null)
+    ]);
+    if (ov) state.overview = ov;
+    if (pid !== state.activeProjectId) return;
+    if (full?.project) {
+      state.activeProject = full.project;
+      if (!state.workbenchDirty) state.workbenchText = JSON.stringify(full.project, null, 2);
+    }
+    if (arts) {
+      state.activeArtifacts = arts.artifacts || [];
+      if (state.selectedMediaRel && !state.activeArtifacts.some(a => a.relPath === state.selectedMediaRel)) state.selectedMediaRel = null;
+    }
+  }
+
+  async function cancelTurn() {
+    if (!state.streaming || state.streamCancelling) return;
+    const sid = state.streamSessionId || state.activeSessionId;
+    if (!sid) return;
+    state.streamCancelling = true;
+    updateLive();
+    const stopBtn = document.querySelector('.send-btn.stop');
+    if (stopBtn) { stopBtn.disabled = true; stopBtn.setAttribute('aria-busy', 'true'); }
+    try {
+      await api('POST', '/api/chat/sessions/' + encodeURIComponent(sid) + '/cancel', {});
+    } catch (err) {
+      state.streamCancelling = false;
+      const current = document.querySelector('.send-btn.stop');
+      if (current) { current.disabled = false; current.removeAttribute('aria-busy'); }
+      updateLive();
+      reportError(err);
+    }
+  }
+
   async function runStream(url, payload, { optimisticText = null } = {}) {
     clearStreamTimers();
     pendingFinalize = null;
+    const priorMessageCount = Array.isArray(state.activeSession?.messages) ? state.activeSession.messages.length : 0;
     state.streaming = true;
+    state.streamCancelling = false;
     state.streamDoneReceived = false;
+    state.streamSessionId = state.activeSessionId;
     state.streamStartedAt = Date.now();
     state.streamText = '';
     state.streamShown = '';
@@ -571,66 +1281,113 @@
     state.streamTools = [];
     state.optimisticUser = optimisticText;
     state.lastError = null;
+    state.lastNotice = null;
     syncChrome(); render(); scrollEnd();
     startStreamVisuals();
 
-    let snapshotSession = null;
+    let snapshot = null;
+    let streamError = null;
     try {
       const res = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json', Accept: 'application/x-ndjson' }, body: JSON.stringify(payload) });
       if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || `HTTP ${res.status}`); }
-      const reader = res.body.getReader(), dec = new TextDecoder();
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error('Streaming response body is unavailable.');
+      const dec = new TextDecoder();
       let buf = '';
+      const handleLine = rawLine => {
+        const line = rawLine.trim();
+        if (!line) return;
+        let evt; try { evt = JSON.parse(line); } catch { return; }
+        if (evt.type === 'turn_ack') { if (evt.sessionId) state.streamSessionId = evt.sessionId; }
+        else if (evt.type === 'assistant_delta') { state.streamText += evt.delta || ''; }
+        else if (evt.type === 'reasoning_delta') { state.streamReasoning += evt.delta || ''; updateLive(); }
+        else if (evt.type === 'tool_running') { state.streamTools.push({ id: evt.toolCallId, name: evt.name, status: 'running' }); updateLive(); }
+        else if (evt.type === 'tool_result') { const t = state.streamTools.find(x => x.id === evt.toolCallId); if (t) { t.status = evt.denied ? 'denied' : (evt.ok ? 'ok' : 'error'); t.durationMs = evt.durationMs; } updateLive(); }
+        else if (evt.type === 'error') { state.lastError = evt.error || 'Agent turn failed.'; }
+        else if (evt.type === 'snapshot') { snapshot = evt; }
+      };
       while (true) {
         const { done, value } = await reader.read(); if (done) break;
         buf += dec.decode(value, { stream: true });
         let nl;
-        while ((nl = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-          if (!line) continue;
-          let evt; try { evt = JSON.parse(line); } catch { continue; }
-          if (evt.type === 'assistant_delta') { state.streamText += evt.delta || ''; }
-          else if (evt.type === 'reasoning_delta') { state.streamReasoning += evt.delta || ''; updateLive(); }
-          else if (evt.type === 'tool_running') { state.streamTools.push({ id: evt.toolCallId, name: evt.name, status: 'running' }); updateLive(); }
-          else if (evt.type === 'tool_result') { const t = state.streamTools.find(x => x.id === evt.toolCallId); if (t) { t.status = evt.denied ? 'denied' : (evt.ok ? 'ok' : 'error'); t.durationMs = evt.durationMs; } updateLive(); }
-          else if (evt.type === 'error') { state.lastError = evt.error || 'Agent turn failed.'; toast(state.lastError, 'err'); }
-          else if (evt.type === 'snapshot' && evt.session) { snapshotSession = evt.session; }
-        }
+        while ((nl = buf.indexOf('\n')) >= 0) { handleLine(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
       }
-      await refreshSessions();
-      if (state.activeProjectId) { const a = await api('GET', '/api/projects/' + encodeURIComponent(state.activeProjectId) + '/artifacts').catch(() => null); if (a) state.activeArtifacts = a.artifacts || []; }
-      pendingFinalize = { session: snapshotSession };
-      state.streamDoneReceived = true;
-      const { visible } = splitThinkTags(state.streamText);
-      if (state.streamShown.length >= visible.length) finishStreamVisuals();
+      buf += dec.decode();
+      if (buf.trim()) handleLine(buf);
     } catch (err) {
-      state.lastError = err.message;
-      toast(err.message, 'err');
-      pendingFinalize = { session: snapshotSession };
+      streamError = err;
+    }
+
+    // Refresh server-side state even after errors/cancel: tools may have changed files before failing.
+    await Promise.allSettled([refreshSessions(), resyncActiveProject()]);
+    // Fetch the authoritative transcript for this turn: a dropped connection may still have persisted the
+    // user message (and any tool output) server-side, so the local merge must not guess.
+    if (!snapshot?.session) {
+      const sid = state.streamSessionId || state.activeSessionId;
+      if (sid) {
+        const fresh = await api('GET', '/api/chat/sessions/' + encodeURIComponent(sid)).then(d => d.session).catch(() => null);
+        if (fresh) snapshot = { ...(snapshot || {}), session: fresh };
+      }
+    }
+    syncChrome();
+    pendingFinalize = { snapshot, streamError, optimisticText, priorMessageCount, streamCancelling: state.streamCancelling };
+    state.streamDoneReceived = true;
+    const { visible } = splitThinkTags(state.streamText);
+    const mustFlush = Boolean(streamError) || ['cancelled', 'failed'].includes(snapshot?.status);
+    if (mustFlush || state.streamShown.length >= visible.length) {
+      state.streamShown = visible;
       finishStreamVisuals();
     }
   }
 
   async function sendMessage(text) {
     const trimmed = String(text || '').trim(); if (!trimmed) return;
-    if (trimmed.startsWith('/') && !state.streaming && await handleSlash(trimmed)) return;
-    const s = await ensureSession();
-    if (state.streaming) { await api('POST', '/api/chat/sessions/' + encodeURIComponent(s.id) + '/steer', { text: trimmed, delivery: 'steer' }); toast('Steering note queued.', 'ok'); return; }
-    const llm = state.providers?.slots?.find(x => x.id === 'llm');
-    await runStream('/api/chat/sessions/' + encodeURIComponent(s.id) + '/message', { message: trimmed, mode: s.mode, permissionMode: s.permissionMode, projectId: state.activeProjectId || null, model: s.model || llm?.model || undefined }, { optimisticText: trimmed });
+    try {
+      if (trimmed.startsWith('/') && !state.streaming && await handleSlash(trimmed)) return;
+      const s = await ensureSession();
+      if (state.streaming) {
+        await api('POST', '/api/chat/sessions/' + encodeURIComponent(s.id) + '/steer', { text: trimmed, delivery: 'steer' });
+        toast('Steering note queued.', 'ok');
+        return;
+      }
+      const llm = state.providers?.slots?.find(x => x.id === 'llm');
+      await runStream('/api/chat/sessions/' + encodeURIComponent(s.id) + '/message', { message: trimmed, mode: s.mode, permissionMode: s.permissionMode, projectId: s.projectId ?? state.activeProjectId ?? null, model: s.model || llm?.model || undefined }, { optimisticText: trimmed });
+    } catch (err) {
+      restoreComposerDraft(text);
+      throw err;
+    }
   }
   async function approve(decision, allowScope = 'once', feedback = '') {
     const p = state.activeSession?.pendingApproval; if (!p) return;
     await runStream('/api/chat/sessions/' + encodeURIComponent(state.activeSession.id) + '/approve', { approvalId: p.approvalId, decision, allowScope, feedback, args: p.args });
   }
 
-  function scrollEnd() { requestAnimationFrame(() => { const b = document.getElementById('thread-scroll'); if (b) b.scrollTop = b.scrollHeight; }); }
-  function updateLive(reasonOverride) { const s = document.getElementById('live-slot'); if (s) { s.replaceChildren(buildLiveNode(reasonOverride)); scrollEnd(); } }
+  function scrollEnd() {
+    requestAnimationFrame(() => {
+      const b = document.getElementById('thread-scroll');
+      if (b) b.scrollTop = b.scrollHeight;
+    });
+  }
+  function updateLive(reasonOverride) {
+    const slot = document.getElementById('live-slot');
+    if (!slot) return;
+    const stick = isNearBottom(document.getElementById('thread-scroll'));
+    const prevDetails = slot.querySelector('details.think-card');
+    const wasOpen = prevDetails ? prevDetails.open : null;
+    const node = buildLiveNode(reasonOverride);
+    if (wasOpen !== null) {
+      const nextDetails = node.querySelector('details.think-card');
+      if (nextDetails) nextDetails.open = wasOpen;
+    }
+    slot.replaceChildren(node);
+    if (stick) scrollEnd();
+  }
   function buildLiveNode(reasonOverride) {
     const parsed = splitThinkTags(state.streamText);
     const reasoning = reasonOverride !== undefined ? reasonOverride : (state.streamReasoning || parsed.think);
     const elapsed = ((Date.now() - state.streamStartedAt) / 1000).toFixed(1) + 's';
     const runningTool = state.streamTools.find(t => t.status === 'running');
-    const statusLabel = runningTool ? `Running ${runningTool.name}` : (state.streamShown ? 'Writing' : 'Thinking');
+    const statusLabel = state.streamCancelling ? 'Stopping…' : runningTool ? `Running ${runningTool.name}` : (state.streamShown ? 'Writing' : 'Thinking');
     const kids = [
       el('div', { class: 'live-status' }, [
         el('span', { class: 'think-pulse', 'aria-hidden': 'true' }),
@@ -661,44 +1418,102 @@
   }
 
   function render() {
-    if (!state.token) { root.replaceChildren(el('div', { class: 'page-scroll' }, el('div', { class: 'empty-state', text: 'Connect to local Motion Studio runtime to start.' }))); return; }
-    if (state.view === 'studio') return renderStudio();
-    if (state.view === 'projects') return renderProjects();
-    if (state.view === 'workbench') return renderWorkbench();
-    if (state.view === 'settings') return renderSettings();
+    if (state.token) stopPlaybackIfHidden();
+    const focus = captureFocus();
+    if (!state.token) {
+      root.replaceChildren(el('div', { class: 'page-scroll' }, el('div', { class: 'empty-state', text: 'Connect to local Motion Studio runtime to start.' })));
+      restoreFocus(focus);
+      return;
+    }
+    if (state.view === 'studio') renderStudio();
+    else if (state.view === 'projects') renderProjects();
+    else if (state.view === 'workbench') renderWorkbench();
+    else if (state.view === 'settings') renderSettings();
+    restoreFocus(focus);
   }
 
   function buildComposer({ centered = false } = {}) {
     const s = state.activeSession;
-    const slashPop = el('div', { class: 'slash-pop', role: 'listbox', hidden: true });
+    const savedDraft = state.composerDrafts.get(draftKey()) || '';
+    const slashPop = el('div', { class: 'slash-pop', id: 'slash-pop', role: 'listbox', 'aria-label': 'Slash commands', hidden: true });
     const ta = el('textarea', {
       id: 'composer-input', rows: centered ? 3 : 2,
       placeholder: state.streaming ? 'Steer the agent…' : 'Ask Motion Studio to plan, edit IR, render, or run QA…',
-      'aria-label': 'Prompt'
+      'aria-label': 'Prompt', role: 'combobox', 'aria-autocomplete': 'list',
+      'aria-controls': 'slash-pop', 'aria-expanded': 'false'
     });
+    ta.value = savedDraft;
     const form = el('form', { class: 'composer' });
+    let slashItems = [];
+    let slashIdx = 0;
+    let cmdBtn = null;
 
-    const showSlash = filter => {
-      const matches = state.commands.filter(c => !filter || c.name.startsWith(filter));
-      if (!matches.length) { slashPop.hidden = true; return; }
-      slashPop.hidden = false;
-      slashPop.replaceChildren(...matches.map(c =>
-        el('button', { type: 'button', class: 'slash-opt', onclick: () => { ta.value = '/' + c.name + (c.name === 'effects' ? ' ' : ''); slashPop.hidden = true; ta.focus(); } }, [
-          el('span', { class: 'mono', style: 'color:var(--text)', text: '/' + c.name }),
-          el('span', { class: 'dim', text: c.description })
+    function setSlashExpanded(open) {
+      slashPop.hidden = !open;
+      ta.setAttribute('aria-expanded', String(open));
+      if (!open) ta.removeAttribute('aria-activedescendant');
+      if (cmdBtn) cmdBtn.setAttribute('aria-expanded', String(open));
+    }
+    function setSlashIndex(next) {
+      if (!slashItems.length) return;
+      slashIdx = (next + slashItems.length) % slashItems.length;
+      for (let i = 0; i < slashPop.children.length; i++) {
+        slashPop.children[i].setAttribute('aria-selected', String(i === slashIdx));
+      }
+      ta.setAttribute('aria-activedescendant', 'slash-opt-' + slashIdx);
+      slashPop.querySelector('#slash-opt-' + slashIdx)?.scrollIntoView({ block: 'nearest' });
+    }
+    function chooseSlash(cmd) {
+      if (!cmd) return;
+      ta.value = '/' + cmd.name + (cmd.name === 'effects' ? ' ' : '');
+      state.composerDrafts.set(draftKey(), ta.value);
+      setSlashExpanded(false);
+      ta.focus();
+      try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch {}
+    }
+    function showSlash(filter) {
+      slashItems = state.commands.filter(c => !filter || c.name.startsWith(filter));
+      slashIdx = 0;
+      if (!slashItems.length) { setSlashExpanded(false); return; }
+      slashPop.replaceChildren(...slashItems.map((c, i) =>
+        el('div', {
+          id: 'slash-opt-' + i, role: 'option', class: 'slash-opt', 'aria-selected': String(i === 0),
+          onmousedown: e => { e.preventDefault(); chooseSlash(c); },
+          onmousemove: () => { if (slashIdx !== i) setSlashIndex(i); }
+        }, [
+          el('span', { class: 'mono slash-opt-name', text: '/' + c.name }),
+          el('span', { class: 'dim slash-opt-desc', text: c.description })
         ])
       ));
-    };
+      setSlashExpanded(true);
+      setSlashIndex(0);
+    }
+
     ta.addEventListener('input', () => {
-      if (ta.value.startsWith('/') && !ta.value.includes(' ')) showSlash(ta.value.slice(1).toLowerCase());
-      else slashPop.hidden = true;
+      state.composerDrafts.set(draftKey(), ta.value);
+      if (ta.value.startsWith('/') && !ta.value.includes(' ') && !ta.value.includes('\n')) showSlash(ta.value.slice(1).toLowerCase());
+      else if (!slashPop.hidden) setSlashExpanded(false);
     });
     ta.addEventListener('keydown', e => {
-      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (e.isComposing || e.keyCode === 229) return; form.requestSubmit(); }
+      if (e.isComposing || e.keyCode === 229) return; // never hijack IME composition before preventDefault
+      if (!slashPop.hidden && slashItems.length) {
+        if (e.key === 'ArrowDown') { e.preventDefault(); setSlashIndex(slashIdx + 1); return; }
+        if (e.key === 'ArrowUp') { e.preventDefault(); setSlashIndex(slashIdx - 1); return; }
+        if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); chooseSlash(slashItems[slashIdx]); return; }
+        if (e.key === 'Escape') { e.preventDefault(); setSlashExpanded(false); return; }
+      }
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+    });
+    ta.addEventListener('blur', () => {
+      setTimeout(() => { if (document.activeElement !== ta && !slashPop.hidden) setSlashExpanded(false); }, 0);
     });
     form.addEventListener('submit', e => {
-      e.preventDefault(); const v = ta.value; if (!v.trim()) return;
-      ta.value = ''; slashPop.hidden = true; sendMessage(v);
+      e.preventDefault();
+      const v = ta.value; if (!v.trim()) return;
+      state.composerDrafts.delete(draftKey());
+      ta.value = '';
+      setSlashExpanded(false);
+      runAction(() => sendMessage(v))();
     });
 
     const curMode = s?.mode || 'build';
@@ -707,20 +1522,61 @@
     const modelOpts = state.llmModels.length ? state.llmModels : (llmSlot?.model ? [{ id: llmSlot.model, label: llmSlot.model }] : []);
     const activeMod = s?.model || llmSlot?.model || '';
 
+    cmdBtn = el('button', {
+      type: 'button', class: 'icon-btn', title: 'Commands (/)', 'aria-label': 'Show commands', 'aria-haspopup': 'listbox', 'aria-expanded': 'false',
+      onclick: () => {
+        if (!slashPop.hidden) { setSlashExpanded(false); }
+        else { showSlash(''); ta.focus(); }
+      }
+    }, svg(I.plus, 15));
+
     form.append(
       el('label', { for: 'composer-input', class: 'visually-hidden', text: 'Message' }),
       ta,
       el('div', { class: 'composer-bar' }, [
         el('div', { class: 'composer-left' }, [
-          el('button', { type: 'button', class: 'icon-btn', title: 'Commands (/)', onclick: () => slashPop.hidden ? showSlash('') : (slashPop.hidden = true) }, svg(I.plus, 15)),
-          modelOpts.length ? el('select', { class: 'c-model-select', 'aria-label': 'Model', onchange: async e => { const ss = await ensureSession(); state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { model: e.target.value })).session; } }, modelOpts.map(m => el('option', { value: m.id, text: m.label || m.id, selected: m.id === activeMod }))) : null,
-          el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(curMode === 'plan'), text: curMode === 'plan' ? 'Plan' : 'Build', title: 'Toggle Plan (read-only) / Build', onclick: async () => { const ss = await ensureSession(); state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { mode: curMode === 'plan' ? 'build' : 'plan' })).session; render(); } }),
-          el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(curPerm === 'allow-workspace'), text: curPerm === 'allow-workspace' ? 'Auto workspace' : 'Ask before edits', title: 'Toggle approval mode', onclick: async () => { const ss = await ensureSession(); state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { permissionMode: curPerm === 'allow-workspace' ? 'ask' : 'allow-workspace' })).session; render(); } })
+          cmdBtn,
+          modelOpts.length ? el('select', {
+            class: 'c-model-select', 'aria-label': 'Model',
+            onchange: async e => {
+              const sel = e.currentTarget;
+              await withBusy(sel, async () => {
+                const ss = await ensureSession();
+                state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { model: sel.value })).session;
+                syncChrome();
+              });
+              if (sel.isConnected) render();
+            }
+          }, modelOpts.map(m => el('option', { value: m.id, text: m.label || m.id, selected: m.id === activeMod }))) : null,
+          el('button', {
+            type: 'button', class: 'c-pill', 'aria-pressed': String(curMode === 'plan'), 'data-focus-key': 'composer-mode',
+            text: curMode === 'plan' ? 'Plan' : 'Build', title: 'Toggle Plan (read-only) / Build',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const ss = await ensureSession();
+              state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { mode: curMode === 'plan' ? 'build' : 'plan' })).session;
+              syncChrome(); render();
+            })
+          }),
+          el('button', {
+            type: 'button', class: 'c-pill', 'aria-pressed': String(curPerm === 'allow-workspace'), 'data-focus-key': 'composer-perm',
+            text: curPerm === 'allow-workspace' ? 'Auto workspace' : 'Ask before edits', title: 'Toggle approval mode',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const ss = await ensureSession();
+              state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { permissionMode: curPerm === 'allow-workspace' ? 'ask' : 'allow-workspace' })).session;
+              syncChrome(); render();
+            })
+          })
         ]),
         el('div', { class: 'composer-right' }, [
           state.streaming
-            ? el('button', { type: 'button', class: 'send-btn stop', title: 'Stop', onclick: () => state.activeSessionId && api('POST', '/api/chat/sessions/' + encodeURIComponent(state.activeSessionId) + '/cancel').catch(() => {}) }, svg(I.stop, 12))
-            : el('button', { type: 'submit', class: 'send-btn', title: 'Send' }, svg(I.arrowUp, 15))
+            ? el('button', {
+              type: 'button', class: 'send-btn stop',
+              title: state.streamCancelling ? 'Stopping…' : 'Stop',
+              'aria-label': state.streamCancelling ? 'Stopping generation' : 'Stop generation',
+              disabled: state.streamCancelling, 'aria-busy': state.streamCancelling ? 'true' : null,
+              onclick: e => withBusy(e.currentTarget, cancelTurn)
+            }, svg(I.stop, 12))
+            : el('button', { type: 'submit', class: 'send-btn', title: 'Send', 'aria-label': 'Send message' }, svg(I.arrowUp, 15))
         ])
       ])
     );
@@ -749,7 +1605,10 @@
           el('h1', { class: 'hero-title', text: 'What shall we build?' }),
           el('div', { class: 'hero-proj-row' }, [
             el('span', { text: 'in' }),
-            el('select', { class: 'hero-proj-select', 'aria-label': 'Active project', onchange: e => selectProject(e.target.value) }, [
+            el('select', {
+              class: 'hero-proj-select', 'aria-label': 'Active project',
+              onchange: e => { const value = e.target.value; runAction(async () => { await switchProjectContext(value); syncChrome(); render(); })(); }
+            }, [
               el('option', { value: '', text: 'No project' }),
               ...projects.map(p => el('option', { value: p.id, text: p.name || p.id, selected: p.id === state.activeProjectId }))
             ])
@@ -763,8 +1622,8 @@
           ['Search EffectCraft fx', '/effects glow'],
           ['Check engines', '/doctor']
         ].map(([label, cmd]) => el('button', { type: 'button', class: 'hero-chip', text: label, onclick: () => {
-          if (cmd === '__preview') { state.drawerTab = 'preview'; syncChrome(); render(); }
-          else sendMessage(cmd);
+          if (cmd === '__preview') { state.view = 'studio'; setDrawerTab('preview'); }
+          else runAction(() => sendMessage(cmd))();
         } })))
       ]);
       pane.appendChild(hero);
@@ -773,7 +1632,10 @@
       const toolMap = new Map();
       for (const m of msgs) if (m.role === 'tool' && m.toolCallId) toolMap.set(m.toolCallId, m);
       for (const m of msgs) {
-        if (m.role === 'user') inner.appendChild(el('div', { class: 'msg-user', text: m.content || '' }));
+        if (m.role === 'user') {
+          inner.appendChild(el('div', { class: 'msg-user' + (m.localOnly ? ' not-sent' : ''), text: m.content || '' }));
+          if (m.localOnly) inner.appendChild(el('div', { class: 'msg-note', text: 'Not delivered — the request failed before reaching the runtime.' }));
+        }
         else if (m.role === 'assistant') {
           const kids = [];
           const splitRes = splitThinkTags(m.content || '');
@@ -796,58 +1658,90 @@
             ]));
           }
           if (splitRes.visible) { const p = el('div', { class: 'ai-prose' }); p.appendChild(renderMd(splitRes.visible)); kids.push(p); }
-          inner.appendChild(el('div', { class: 'msg-ai' }, kids));
+          if (m.localInterrupted) {
+            kids.push(el('div', { class: 'msg-note', text: m.localInterrupted === 'cancelled' ? 'Stopped before completion. This partial reply is shown in this view only.' : 'Interrupted by an error. This partial reply is shown in this view only.' }));
+          }
+          inner.appendChild(el('div', { class: 'msg-ai' + (m.localInterrupted ? ' interrupted' : '') }, kids));
         }
       }
       if (state.optimisticUser) inner.appendChild(el('div', { class: 'msg-user', text: state.optimisticUser }));
       if (s?.pendingApproval && !state.streaming) {
         const p = s.pendingApproval;
-        const fb = el('input', { type: 'text', placeholder: 'Optional guidance if denying…' });
-        inner.appendChild(el('div', { class: 'approval-card' }, [
+        const fb = el('input', { type: 'text', placeholder: 'Optional guidance if denying…', 'aria-label': 'Optional guidance if denying' });
+        inner.appendChild(el('div', { class: 'approval-card', role: 'group', 'aria-label': `Approve ${p.toolName || 'tool'}` }, [
           el('div', { class: 'approval-head' }, [el('span', { style: 'display:flex;align-items:center;gap:7px' }, [svg(I.shield, 14), `Approve ${p.toolName}`]), el('span', { class: 'tag warn', text: p.risk })]),
           el('pre', { class: 'approval-pre', text: JSON.stringify(p.args ?? {}, null, 2) }),
           el('div', { class: 'approval-hash', text: 'sha256: ' + (p.argumentsSha256 || '') }),
           el('div', { class: 'approval-btns' }, [
-            el('button', { type: 'button', class: 'btn small btn-primary', text: 'Allow', onclick: () => approve('allow', 'once') }),
-            p.canAllowSession ? el('button', { type: 'button', class: 'btn small btn-ok', text: 'Allow session', onclick: () => approve('allow', 'session') }) : null,
+            el('button', { type: 'button', class: 'btn small btn-primary', text: 'Allow', disabled: state.streaming, onclick: e => withBusy(e.currentTarget, () => approve('allow', 'once')) }),
+            p.canAllowSession ? el('button', { type: 'button', class: 'btn small btn-ok', text: 'Allow session', disabled: state.streaming, onclick: e => withBusy(e.currentTarget, () => approve('allow', 'session')) }) : null,
             fb,
-            el('button', { type: 'button', class: 'btn small btn-danger', text: 'Deny', onclick: () => approve('deny', 'once', fb.value) })
+            el('button', { type: 'button', class: 'btn small btn-danger', text: 'Deny', disabled: state.streaming, onclick: e => withBusy(e.currentTarget, () => approve('deny', 'once', fb.value)) })
           ])
         ]));
       }
       if (state.streaming) inner.appendChild(el('div', { id: 'live-slot' }, buildLiveNode()));
       if (state.lastError && !state.streaming) {
-        inner.appendChild(el('div', { class: 'approval-card', style: 'border-color:rgba(248,113,113,0.45)' }, [
-          el('div', { class: 'approval-head', style: 'color:var(--err)' }, [el('span', { text: 'LLM request failed' }), el('button', { type: 'button', class: 'btn small', text: 'Open Settings', onclick: () => { state.view = 'settings'; state.settingsTab = 'llm'; syncChrome(); render(); } })]),
-          el('div', { class: 'muted', style: 'font-size:12.5px', text: state.lastError })
+        inner.appendChild(el('div', { class: 'approval-card error-card', role: 'alert' }, [
+          el('div', { class: 'approval-head error-head' }, [el('span', { text: 'Turn failed' }), el('button', { type: 'button', class: 'btn small', text: 'Open Settings', onclick: () => { state.view = 'settings'; state.settingsTab = 'llm'; syncChrome(); render(); } })]),
+          el('div', { class: 'muted', style: 'font-size:12.5px;word-break:break-word', text: state.lastError })
         ]));
+      }
+      if (state.lastNotice && !state.streaming) {
+        inner.appendChild(el('div', { class: 'turn-notice dim', role: 'status', text: state.lastNotice }));
       }
       pane.append(el('div', { class: 'thread-scroll', id: 'thread-scroll' }, inner), el('div', { class: 'composer-dock' }, el('div', { class: 'composer-dock-inner' }, buildComposer())));
     }
 
     split.appendChild(pane);
     if (hasDrawer) {
-      const handle = el('div', { class: 'resizer-v', role: 'separator', 'aria-orientation': 'vertical' });
+      const MIN_DRAWER = 320, MAX_DRAWER = 720;
+      const handle = el('div', {
+        class: 'resizer-v', role: 'separator', tabindex: '0', 'aria-orientation': 'vertical',
+        'aria-label': 'Resize inspector panel', 'aria-valuemin': String(MIN_DRAWER),
+        'aria-valuemax': String(MAX_DRAWER), 'aria-valuenow': String(state.drawerW)
+      });
+      const setDrawerWidth = (width, persist = false) => {
+        state.drawerW = clampNumber(width, MIN_DRAWER, MAX_DRAWER, state.drawerW);
+        document.documentElement.style.setProperty('--drawer-w', state.drawerW + 'px');
+        handle.setAttribute('aria-valuenow', String(Math.round(state.drawerW)));
+        if (persist) persistWidth(DRAWER_W_KEY, state.drawerW);
+      };
       handle.addEventListener('pointerdown', e => {
-        e.preventDefault(); handle.classList.add('dragging'); handle.setPointerCapture(e.pointerId);
+        e.preventDefault(); handle.classList.add('dragging');
+        try { handle.setPointerCapture(e.pointerId); } catch {}
         const startX = e.clientX, startW = state.drawerW;
-        const move = ev => { state.drawerW = Math.max(320, Math.min(720, startW + (startX - ev.clientX))); document.documentElement.style.setProperty('--drawer-w', state.drawerW + 'px'); };
-        const up = () => { handle.classList.remove('dragging'); handle.removeEventListener('pointermove', move); handle.removeEventListener('pointerup', up); };
-        handle.addEventListener('pointermove', move); handle.addEventListener('pointerup', up);
+        const move = ev => setDrawerWidth(startW + (startX - ev.clientX));
+        const up = () => {
+          handle.classList.remove('dragging');
+          handle.removeEventListener('pointermove', move);
+          handle.removeEventListener('pointerup', up);
+          handle.removeEventListener('pointercancel', up);
+          persistWidth(DRAWER_W_KEY, state.drawerW);
+        };
+        handle.addEventListener('pointermove', move);
+        handle.addEventListener('pointerup', up);
+        handle.addEventListener('pointercancel', up);
+      });
+      handle.addEventListener('keydown', e => {
+        const step = e.shiftKey ? 48 : 16;
+        if (e.key === 'ArrowLeft') { e.preventDefault(); setDrawerWidth(state.drawerW + step, true); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); setDrawerWidth(state.drawerW - step, true); }
+        else if (e.key === 'Home') { e.preventDefault(); setDrawerWidth(MIN_DRAWER, true); }
+        else if (e.key === 'End') { e.preventDefault(); setDrawerWidth(MAX_DRAWER, true); }
       });
       split.append(handle, buildDrawer());
     }
 
     root.replaceChildren(split);
-    if (hasDrawer && state.drawerTab === 'preview' && state.activeProject && !state.selectedMediaRel) requestAnimationFrame(syncPlayUi);
-    scrollEnd();
+    if (hasDrawer && state.drawerTab === 'preview' && state.activeProject) requestAnimationFrame(syncPlayUi);
   }
 
   function buildDrawer() {
     const titles = { preview: 'Preview', files: 'Files', qa: 'QA Checks' };
     const head = el('div', { class: 'drawer-head' }, [
       el('span', { class: 'drawer-title', text: titles[state.drawerTab] || 'Inspector' }),
-      el('button', { type: 'button', class: 'icon-btn', title: 'Close panel', onclick: () => { stopPlayback(); state.drawerTab = null; syncChrome(); render(); } }, svg(I.x, 14))
+      el('button', { type: 'button', class: 'icon-btn', title: 'Close panel', 'aria-label': 'Close panel', onclick: () => setDrawerTab(null) }, svg(I.x, 14))
     ]);
     const body = el('div', { class: 'drawer-body' });
     const proj = state.activeProject;
@@ -855,38 +1749,94 @@
     if (!proj) body.appendChild(el('div', { class: 'empty-state', text: 'Select a project to inspect preview, files, and QA.' }));
     else if (state.drawerTab === 'preview') {
       const meta = projectMeta(proj);
-      const media = state.activeArtifacts.find(a => a.relPath === state.selectedMediaRel);
-      const box = el('div', { class: 'stage-box', style: `aspect-ratio:${meta.w}/${meta.h}` });
-      if (media?.kind === 'video') box.appendChild(el('video', { id: 'stage-video', src: media.url, controls: true, preload: 'metadata' }));
-      else if (media?.kind === 'image') box.appendChild(el('img', { src: media.url, alt: media.name }));
-      else box.appendChild(el('canvas', { id: 'stage-canvas' }));
-      if (state.safeGuides) box.appendChild(el('div', { class: 'safe-overlay' }, [el('div', { class: 'a' }), el('div', { class: 't' })]));
+      const cw = Math.max(1, Math.round(Number(meta.w) || 1920));
+      const ch = Math.max(1, Math.round(Number(meta.h) || 1080));
+      const media = state.activeArtifacts.find(a => a.relPath === state.selectedMediaRel && (a.kind === 'video' || a.kind === 'image'));
+      const visualArtifacts = state.activeArtifacts.filter(a => a.kind === 'video' || a.kind === 'image');
+      const box = el('div', { class: 'stage-box', style: `aspect-ratio:${cw}/${ch}` });
+      if (media?.kind === 'video') {
+        box.appendChild(el('video', {
+          id: 'stage-video', src: media.url, controls: true, preload: 'metadata', playsinline: true,
+          onplay: e => {
+            if (state.rafId) { cancelAnimationFrame(state.rafId); state.rafId = null; }
+            state.playing = true; syncPlayUi();
+          },
+          onpause: () => { state.playing = false; syncPlayUi(); },
+          onended: () => { state.playing = false; state.playFrame = meta.totalFrames; syncPlayUi(); },
+          ontimeupdate: e => {
+            const v = e.currentTarget;
+            const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : (meta.totalFrames / Math.max(0.001, meta.fps));
+            state.playFrame = Math.max(0, Math.min(meta.totalFrames, (v.currentTime / Math.max(0.001, dur)) * meta.totalFrames));
+            syncTimeUi(meta);
+          }
+        }));
+      } else if (media?.kind === 'image') box.appendChild(el('img', { src: media.url, alt: media.name || 'Rendered image' }));
+      else box.appendChild(el('canvas', { id: 'stage-canvas', role: 'img', 'aria-label': 'Live preview of the current scene' }));
+      if (state.safeGuides) box.appendChild(el('div', { class: 'safe-overlay', 'aria-hidden': 'true' }, [el('div', { class: 'a' }), el('div', { class: 't' })]));
 
-      const scrub = el('input', { id: 'tr-scrub', type: 'range', class: 'scrub-slider', min: 0, max: Math.max(1, meta.totalFrames), value: Math.round(state.playFrame), 'aria-label': 'Scrub timeline' });
-      scrub.addEventListener('input', () => { state.playFrame = Number(scrub.value); syncPlayUi(); });
+      const startPct = Math.max(0, Math.min(1, state.playFrame / Math.max(1, meta.totalFrames)));
+      const scrub = el('input', {
+        id: 'tr-scrub', type: 'range', class: 'scrub-slider', min: 0, max: Math.max(1, meta.totalFrames), step: 1,
+        value: Math.round(Math.max(0, Math.min(meta.totalFrames, state.playFrame))),
+        style: `--pct:${(startPct * 100).toFixed(2)}%`, 'aria-label': 'Scrub timeline'
+      });
+      scrub.addEventListener('input', () => {
+        state.playFrame = Math.max(0, Math.min(meta.totalFrames, Number(scrub.value) || 0));
+        const vid = document.getElementById('stage-video');
+        if (vid) {
+          const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : (meta.totalFrames / Math.max(0.001, meta.fps));
+          try { vid.currentTime = (state.playFrame / Math.max(1, meta.totalFrames)) * dur; } catch {}
+        } else if (state.playing) state.lastTick = performance.now();
+        syncPlayUi();
+      });
+
+      const sourceRow = visualArtifacts.length ? el('div', { class: 'stage-sources', role: 'group', 'aria-label': 'Preview source' }, [
+        el('button', {
+          type: 'button', class: 'c-pill', 'aria-pressed': String(!media), 'data-focus-key': 'preview-source-canvas', text: 'Live canvas', title: 'Live preview rendered from the project IR',
+          onclick: () => { if (!state.selectedMediaRel) return; stopPlayback(); state.selectedMediaRel = null; state.playFrame = 0; render(); }
+        }),
+        ...visualArtifacts.map(a => el('button', {
+          type: 'button', class: 'c-pill source-pill', 'aria-pressed': String(state.selectedMediaRel === a.relPath),
+          'data-focus-key': 'preview-source-' + a.relPath, text: a.name, title: 'Rendered output: ' + a.relPath,
+          onclick: () => { if (state.selectedMediaRel === a.relPath) return; stopPlayback(); state.selectedMediaRel = a.relPath; state.playFrame = 0; render(); }
+        }))
+      ]) : null;
 
       body.append(
+        ...(sourceRow ? [sourceRow] : []),
         box,
         el('div', { class: 'tr-bar' }, [
-          el('button', { type: 'button', id: 'tr-play-btn', class: 'tr-play', onclick: togglePlayback }, svg(state.playing ? I.pause : I.play, 12)),
+          el('button', { type: 'button', id: 'tr-play-btn', class: 'tr-play', 'aria-label': state.playing ? 'Pause preview' : 'Play preview', title: state.playing ? 'Pause' : 'Play', onclick: togglePlayback }, svg(state.playing ? I.pause : I.play, 12)),
           el('span', { class: 'tr-tc' }, [el('span', { id: 'tr-tc-now', text: fmtTc(state.playFrame, meta.fpsNum, meta.fpsDen) }), ` / ${fmtTc(meta.totalFrames, meta.fpsNum, meta.fpsDen)}`]),
           scrub,
-          el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.safeGuides), text: 'Guides', onclick: () => { state.safeGuides = !state.safeGuides; render(); } })
+          el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.safeGuides), 'data-focus-key': 'preview-guides', text: 'Guides', title: 'Toggle safe-area guides', onclick: () => { state.safeGuides = !state.safeGuides; render(); } })
         ]),
-        el('div', { class: 'tl-lane' }, [
-          el('div', { class: 'tl-needle', id: 'tl-needle', style: `left:${(state.playFrame / Math.max(1, meta.totalFrames)) * 100}%` }),
-          ...meta.scenes.map((sc, idx) => el('button', { type: 'button', class: 'tl-clip', style: `flex:${Math.max(1, Number(sc.durationFrames) || 30)}`, 'aria-pressed': String(idx === state.selectedSceneIdx), text: sc.name || sc.id, onclick: () => {
-            state.selectedSceneIdx = idx; let start = 0; for (let k = 0; k < idx; k++) start += Number(meta.scenes[k].durationFrames) || 0;
-            state.playFrame = Number.isFinite(sc.startFrame) ? sc.startFrame : start; syncPlayUi(); render();
-          } }))
+        el('div', { class: 'tl-lane', 'aria-label': 'Scenes' }, [
+          el('div', { class: 'tl-needle', id: 'tl-needle', 'aria-hidden': 'true', style: `left:${(startPct * 100).toFixed(3)}%` }),
+          ...meta.scenes.map((sc, idx) => {
+            let start = 0; for (let k = 0; k < idx; k++) start += Number(meta.scenes[k].durationFrames) || 0;
+            const sceneStart = Number.isFinite(sc.startFrame) ? sc.startFrame : start;
+            return el('button', {
+              type: 'button', class: 'tl-clip', 'data-scene-idx': String(idx), 'data-focus-key': 'tl-clip-' + idx,
+              style: `flex:${Math.max(1, Number(sc.durationFrames) || 30)}`, 'aria-pressed': String(idx === state.selectedSceneIdx),
+              title: `${sc.name || sc.id} · ${sc.durationFrames || 0}f @ ${fmtTc(sceneStart, meta.fpsNum, meta.fpsDen)}`,
+              text: sc.name || sc.id,
+              onclick: () => {
+                state.selectedSceneIdx = idx;
+                state.playFrame = sceneStart;
+                if (state.selectedMediaRel) { stopPlayback(); state.selectedMediaRel = null; }
+                render();
+              }
+            });
+          })
         ])
       );
       const sc = meta.scenes[state.selectedSceneIdx];
       if (sc) {
-        body.appendChild(el('div', { class: 'list-card', style: 'flex-direction:column;align-items:flex-start;gap:6px' }, [
-          el('strong', { style: 'font-size:12.5px', text: sc.name || sc.id }),
-          el('span', { class: 'dim', style: 'font-size:12px', text: sc.intent || 'No intent recorded.' }),
-          el('span', { class: 'mono dim', text: `${sc.durationFrames || 0}f · ${(sc.layers || []).map(l => l.kind || l.type || 'layer').join(', ')}` })
+        body.appendChild(el('div', { class: 'list-card scene-card', id: 'scene-info-card' }, [
+          el('strong', { class: 'scene-title', 'data-scene-title': '', text: sc.name || sc.id }),
+          el('span', { class: 'dim scene-intent', 'data-scene-intent': '', text: sc.intent || 'No intent recorded.' }),
+          el('span', { class: 'mono dim', 'data-scene-meta': '', text: `${sc.durationFrames || 0}f · ${(sc.layers || []).map(l => l.kind || l.type || 'layer').join(', ')}` })
         ]));
       }
     } else if (state.drawerTab === 'files') {
@@ -895,12 +1845,15 @@
         body.appendChild(el('div', { class: 'list-card' }, [
           el('div', { style: 'min-inline-size:0;flex:1' }, [el('div', { class: 'mono', style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap', text: a.name }), el('div', { class: 'dim', style: 'font-size:11px', text: `${a.kind} · ${formatBytes(a.sizeBytes)}` })]),
           (a.kind === 'video' || a.kind === 'image')
-            ? el('button', { type: 'button', class: 'btn small', text: 'Preview', onclick: () => { state.selectedMediaRel = a.relPath; state.drawerTab = 'preview'; syncChrome(); render(); } })
+            ? el('button', { type: 'button', class: 'btn small', 'data-focus-key': 'preview-source-' + a.relPath, text: 'Preview', onclick: () => { state.selectedMediaRel = a.relPath; state.playFrame = 0; setDrawerTab('preview'); } })
             : el('a', { href: a.url, target: '_blank', rel: 'noreferrer', class: 'mono', style: 'font-size:11px', text: 'Open' })
         ]));
       }
     } else if (state.drawerTab === 'qa') {
-      body.appendChild(el('button', { type: 'button', class: 'btn btn-primary small', text: 'Run QA check', onclick: async () => { try { state.activeQa = await api('POST', '/api/qa', { project: proj }); render(); } catch (e) { toast(e.message, 'err'); } } }));
+      body.appendChild(el('button', {
+        type: 'button', class: 'btn btn-primary small', 'data-focus-key': 'qa-run', text: 'Run QA check',
+        onclick: e => withBusy(e.currentTarget, async () => { state.activeQa = await api('POST', '/api/qa', { project: proj }); render(); })
+      }));
       if (state.activeQa) {
         const defs = state.activeQa.qa?.defects || [];
         body.appendChild(el('span', { class: 'tag ' + (state.activeQa.validation?.valid ? 'ok' : 'err'), text: `${state.activeQa.validation?.valid ? 'IR Valid' : 'IR Invalid'} · ${defs.length} defects` }));
@@ -913,28 +1866,41 @@
   function renderProjects() {
     const q = state.projectQuery.trim().toLowerCase();
     const list = (state.overview?.projects || []).filter(p => !q || (p.name || p.id).toLowerCase().includes(q) || p.id.toLowerCase().includes(q));
-    const search = el('input', { type: 'search', value: state.projectQuery, placeholder: 'Search projects…', style: 'width:220px;height:32px' });
-    search.addEventListener('input', () => { state.projectQuery = search.value; renderProjects(); const x = document.querySelector('.page-head input[type="search"]'); if (x) { x.focus(); x.setSelectionRange(state.projectQuery.length, state.projectQuery.length); } });
+    const openProject = id => runAction(async () => {
+      await selectProject(id, false);
+      state.view = 'studio'; state.drawerTab = 'preview'; syncChrome(); render();
+    })();
+    const search = el('input', {
+      id: 'proj-search', type: 'search', value: state.projectQuery, placeholder: 'Search projects…',
+      class: 'page-search', autocomplete: 'off', 'aria-label': 'Search projects',
+      oninput: e => { state.projectQuery = e.currentTarget.value; render(); }
+    });
     const wrap = el('div', { class: 'page-wrap' }, [
       el('div', { class: 'page-head' }, [
         el('div', {}, [el('h1', { class: 'page-title', text: 'Projects' }), el('p', { class: 'page-sub', text: `${(state.overview?.projects || []).length} local productions` })]),
         el('div', { class: 'toolbar-row' }, [
           search,
-          el('button', { type: 'button', class: 'icon-btn', title: 'Grid view', onclick: () => { state.projectLayout = 'grid'; renderProjects(); } }, svg(I.grid, 14)),
-          el('button', { type: 'button', class: 'icon-btn', title: 'List view', onclick: () => { state.projectLayout = 'table'; renderProjects(); } }, svg(I.list, 14)),
+          el('button', { type: 'button', class: 'icon-btn', title: 'Grid view', 'aria-label': 'Grid view', 'aria-pressed': String(state.projectLayout === 'grid'), 'data-focus-key': 'proj-grid', onclick: () => { state.projectLayout = 'grid'; render(); } }, svg(I.grid, 14)),
+          el('button', { type: 'button', class: 'icon-btn', title: 'List view', 'aria-label': 'List view', 'aria-pressed': String(state.projectLayout === 'table'), 'data-focus-key': 'proj-list', onclick: () => { state.projectLayout = 'table'; render(); } }, svg(I.list, 14)),
           el('button', { type: 'button', class: 'btn btn-primary', onclick: () => npDialog.showModal() }, [svg(I.plus, 13), 'New project'])
         ])
       ])
     ]);
-    if (!list.length) wrap.appendChild(el('div', { class: 'empty-state', text: 'No matching projects.' }));
+    if (!list.length) wrap.appendChild(el('div', { class: 'empty-state', text: state.projectQuery.trim() ? 'No matching projects.' : 'No projects yet. Create one to get started.' }));
     else if (state.projectLayout === 'grid') {
       wrap.appendChild(el('div', { class: 'proj-grid' }, list.map(p => {
-        const bg = p.brandColors?.background || '#141418', fg = p.brandColors?.text || '#f4f4f5', acc = p.brandColors?.accent || p.brandColors?.primary || '#38bdf8';
+        const bg = safeHex(p.brandColors?.background, '#141418');
+        const fg = safeHex(p.brandColors?.text, '#f4f4f5');
+        const acc = safeHex(p.brandColors?.accent || p.brandColors?.primary, '#38bdf8');
         return el('article', { class: 'proj-card' }, [
-          el('div', { class: 'proj-thumb', style: `background:radial-gradient(circle at 50% 40%, ${acc}22, transparent 70%), ${bg}`, onclick: async () => { await selectProject(p.id, false); state.view = 'studio'; state.drawerTab = 'preview'; syncChrome(); render(); } }, [
+          el('button', {
+            type: 'button', class: 'proj-thumb', 'aria-label': `Open ${p.name || p.id} in preview`, title: `Open ${p.name || p.id}`,
+            style: `background:radial-gradient(circle at 50% 40%, ${withAlpha(acc, '22')}, transparent 70%), ${bg};color:${fg}`,
+            onclick: () => openProject(p.id)
+          }, [
             el('span', { class: 'proj-thumb-pill', text: `${p.width || 1920}×${p.height || 1080}` }),
-            el('div', { class: 'proj-thumb-title', style: `color:${fg}`, text: p.previewTitle || p.name || p.id }),
-            el('div', { class: 'proj-thumb-line', style: `background:${acc}` })
+            el('span', { class: 'proj-thumb-title', text: p.previewTitle || p.name || p.id }),
+            el('span', { class: 'proj-thumb-line', style: `background:${acc}` })
           ]),
           el('div', { class: 'proj-card-body' }, [
             el('div', { class: 'proj-card-title', text: p.name || p.id }),
@@ -954,7 +1920,7 @@
           el('td', { class: 'num', text: String(p.sceneCount ?? 0) }),
           el('td', { class: 'mono num', text: p.durationSeconds ? p.durationSeconds.toFixed(1) + 's' : '—' }),
           el('td', {}, el('span', { class: 'tag ' + (p.deliveryStatus === 'accepted' ? 'ok' : ''), text: p.deliveryStatus || 'draft' })),
-          el('td', { style: 'text-align:right' }, el('button', { type: 'button', class: 'btn small', text: 'Open', onclick: async () => { await selectProject(p.id, false); state.view = 'studio'; state.drawerTab = 'preview'; syncChrome(); render(); } }))
+          el('td', { style: 'text-align:right' }, el('button', { type: 'button', class: 'btn small', text: 'Open', 'aria-label': `Open ${p.name || p.id} in preview`, onclick: () => openProject(p.id) }))
         ])))
       ])));
     }
@@ -962,17 +1928,64 @@
   }
 
   function renderWorkbench() {
-    const ed = el('textarea', { class: 'ir-editor', 'aria-label': 'Canonical Video IR JSON' });
+    const ed = el('textarea', { class: 'ir-editor', 'aria-label': 'Canonical Video IR JSON', spellcheck: 'false', autocomplete: 'off' });
     ed.value = state.workbenchText || '{\n  "schemaVersion": "1.0.0"\n}';
-    ed.addEventListener('input', () => { state.workbenchText = ed.value; });
-    const run = async (ep, lbl) => { try { state.workbenchOut = await api('POST', ep, { project: JSON.parse(ed.value) }); toast(`${lbl} done.`, 'ok'); renderWorkbench(); } catch (e) { toast(e.message, 'err'); } };
+    ed.addEventListener('input', () => { state.workbenchText = ed.value; state.workbenchDirty = true; });
+    const parseIr = () => {
+      try { return JSON.parse(ed.value); } catch (e) { toast('IR JSON is not valid: ' + e.message, 'err'); return null; }
+    };
+    const run = async (ep, lbl) => {
+      const proj = parseIr(); if (!proj) return;
+      state.workbenchOut = await api('POST', ep, { project: proj });
+      toast(`${lbl} done.`, 'ok');
+      render();
+    };
+    const save = async () => {
+      if (!state.activeProjectId) { toast('Select a project first.', 'err'); return; }
+      const proj = parseIr(); if (!proj) return;
+      const payload = { project: proj };
+      if (Number.isInteger(state.activeProject?.project?.revision)) payload.expectedRevision = state.activeProject.project.revision;
+      try {
+        const saved = await api('PUT', '/api/projects/' + encodeURIComponent(state.activeProjectId), payload);
+        state.workbenchOut = { saved: true, validation: saved.validation || null };
+        state.activeProject = proj;
+        state.workbenchDirty = false;
+        state.workbenchText = JSON.stringify(proj, null, 2);
+        toast('Saved.', 'ok');
+        render();
+      } catch (e) {
+        if (/revision conflict/i.test(e.message || '')) {
+          state.lastError = null;
+          state.workbenchDirty = true;
+          toast('This project changed elsewhere. Copy your edits, then reload the project before saving.', 'err');
+          render();
+          return;
+        }
+        throw e;
+      }
+    };
+    const runBtn = (label, ep, lbl) => el('button', {
+      type: 'button', class: 'btn small btn-ghost', 'data-focus-key': 'wb-' + ep, text: label,
+      onclick: e => withBusy(e.currentTarget, () => run(ep, lbl))
+    });
+    const outValid = state.workbenchOut?.valid ?? state.workbenchOut?.validation?.valid;
     root.replaceChildren(el('div', { class: 'ir-layout' }, [
       el('div', { class: 'ir-pane' }, [
-        el('div', { class: 'ir-bar' }, [el('span', { class: 'mono', text: state.activeProjectId ? `${state.activeProjectId}/project.json` : 'Unlinked IR' }), el('button', { type: 'button', class: 'btn small btn-primary', text: 'Save', onclick: async () => { if (!state.activeProjectId) return toast('Select a project first.', 'err'); try { const proj = JSON.parse(ed.value); state.workbenchOut = await api('PUT', '/api/projects/' + encodeURIComponent(state.activeProjectId), { project: proj }); state.activeProject = proj; toast('Saved.', 'ok'); renderWorkbench(); } catch (e) { toast(e.message, 'err'); } } })]),
+        el('div', { class: 'ir-bar' }, [
+          el('span', { class: 'mono', text: (state.activeProjectId ? `${state.activeProjectId}/project.json` : 'Unlinked IR') + (state.workbenchDirty ? ' • unsaved' : '') }),
+          el('button', { type: 'button', class: 'btn small btn-primary', 'data-focus-key': 'wb-save', text: 'Save', onclick: e => withBusy(e.currentTarget, save) })
+        ]),
         ed
       ]),
       el('div', { class: 'ir-pane' }, [
-        el('div', { class: 'ir-bar' }, [el('div', { class: 'toolbar-row' }, [el('button', { type: 'button', class: 'btn small btn-ghost', text: 'Validate', onclick: () => run('/api/validate', 'Validation') }), el('button', { type: 'button', class: 'btn small btn-ghost', text: 'Route', onclick: () => run('/api/route', 'Routing') }), el('button', { type: 'button', class: 'btn small btn-ghost', text: 'QA', onclick: () => run('/api/qa', 'QA') })]), state.workbenchOut?.valid ? el('span', { class: 'tag ok', text: 'Valid' }) : null]),
+        el('div', { class: 'ir-bar' }, [
+          el('div', { class: 'toolbar-row' }, [
+            runBtn('Validate', '/api/validate', 'Validation'),
+            runBtn('Route', '/api/route', 'Routing'),
+            runBtn('QA', '/api/qa', 'QA')
+          ]),
+          outValid ? el('span', { class: 'tag ok', text: 'Valid' }) : null
+        ]),
         el('pre', { class: 'ir-out', text: state.workbenchOut ? JSON.stringify(state.workbenchOut, null, 2) : 'Run Validate, Route, or QA.' })
       ])
     ]));
@@ -980,12 +1993,23 @@
 
   function renderSettings() {
     const slots = state.providers?.slots || [];
+    const navItem = (id, key, children) => el('button', {
+      type: 'button', class: 'settings-item', 'data-focus-key': 'settings-tab-' + key,
+      'aria-current': String(state.settingsTab === id),
+      onclick: () => { state.settingsTab = id; render(); }
+    }, children);
     const nav = el('nav', { class: 'settings-nav', 'aria-label': 'Settings' }, [
-      el('div', {}, [el('div', { class: 'settings-lbl', text: 'Providers & APIs' }), ...slots.map(s => el('button', { type: 'button', class: 'settings-item', 'aria-current': String(state.settingsTab === s.id), onclick: () => { state.settingsTab = s.id; renderSettings(); } }, [el('span', { text: s.label.replace(' / Stock', '').replace(', Chat & Agent Harness', ' & Chat') }), el('span', { class: 'dot ' + ((s.hasApiKey || s.hasAuthToken) ? 'ok' : 'idle') })]))]),
+      el('div', {}, [
+        el('div', { class: 'settings-lbl', text: 'Providers & APIs' }),
+        ...slots.map(s => navItem(s.id, s.id, [
+          el('span', { text: s.label.replace(' / Stock', '').replace(', Chat & Agent Harness', ' & Chat') }),
+          el('span', { class: 'dot ' + ((s.hasApiKey || s.hasAuthToken) ? 'ok' : 'idle'), 'aria-hidden': 'true' })
+        ]))
+      ]),
       el('div', {}, [
         el('div', { class: 'settings-lbl', text: 'System' }),
-        el('button', { type: 'button', class: 'settings-item', 'aria-current': String(state.settingsTab === 'models'), onclick: () => { state.settingsTab = 'models'; renderSettings(); } }, [el('span', { text: 'Audio & Music Models' }), el('span', { class: 'dim mono', text: String((state.models?.models || []).length) })]),
-        el('button', { type: 'button', class: 'settings-item', 'aria-current': String(state.settingsTab === 'engines'), onclick: () => { state.settingsTab = 'engines'; renderSettings(); } }, [el('span', { text: 'Engines & Diagnostics' }), el('span', { class: 'dot ' + (state.doctor?.missing?.length ? '' : 'ok') })])
+        navItem('models', 'models', [el('span', { text: 'Audio & Music Models' }), el('span', { class: 'dim mono', text: String((state.models?.models || []).length) })]),
+        navItem('engines', 'engines', [el('span', { text: 'Engines & Diagnostics' }), el('span', { class: 'dot ' + (state.doctor?.missing?.length ? '' : 'ok'), 'aria-hidden': 'true' })])
       ])
     ]);
     const body = el('div', { class: 'settings-body' });
@@ -996,49 +2020,92 @@
   }
 
   function buildSlotPane(slot) {
-    const pSel = el('select', {}, slot.providers.map(p => el('option', { value: p, text: p, selected: p === slot.provider })));
-    const aSel = el('select', {}, ['auto', 'api-key', 'bearer', 'none'].map(m => el('option', { value: m, text: m, selected: m === slot.authMode })));
-    const base = el('input', { type: 'url', class: 'mono', value: slot.baseUrl || '', placeholder: 'https://...' });
+    const idp = 'slot-' + slot.id;
+    const pSel = el('select', { id: idp + '-provider' }, slot.providers.map(p => el('option', { value: p, text: p, selected: p === slot.provider })));
+    const aSel = el('select', { id: idp + '-auth' }, ['auto', 'api-key', 'bearer', 'none'].map(m => el('option', { value: m, text: m, selected: m === slot.authMode })));
+    const base = el('input', { id: idp + '-base', type: 'url', class: 'mono', value: slot.baseUrl || '', placeholder: 'https://...' });
     const modListId = slot.id === 'llm' ? 'llm-model-datalist' : null;
-    const mod = el('input', { type: 'text', class: 'mono', value: slot.model || '', placeholder: 'Model ID', ...(modListId ? { list: modListId } : {}) });
+    const mod = el('input', { id: idp + '-model', type: 'text', class: 'mono', value: slot.model || '', placeholder: 'Model ID', ...(modListId ? { list: modListId } : {}) });
     const modDatalist = modListId ? el('datalist', { id: modListId }, state.llmModels.map(m => el('option', { value: m.id, text: m.label || m.id }))) : null;
-    const key = el('input', { type: 'password', autocomplete: 'off', placeholder: slot.hasApiKey ? 'Stored — enter to replace' : 'API key' });
-    const tok = el('input', { type: 'password', autocomplete: 'off', placeholder: slot.hasAuthToken ? 'Stored — enter to replace' : 'Bearer token' });
+    const key = el('input', { id: idp + '-key', type: 'password', autocomplete: 'off', placeholder: slot.hasApiKey ? 'Stored — enter to replace' : 'API key' });
+    const tok = el('input', { id: idp + '-token', type: 'password', autocomplete: 'off', placeholder: slot.hasAuthToken ? 'Stored — enter to replace' : 'Bearer token' });
     const grid = el('div', { class: 'form-grid' }, [
-      el('div', { class: 'field' }, [el('label', { text: 'Provider' }), pSel]),
-      el('div', { class: 'field' }, [el('label', { text: 'Auth mode' }), aSel]),
-      el('div', { class: 'field full' }, [el('label', { text: 'Base URL' }), base]),
-      el('div', { class: 'field full' }, [el('label', {}, ['Model ID', slot.id === 'llm' ? el('button', { type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:1px 6px;border-radius:4px', text: 'Load live models', onclick: async () => {
-        try {
-          const r = await api('GET', '/api/chat/models');
-          state.llmModels = r.models || [];
-          renderSettings();
-          toast(r.models?.length ? `Loaded ${r.models.length} live models.` : (r.warning || 'No models returned.'), r.models?.length ? 'ok' : '');
-        } catch (e) { toast(e.message, 'err'); }
-      } }) : null]), mod, modDatalist]),
-      el('div', { class: 'field' }, [el('label', {}, ['API Key', el('span', { class: 'mono dim', text: slot.apiKeySecretName })]), key]),
-      el('div', { class: 'field' }, [el('label', {}, ['Bearer Token', el('span', { class: 'mono dim', text: slot.authTokenSecretName })]), tok])
+      el('div', { class: 'field' }, [el('label', { for: idp + '-provider', text: 'Provider' }), pSel]),
+      el('div', { class: 'field' }, [el('label', { for: idp + '-auth', text: 'Auth mode' }), aSel]),
+      el('div', { class: 'field full' }, [el('label', { for: idp + '-base', text: 'Base URL' }), base]),
+      el('div', { class: 'field full' }, [
+        el('div', { class: 'field-head' }, [
+          el('label', { for: idp + '-model', text: 'Model ID' }),
+          slot.id === 'llm' ? el('button', {
+            type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:1px 6px;border-radius:4px', text: 'Load live models',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const r = await api('GET', '/api/chat/models');
+              state.llmModels = r.models || [];
+              render();
+              toast(r.models?.length ? `Loaded ${r.models.length} live models.` : (r.warning || 'No models returned.'), r.models?.length ? 'ok' : '');
+            })
+          }) : null
+        ]),
+        mod, modDatalist
+      ]),
+      el('div', { class: 'field' }, [el('label', { for: idp + '-key' }, ['API Key ', el('span', { class: 'mono dim', text: slot.apiKeySecretName })]), key]),
+      el('div', { class: 'field' }, [el('label', { for: idp + '-token' }, ['Bearer Token ', el('span', { class: 'mono dim', text: slot.authTokenSecretName })]), tok])
     ]);
     let trSel, mcpUrl, mcpTool, voiceIn, optIn;
     if (slot.supportsTransport) {
-      trSel = el('select', {}, ['api', 'mcp'].map(t => el('option', { value: t, text: t, selected: t === slot.transport })));
-      mcpUrl = el('input', { type: 'url', class: 'mono', value: slot.mcpUrl || '', placeholder: 'https://mcp.example.com/mcp' });
-      mcpTool = el('input', { type: 'text', class: 'mono', value: slot.mcpTool || 'text_to_speech' });
-      grid.append(el('div', { class: 'field' }, [el('label', { text: 'Transport' }), trSel]), el('div', { class: 'field' }, [el('label', { text: 'MCP Tool' }), mcpTool]), el('div', { class: 'field full' }, [el('label', { text: 'MCP URL' }), mcpUrl]));
+      trSel = el('select', { id: idp + '-transport' }, ['api', 'mcp'].map(t => el('option', { value: t, text: t, selected: t === slot.transport })));
+      mcpUrl = el('input', { id: idp + '-mcp-url', type: 'url', class: 'mono', value: slot.mcpUrl || '', placeholder: 'https://mcp.example.com/mcp' });
+      mcpTool = el('input', { id: idp + '-mcp-tool', type: 'text', class: 'mono', value: slot.mcpTool || 'text_to_speech' });
+      grid.append(
+        el('div', { class: 'field' }, [el('label', { for: idp + '-transport', text: 'Transport' }), trSel]),
+        el('div', { class: 'field' }, [el('label', { for: idp + '-mcp-tool', text: 'MCP Tool' }), mcpTool]),
+        el('div', { class: 'field full' }, [el('label', { for: idp + '-mcp-url', text: 'MCP URL' }), mcpUrl])
+      );
     }
-    if (slot.supportsVoice) { voiceIn = el('input', { type: 'text', class: 'mono', value: slot.voiceId || '', placeholder: 'Voice ID (optional)' }); grid.appendChild(el('div', { class: 'field full' }, [el('label', { text: 'Voice ID' }), voiceIn])); }
-    if (slot.supportsOptIn) optIn = el('input', { type: 'checkbox', checked: Boolean(slot.enabled) });
+    if (slot.supportsVoice) {
+      voiceIn = el('input', { id: idp + '-voice', type: 'text', class: 'mono', value: slot.voiceId || '', placeholder: 'Voice ID (optional)' });
+      grid.appendChild(el('div', { class: 'field full' }, [el('label', { for: idp + '-voice', text: 'Voice ID' }), voiceIn]));
+    }
+    if (slot.supportsOptIn) optIn = el('input', { id: idp + '-enabled', type: 'checkbox', checked: Boolean(slot.enabled) });
     const hasVault = (slot.apiKeySource && slot.apiKeySource !== 'env') || (slot.authTokenSource && slot.authTokenSource !== 'env');
     return el('div', { class: 'settings-card' }, [
-      el('div', { class: 'settings-head' }, [el('div', {}, [el('h1', { text: slot.label }), el('p', { text: slot.description })]), el('div', { class: 'toolbar-row' }, [el('span', { class: 'tag ' + (slot.hasApiKey ? 'ok' : ''), text: 'Key: ' + (slot.hasApiKey ? slot.apiKeySource : 'unset') }), el('span', { class: 'tag ' + (slot.hasAuthToken ? 'ok' : ''), text: 'Bearer: ' + (slot.hasAuthToken ? slot.authTokenSource : 'unset') })])]),
+      el('div', { class: 'settings-head' }, [
+        el('div', {}, [el('h1', { text: slot.label }), el('p', { text: slot.description })]),
+        el('div', { class: 'toolbar-row' }, [
+          el('span', { class: 'tag ' + (slot.hasApiKey ? 'ok' : ''), text: 'Key: ' + (slot.hasApiKey ? slot.apiKeySource : 'unset') }),
+          el('span', { class: 'tag ' + (slot.hasAuthToken ? 'ok' : ''), text: 'Bearer: ' + (slot.hasAuthToken ? slot.authTokenSource : 'unset') })
+        ])
+      ]),
       grid,
       el('div', { class: 'settings-foot' }, [
-        slot.supportsOptIn ? el('label', { style: 'display:inline-flex;align-items:center;gap:8px;cursor:pointer' }, [optIn, 'Enable external calls']) : el('span', { class: 'dim mono', text: 'Vault: ' + (state.providers?.secretBackend || 'local') }),
+        slot.supportsOptIn
+          ? el('label', { for: idp + '-enabled', style: 'display:inline-flex;align-items:center;gap:8px;cursor:pointer' }, [optIn, 'Enable external calls'])
+          : el('span', { class: 'dim mono', text: 'Vault: ' + (state.providers?.secretBackend || 'local') }),
         el('div', { class: 'toolbar-row' }, [
-          el('button', { type: 'button', class: 'btn', text: 'Test', onclick: async () => { try { const r = await api('POST', '/api/providers/' + encodeURIComponent(slot.id) + '/test', {}); toast(`OK${r.modelCount !== undefined ? ` (${r.modelCount} models)` : ''}.`, 'ok'); } catch (e) { toast(e.message, 'err'); } } }),
-          el('button', { type: 'button', class: 'btn btn-danger', text: 'Clear secrets', disabled: !hasVault, onclick: async () => { state.providers = await api('DELETE', '/api/providers/' + encodeURIComponent(slot.id) + '/secret?kind=all'); renderSettings(); toast('Secrets cleared.', 'ok'); } }),
-          el('button', { type: 'button', class: 'btn btn-primary', text: 'Save', onclick: async () => {
-            try {
+          el('button', {
+            type: 'button', class: 'btn', text: 'Test', 'data-focus-key': 'slot-test',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const r = await api('POST', '/api/providers/' + encodeURIComponent(slot.id) + '/test', {});
+              toast(`OK${r.modelCount !== undefined ? ` (${r.modelCount} models)` : ''}.`, 'ok');
+            })
+          }),
+          el('button', {
+            type: 'button', class: 'btn btn-danger', text: 'Clear secrets', 'data-focus-key': 'slot-clear', disabled: !hasVault,
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const ok = await confirmAction({
+                title: 'Clear stored secrets?',
+                message: `This removes the saved API key and bearer token for ${slot.label}. Configured URLs and model settings are kept.`,
+                confirmLabel: 'Clear secrets'
+              });
+              if (!ok) return;
+              state.providers = await api('DELETE', '/api/providers/' + encodeURIComponent(slot.id) + '/secret?kind=all');
+              render();
+              toast('Secrets cleared.', 'ok');
+            })
+          }),
+          el('button', {
+            type: 'button', class: 'btn btn-primary', text: 'Save', 'data-focus-key': 'slot-save',
+            onclick: e => withBusy(e.currentTarget, async () => {
               const patch = { provider: pSel.value, authMode: aSel.value, baseUrl: base.value.trim(), model: mod.value.trim() };
               if (slot.supportsOptIn) patch.enabled = optIn.checked;
               if (slot.supportsTransport) { patch.transport = trSel.value; patch.mcpUrl = mcpUrl.value.trim(); patch.mcpTool = mcpTool.value.trim(); }
@@ -1047,9 +2114,10 @@
               if (tok.value.trim()) patch.authToken = tok.value.trim();
               state.providers = await api('PUT', '/api/providers', { slots: { [slot.id]: patch } });
               if (slot.id === 'llm') api('GET', '/api/chat/models').then(r => { state.llmModels = r.models || []; }).catch(() => {});
-              renderSettings(); toast('Saved.', 'ok');
-            } catch (e) { toast(e.message, 'err'); }
-          } })
+              render();
+              toast('Saved.', 'ok');
+            })
+          })
         ])
       ])
     ]);
@@ -1058,33 +2126,70 @@
   function buildModelsPane() {
     const models = state.models?.models || [];
     const vis = state.modelCategory === 'all' ? models : models.filter(m => m.category === state.modelCategory);
-    const idIn = el('input', { type: 'text', class: 'mono', placeholder: 'my-music-model' });
-    const nameIn = el('input', { type: 'text', placeholder: 'Display name' });
-    const catIn = el('select', {}, ['music', 'sfx', 'voice'].map(c => el('option', { value: c, text: c })));
-    const urlIn = el('input', { type: 'url', class: 'mono', placeholder: 'https://.../model.safetensors' });
-    const licIn = el('input', { type: 'text', placeholder: 'Apache-2.0' });
+    const idIn = el('input', { id: 'model-reg-id', type: 'text', class: 'mono', placeholder: 'my-music-model' });
+    const nameIn = el('input', { id: 'model-reg-name', type: 'text', placeholder: 'Display name' });
+    const catIn = el('select', { id: 'model-reg-category' }, ['music', 'sfx', 'voice'].map(c => el('option', { value: c, text: c })));
+    const urlIn = el('input', { id: 'model-reg-url', type: 'url', class: 'mono', placeholder: 'https://.../model.safetensors' });
+    const licIn = el('input', { id: 'model-reg-license', type: 'text', placeholder: 'Apache-2.0' });
     return el('div', { class: 'settings-card' }, [
       el('div', { class: 'settings-head' }, [
         el('div', {}, [el('h1', { text: 'Audio & Music Models' }), el('p', { text: 'Opt-in only — Kokoro and large music models are not installed by default.' })]),
-        el('div', { class: 'toolbar-row' }, [['all', 'All'], ['music', 'Music'], ['sfx', 'SFX'], ['voice', 'Voice']].map(([id, lbl]) => el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.modelCategory === id), text: lbl, onclick: () => { state.modelCategory = id; renderSettings(); } })))
+        el('div', { class: 'toolbar-row', role: 'group', 'aria-label': 'Filter models by category' }, [['all', 'All'], ['music', 'Music'], ['sfx', 'SFX'], ['voice', 'Voice']].map(([id, lbl]) => el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.modelCategory === id), 'data-focus-key': 'model-cat-' + id, text: lbl, onclick: () => { state.modelCategory = id; render(); } })))
       ]),
       el('div', { class: 'model-list' }, vis.map(m => {
-        const directIn = m.downloadKind === 'external-repo' ? el('input', { type: 'url', class: 'mono', placeholder: 'Direct HTTPS file URL (optional)' }) : null;
+        const directIn = m.downloadKind === 'external-repo' ? el('input', { type: 'url', class: 'mono', placeholder: 'Direct HTTPS file URL (optional)', 'aria-label': `Direct download URL for ${m.name}` }) : null;
         return el('div', { class: 'model-row' }, [
-          el('div', { class: 'model-top' }, [el('div', {}, [el('div', { style: 'font-weight:600', text: m.name }), el('div', { class: 'muted', style: 'font-size:12px', text: m.usage })]), el('div', { class: 'toolbar-row' }, [el('span', { class: 'tag', text: m.sizeLabel }), el('span', { class: 'tag ' + (m.installed ? 'ok' : ''), text: m.installed ? 'Installed' : 'Not installed' })])]),
+          el('div', { class: 'model-top' }, [
+            el('div', {}, [el('div', { style: 'font-weight:600', text: m.name }), el('div', { class: 'muted', style: 'font-size:12px', text: m.usage })]),
+            el('div', { class: 'toolbar-row' }, [el('span', { class: 'tag', text: m.sizeLabel }), el('span', { class: 'tag ' + (m.installed ? 'ok' : ''), text: m.installed ? 'Installed' : 'Not installed' })])
+          ]),
           el('div', { class: 'dim', style: 'font-size:11.5px', text: `${m.vramHint} · ${m.license}` }),
           m.downloadKind !== 'builtin' ? el('div', { class: 'model-ops' }, [
             directIn || el('span', { class: 'dim mono', style: 'flex:1', text: m.downloadKind === 'filmcraft-tts' ? 'Optional FilmCraft package' : 'Opt-in download' }),
-            (m.installed || !m.builtin) ? el('button', { type: 'button', class: 'btn small btn-danger', text: m.installed ? 'Remove' : 'Delete', onclick: async () => { state.models = await api('DELETE', '/api/models/' + encodeURIComponent(m.id) + (!m.builtin ? '?entry=true' : '')); renderSettings(); toast('Removed.', 'ok'); } }) : null,
-            !m.installed ? el('button', { type: 'button', class: 'btn small btn-primary', text: 'Download', onclick: async () => { try { await api('POST', '/api/models/' + encodeURIComponent(m.id) + '/download', directIn?.value.trim() ? { downloadUrl: directIn.value.trim() } : {}); state.models = await api('GET', '/api/models'); renderSettings(); toast('Downloaded.', 'ok'); } catch (e) { toast(e.message, 'err'); } } }) : null
+            (m.installed || !m.builtin) ? el('button', {
+              type: 'button', class: 'btn small btn-danger', 'data-focus-key': 'model-del-' + m.id, text: m.installed ? 'Remove' : 'Delete',
+              onclick: e => withBusy(e.currentTarget, async () => {
+                const ok = await confirmAction({
+                  title: m.installed ? `Remove ${m.name}?` : `Delete ${m.name}?`,
+                  message: m.installed ? `Deletes the downloaded model files for ${m.name}. You can download them again later.` : 'Removes this custom model entry and any downloaded files.',
+                  confirmLabel: m.installed ? 'Remove' : 'Delete'
+                });
+                if (!ok) return;
+                state.models = await api('DELETE', '/api/models/' + encodeURIComponent(m.id) + (!m.builtin ? '?entry=true' : ''));
+                render();
+                toast(m.installed ? 'Removed.' : 'Deleted.', 'ok');
+              })
+            }) : null,
+            !m.installed ? el('button', {
+              type: 'button', class: 'btn small btn-primary', 'data-focus-key': 'model-download-' + m.id, text: 'Download',
+              onclick: e => withBusy(e.currentTarget, async () => {
+                await api('POST', '/api/models/' + encodeURIComponent(m.id) + '/download', directIn?.value.trim() ? { downloadUrl: directIn.value.trim() } : {});
+                state.models = await api('GET', '/api/models');
+                render();
+                toast('Downloaded.', 'ok');
+              })
+            }) : null
           ]) : null
         ]);
       })),
       el('details', { class: 'trace-row', style: 'margin-top:16px' }, [
         el('summary', { style: 'color:var(--text-2);font-weight:500', text: '+ Register custom model download URL' }),
         el('div', { class: 'trace-body', style: 'font-family:var(--font-ui);white-space:normal' }, [
-          el('div', { class: 'form-grid' }, [el('div', { class: 'field' }, [el('label', { text: 'ID' }), idIn]), el('div', { class: 'field' }, [el('label', { text: 'Name' }), nameIn]), el('div', { class: 'field' }, [el('label', { text: 'Category' }), catIn]), el('div', { class: 'field' }, [el('label', { text: 'License' }), licIn]), el('div', { class: 'field full' }, [el('label', { text: 'Direct HTTPS URL' }), urlIn])]),
-          el('div', { style: 'display:flex;justify-content:flex-end;margin-top:12px' }, el('button', { type: 'button', class: 'btn btn-primary small', text: 'Add model', onclick: async () => { try { state.models = await api('POST', '/api/models', { id: idIn.value.trim(), name: nameIn.value.trim(), category: catIn.value, downloadUrl: urlIn.value.trim(), license: licIn.value.trim() }); renderSettings(); toast('Added.', 'ok'); } catch (e) { toast(e.message, 'err'); } } }))
+          el('div', { class: 'form-grid' }, [
+            el('div', { class: 'field' }, [el('label', { for: 'model-reg-id', text: 'ID' }), idIn]),
+            el('div', { class: 'field' }, [el('label', { for: 'model-reg-name', text: 'Name' }), nameIn]),
+            el('div', { class: 'field' }, [el('label', { for: 'model-reg-category', text: 'Category' }), catIn]),
+            el('div', { class: 'field' }, [el('label', { for: 'model-reg-license', text: 'License' }), licIn]),
+            el('div', { class: 'field full' }, [el('label', { for: 'model-reg-url', text: 'Direct HTTPS URL' }), urlIn])
+          ]),
+          el('div', { style: 'display:flex;justify-content:flex-end;margin-top:12px' }, el('button', {
+            type: 'button', class: 'btn btn-primary small', text: 'Add model', 'data-focus-key': 'model-reg-add',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              state.models = await api('POST', '/api/models', { id: idIn.value.trim(), name: nameIn.value.trim(), category: catIn.value, downloadUrl: urlIn.value.trim(), license: licIn.value.trim() });
+              render();
+              toast('Added.', 'ok');
+            })
+          }))
         ])
       ])
     ]);
@@ -1100,81 +2205,202 @@
       if (d.craft?.filmcraft) rows.push({ name: 'FilmCraft CLI', ok: Boolean(d.craft.filmcraft.installed), ver: d.craft.filmcraft.version || '—' });
     }
     return el('div', { class: 'settings-card' }, [
-      el('div', { class: 'settings-head' }, [el('div', {}, [el('h1', { text: 'Engines & Diagnostics' }), el('p', { text: 'Craft-only local toolchain status.' })]), el('button', { type: 'button', class: 'btn', text: 'Re-run check', onclick: async () => { state.doctor = await api('GET', '/api/doctor'); syncChrome(); renderSettings(); toast('Updated.', 'ok'); } })]),
+      el('div', { class: 'settings-head' }, [
+        el('div', {}, [el('h1', { text: 'Engines & Diagnostics' }), el('p', { text: 'Craft-only local toolchain status.' })]),
+        el('button', {
+          type: 'button', class: 'btn', text: 'Re-run check', 'data-focus-key': 'doctor-rerun',
+          onclick: e => withBusy(e.currentTarget, async () => {
+            state.doctor = await api('GET', '/api/doctor');
+            syncChrome(); render();
+            toast('Updated.', 'ok');
+          })
+        })
+      ]),
       d ? el('div', { class: 'table-wrap' }, el('table', {}, [el('thead', {}, el('tr', {}, ['Component', 'Status', 'Version'].map(h => el('th', { text: h })))), el('tbody', {}, rows.map(r => el('tr', {}, [el('td', { style: 'font-weight:500', text: r.name }), el('td', {}, el('span', { class: 'tag ' + (r.ok ? 'ok' : 'err'), text: r.ok ? 'Ready' : 'Missing' })), el('td', { class: 'mono dim', text: r.ver })])))])) : el('div', { class: 'empty-state', text: 'Probing engines…' })
     ]);
   }
 
-  function openPalette() {
-    if (!state.token) return; cmdSearch.value = ''; renderCmds('');
-    if (!cmdDialog.open) cmdDialog.showModal(); cmdSearch.focus();
+  function applyCmdSelection() {
+    const buttons = cmdList.querySelectorAll('button[role="option"]');
+    let active = null;
+    for (let i = 0; i < buttons.length; i++) {
+      const on = i === state.cmdIndex;
+      buttons[i].setAttribute('aria-selected', String(on));
+      buttons[i].classList.toggle('selected', on);
+      if (on) active = buttons[i];
+    }
+    if (active) {
+      cmdSearch.setAttribute('aria-activedescendant', active.id);
+      active.scrollIntoView({ block: 'nearest' });
+    } else {
+      cmdSearch.removeAttribute('aria-activedescendant');
+    }
   }
-  function renderCmds(q) {
+  function runCmdItem(item) {
+    if (!item) return;
+    if (cmdDialog.open) cmdDialog.close();
+    runAction(() => item.run())();
+  }
+  function openPalette() {
+    if (!state.token) return;
+    cmdSearch.value = '';
+    renderCmds('', true);
+    if (!cmdDialog.open) cmdDialog.showModal();
+    cmdSearch.focus();
+  }
+  function renderCmds(q, resetIndex = false) {
     const n = q.trim().toLowerCase();
     const items = [
       { label: 'New thread', hint: 'Ctrl+N', run: () => createNewThread() },
       { label: 'New project', hint: 'Project', run: () => npDialog.showModal() },
-      { label: 'Toggle Preview drawer', hint: 'Ctrl+P', run: () => { state.view = 'studio'; state.drawerTab = state.drawerTab ? null : 'preview'; syncChrome(); render(); } },
+      { label: 'Toggle Preview drawer', hint: 'Ctrl+P', run: () => { state.view = 'studio'; setDrawerTab(state.drawerTab ? null : 'preview'); } },
       { label: 'Toggle light / dark theme', hint: 'Theme', run: () => { const next = document.body.dataset.theme === 'dark' ? 'light' : 'dark'; document.body.dataset.theme = next; localStorage.setItem(THEME_KEY, next); } },
       { label: 'Projects', hint: 'View', run: () => { state.view = 'projects'; syncChrome(); render(); } },
       { label: 'IR Editor', hint: 'View', run: () => { state.view = 'workbench'; syncChrome(); render(); } },
       { label: 'Settings: Providers', hint: 'Settings', run: () => { state.view = 'settings'; state.settingsTab = 'llm'; syncChrome(); render(); } },
       { label: 'Settings: Audio Models', hint: 'Settings', run: () => { state.view = 'settings'; state.settingsTab = 'models'; syncChrome(); render(); } },
       { label: 'Settings: Engines', hint: '/doctor', run: () => { state.view = 'settings'; state.settingsTab = 'engines'; syncChrome(); render(); } },
-      ...(state.overview?.projects || []).map(p => ({ label: `Open ${p.name || p.id}`, hint: p.id, run: async () => { await selectProject(p.id, false); state.view = 'studio'; syncChrome(); render(); } }))
+      ...(state.overview?.projects || []).map(p => ({ label: `Open ${p.name || p.id}`, hint: p.id, run: async () => { await switchProjectContext(p.id); state.view = 'studio'; syncChrome(); render(); } }))
     ].filter(x => !n || x.label.toLowerCase().includes(n) || x.hint.toLowerCase().includes(n));
-    cmdList.replaceChildren(...items.map(x => el('li', {}, el('button', { type: 'button', onclick: () => { cmdDialog.close(); x.run(); } }, [el('span', { text: x.label }), el('span', { class: 'mono dim', text: x.hint })]))));
+    state.cmdItems = items;
+    state.cmdIndex = resetIndex ? 0 : Math.max(0, Math.min(state.cmdIndex, items.length - 1));
+    cmdList.replaceChildren(...items.map((x, i) => el('li', { role: 'presentation' }, el('button', {
+      type: 'button', role: 'option', id: 'cmd-opt-' + i, 'aria-selected': 'false', tabindex: '-1',
+      onmousemove: () => { if (state.cmdIndex !== i) { state.cmdIndex = i; applyCmdSelection(); } },
+      onclick: () => runCmdItem(x)
+    }, [el('span', { text: x.label }), el('span', { class: 'mono dim', text: x.hint })]))));
+    applyCmdSelection();
   }
-  cmdSearch.addEventListener('input', () => renderCmds(cmdSearch.value));
-  cmdSearch.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); if (e.isComposing || e.keyCode === 229) return; cmdList.querySelector('button')?.click(); } });
+  cmdSearch.addEventListener('input', () => renderCmds(cmdSearch.value, true));
+  cmdSearch.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
+    const count = state.cmdItems.length;
+    if (e.key === 'ArrowDown' && count) { e.preventDefault(); state.cmdIndex = (state.cmdIndex + 1) % count; applyCmdSelection(); }
+    else if (e.key === 'ArrowUp' && count) { e.preventDefault(); state.cmdIndex = (state.cmdIndex - 1 + count) % count; applyCmdSelection(); }
+    else if (e.key === 'Enter') { e.preventDefault(); runCmdItem(state.cmdItems[state.cmdIndex]); }
+  });
+  cmdDialog.addEventListener('close', () => { cmdSearch.removeAttribute('aria-activedescendant'); state.cmdIndex = 0; });
 
   // Global wiring
-  document.getElementById('sb-collapse-btn').addEventListener('click', () => { state.sidebarOpen = false; syncChrome(); });
-  document.getElementById('sb-open-btn').addEventListener('click', () => { state.sidebarOpen = true; syncChrome(); });
+  const sidebarEl = document.getElementById('sidebar');
+  const sbResizer = document.getElementById('sb-resizer');
+  const sbScrim = document.getElementById('sb-scrim');
+  const mobileQuery = window.matchMedia('(max-width: 900px)');
+  function syncMobileChrome() {
+    const mobile = mobileQuery.matches;
+    if (sidebarEl) sidebarEl.inert = !state.sidebarOpen;
+    if (sbScrim) sbScrim.hidden = !(mobile && state.sidebarOpen);
+    shell.classList.toggle('sb-mobile', mobile);
+  }
+  document.getElementById('sb-collapse-btn').addEventListener('click', () => { state.sidebarOpen = false; syncChrome(); sbOpenBtn.focus(); });
+  document.getElementById('sb-open-btn').addEventListener('click', () => { state.sidebarOpen = true; syncChrome(); document.getElementById('sb-collapse-btn')?.focus(); });
+  if (sbScrim) sbScrim.addEventListener('click', () => { state.sidebarOpen = false; syncChrome(); });
+  if (sbResizer && sidebarEl) {
+    const MIN_SB = 200, MAX_SB = 420;
+    const setSidebarWidth = (width, persist = false) => {
+      state.sidebarW = clampNumber(width, MIN_SB, MAX_SB, state.sidebarW);
+      applyLayoutVars();
+      sbResizer.setAttribute('aria-valuenow', String(Math.round(state.sidebarW)));
+      if (persist) persistWidth(SIDEBAR_W_KEY, state.sidebarW);
+    };
+    sbResizer.addEventListener('pointerdown', e => {
+      if (e.button !== undefined && e.button !== 0) return;
+      e.preventDefault(); sbResizer.classList.add('dragging');
+      try { sbResizer.setPointerCapture(e.pointerId); } catch {}
+      const startX = e.clientX, startW = state.sidebarW;
+      const move = ev => setSidebarWidth(startW + (ev.clientX - startX));
+      const up = () => {
+        sbResizer.classList.remove('dragging');
+        sbResizer.removeEventListener('pointermove', move);
+        sbResizer.removeEventListener('pointerup', up);
+        sbResizer.removeEventListener('pointercancel', up);
+        persistWidth(SIDEBAR_W_KEY, state.sidebarW);
+      };
+      sbResizer.addEventListener('pointermove', move);
+      sbResizer.addEventListener('pointerup', up);
+      sbResizer.addEventListener('pointercancel', up);
+    });
+    sbResizer.addEventListener('keydown', e => {
+      const step = e.shiftKey ? 48 : 16;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        setSidebarWidth(state.sidebarW + (e.key === 'ArrowRight' ? step : -step), true);
+      } else if (e.key === 'Home') { e.preventDefault(); setSidebarWidth(MIN_SB, true); }
+      else if (e.key === 'End') { e.preventDefault(); setSidebarWidth(MAX_SB, true); }
+    });
+  }
+  if (typeof mobileQuery.addEventListener === 'function') {
+    mobileQuery.addEventListener('change', ev => {
+      // On phones/tablets the sidebar starts closed so the thread stays readable.
+      if (ev.matches) { state.sidebarOpen = false; }
+      syncChrome();
+    });
+    if (mobileQuery.matches) state.sidebarOpen = false;
+  } else if (mobileQuery.matches) {
+    state.sidebarOpen = false;
+  }
+
   document.getElementById('home-brand-btn').addEventListener('click', () => { state.view = 'studio'; syncChrome(); render(); });
-  document.getElementById('sb-new-thread-btn').addEventListener('click', () => createNewThread());
+  document.getElementById('sb-new-thread-btn').addEventListener('click', runAction(() => createNewThread()));
   document.getElementById('sb-search-btn').addEventListener('click', openPalette);
   document.getElementById('theme-toggle-btn').addEventListener('click', () => {
     const next = document.body.dataset.theme === 'dark' ? 'light' : 'dark';
     document.body.dataset.theme = next; localStorage.setItem(THEME_KEY, next);
   });
   for (const b of document.querySelectorAll('[data-nav]')) {
-    b.addEventListener('click', () => { state.view = b.dataset.nav; syncChrome(); render(); });
+    b.addEventListener('click', () => {
+      state.view = b.dataset.nav;
+      if (state.view !== 'studio') stopPlayback();
+      if (mobileQuery.matches) state.sidebarOpen = false;
+      syncChrome(); render();
+    });
   }
   for (const p of drawerPills.querySelectorAll('[data-drawer]')) {
-    p.addEventListener('click', () => { state.drawerTab = state.drawerTab === p.dataset.drawer ? null : p.dataset.drawer; syncChrome(); render(); });
+    p.addEventListener('click', () => { setDrawerTab(state.drawerTab === p.dataset.drawer ? null : p.dataset.drawer); });
   }
   authStatusBtn.addEventListener('click', () => unlockDialog.showModal());
   document.getElementById('np-cancel-btn').addEventListener('click', () => npDialog.close());
-  npForm.addEventListener('submit', async e => {
-    e.preventDefault(); const fd = new FormData(npForm);
-    try {
+  npForm.addEventListener('submit', e => {
+    e.preventDefault();
+    const submitBtn = npForm.querySelector('button[type="submit"]');
+    const runCreate = async () => {
+      const fd = new FormData(npForm);
       const created = await api('POST', '/api/projects', { id: String(fd.get('id') || '').trim(), name: String(fd.get('name') || '').trim(), templateId: String(fd.get('templateId') || 'blank') });
       npDialog.close(); npForm.reset(); state.overview = await api('GET', '/api/overview');
-      await selectProject(created.id, false); state.view = 'studio'; syncChrome(); render(); toast(`Created ${created.id}.`, 'ok');
-    } catch (err) { toast(err.message, 'err'); }
+      await selectProject(created.id, false); state.view = 'studio'; state.drawerTab = 'preview'; syncChrome(); render(); toast(`Created ${created.id}.`, 'ok');
+    };
+    withBusy(submitBtn, runCreate);
   });
   unlockForm.addEventListener('submit', e => {
     e.preventDefault(); const t = unlockInput.value.trim(); if (!t) return;
     sessionStorage.setItem(TOKEN_KEY, t); state.token = t; unlockInput.value = ''; unlockDialog.close(); bootstrap();
   });
   document.addEventListener('keydown', e => {
-    const tag = (document.activeElement?.tagName || '').toLowerCase();
-    const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); }
-    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); createNewThread(); }
-    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') { e.preventDefault(); state.sidebarOpen = !state.sidebarOpen; syncChrome(); }
-    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p' && state.view === 'studio') { e.preventDefault(); state.drawerTab = state.drawerTab ? null : 'preview'; syncChrome(); render(); }
-    else if (e.code === 'Space' && !typing && state.drawerTab === 'preview' && !cmdDialog.open && !npDialog.open) { e.preventDefault(); togglePlayback(); }
+    const active = document.activeElement;
+    const tag = (active?.tagName || '').toLowerCase();
+    const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(active?.isContentEditable);
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (mod && key === 'k') { e.preventDefault(); openPalette(); }
+    else if (mod && key === 'n') { e.preventDefault(); runAction(() => createNewThread())(); }
+    else if (mod && key === 'b') { e.preventDefault(); state.sidebarOpen = !state.sidebarOpen; syncChrome(); }
+    else if (mod && key === 'p' && state.view === 'studio' && !e.shiftKey && !e.altKey) { e.preventDefault(); setDrawerTab(state.drawerTab ? null : 'preview'); }
+    else if (e.code === 'Space' && !typing && !e.repeat && !mod && !e.altKey && state.view === 'studio' && state.drawerTab === 'preview' && !document.querySelector('dialog[open]')) {
+      const interactive = ['button', 'a', 'summary', 'input', 'textarea', 'select'].includes(tag) || active?.getAttribute?.('role') === 'button';
+      if (interactive) return;
+      e.preventDefault(); togglePlayback();
+    }
   });
   if (desktop?.onMenuAction) {
     desktop.onMenuAction(a => {
-      if (a === 'command-palette') openPalette();
-      else if (a === 'new-chat') createNewThread();
-      else if (a === 'new-project') npDialog.showModal();
-      else if (a === 'view-providers') { state.view = 'settings'; state.settingsTab = 'llm'; syncChrome(); render(); }
-      else if (a === 'view-models') { state.view = 'settings'; state.settingsTab = 'models'; syncChrome(); render(); }
-      else if (a === 'run-doctor') { state.view = 'settings'; state.settingsTab = 'engines'; syncChrome(); render(); }
+      runAction(async () => {
+        if (a === 'command-palette') openPalette();
+        else if (a === 'new-chat') await createNewThread();
+        else if (a === 'new-project') npDialog.showModal();
+        else if (a === 'view-providers') { state.view = 'settings'; state.settingsTab = 'llm'; syncChrome(); render(); }
+        else if (a === 'view-models') { state.view = 'settings'; state.settingsTab = 'models'; syncChrome(); render(); }
+        else if (a === 'run-doctor') { state.view = 'settings'; state.settingsTab = 'engines'; syncChrome(); render(); }
+      })();
     });
   }
   bootstrap();

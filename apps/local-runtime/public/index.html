@@ -58,6 +58,8 @@
         </button>
       </div>
     </aside>
+    <div id="sb-resizer" class="sb-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" aria-valuemin="200" aria-valuemax="420" aria-valuenow="256" tabindex="0"></div>
+    <div id="sb-scrim" class="sb-scrim" hidden></div>
 
     <!-- Main Right Shell (contextual header + content + collapsible drawer) -->
     <div class="main-col">
@@ -91,7 +93,8 @@
     <div class="cmd-bar">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
       <label for="cmd-search" class="visually-hidden">Search</label>
-      <input id="cmd-search" type="search" placeholder="Search threads, projects, or commands…" autocomplete="off" autofocus />
+      <input id="cmd-search" type="search" placeholder="Search threads, projects, or commands…" autocomplete="off" autofocus
+        role="combobox" aria-autocomplete="list" aria-controls="cmd-list" aria-expanded="true" />
       <form method="dialog"><button value="cancel" class="kbd-btn" aria-label="Close">Esc</button></form>
     </div>
     <ul id="cmd-list" class="cmd-list" role="listbox" aria-label="Commands"></ul>
@@ -110,7 +113,7 @@
       </div>
       <div class="field">
         <label for="np-id">Folder ID</label>
-        <input id="np-id" name="id" class="mono" placeholder="product-launch-film" pattern="[a-zA-Z0-9_-]{1,80}" required />
+        <input id="np-id" name="id" class="mono" placeholder="product-launch-film" pattern="[a-zA-Z0-9_\-]{1,80}" required />
       </div>
       <div class="field">
         <label for="np-template">Template</label>
@@ -138,6 +141,20 @@
         <button type="submit" class="btn btn-primary">Unlock</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Confirmation Dialog -->
+  <dialog id="confirm-dialog" class="dialog confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <div class="dlg-head">
+      <h1 id="confirm-title" class="dlg-title">Are you sure?</h1>
+    </div>
+    <div class="dlg-body">
+      <p id="confirm-message" class="dlg-note"></p>
+      <div class="dlg-foot">
+        <button type="button" class="btn" id="confirm-cancel-btn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="confirm-ok-btn">Confirm</button>
+      </div>
+    </div>
   </dialog>
 
   <script src="/app.js" type="module"></script>

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { access, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateProject, routeScenes, runProjectQA } from '../../../packages/core/src/index.mjs';
@@ -48,6 +48,57 @@ const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{3,79}$/;
 const activeTurnControllers = new Map();
 let cachedConfiguredSlots = null;
 const invalidateConfiguredSlots = () => { cachedConfiguredSlots = null; };
+
+const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const BRAND_COLOR_KEYS = ['background', 'surface', 'accent', 'ink', 'muted', 'text', 'primary'];
+const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+  }
+}
+
+function sanitizeBrandColors(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const key of BRAND_COLOR_KEYS) {
+    const value = raw[key];
+    if (typeof value === 'string' && HEX_COLOR_PATTERN.test(value.trim())) out[key] = value.trim();
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+async function writeFileAtomic(target, content, options) {
+  const tmp = target + '.tmp-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2, 8);
+  try {
+    await writeFile(tmp, content, options);
+    await rename(tmp, target);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+function errorStatus(error) {
+  if (Number.isInteger(error?.status)) return error.status;
+  if (error?.code === 'ENOENT') return 404;
+  if (typeof error?.code === 'string' && /^E[A-Z0-9]+$/.test(error.code)) return 500;
+  return 400;
+}
+
+async function validateProjectRef(projectId) {
+  if (projectId === null || projectId === undefined || projectId === '') return null;
+  if (typeof projectId !== 'string' || !PROJECT_ID_PATTERN.test(projectId)) {
+    throw new HttpError(400, 'Invalid projectId.');
+  }
+  await resolveProjectRoot(projectId).catch(() => {
+    throw new HttpError(400, 'Unknown projectId: ' + projectId);
+  });
+  return projectId;
+}
 
 const MIME_BY_EXT = {
   '.html': 'text/html; charset=utf-8',
@@ -158,13 +209,52 @@ function sendHtml(res, status, html) {
   res.end(html);
 }
 
-async function readJson(req) {
-  let body = '';
-  for await (const chunk of req) {
-    body += chunk;
-    if (Buffer.byteLength(body) > maxBody) throw new Error('Request body exceeds 2 MB limit.');
-  }
-  return JSON.parse(body || '{}');
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > maxBody) {
+      req.resume();
+      reject(new HttpError(413, 'Request body exceeds 2 MB limit.'));
+      return;
+    }
+    let total = 0;
+    let settled = false;
+    const chunks = [];
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.removeListener('aborted', onAborted);
+      fn(value);
+    };
+    const onData = chunk => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBody) {
+        req.resume();
+        finish(reject, new HttpError(413, 'Request body exceeds 2 MB limit.'));
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      if (!body.trim()) return finish(resolve, {});
+      try {
+        finish(resolve, JSON.parse(body));
+      } catch {
+        finish(reject, new HttpError(400, 'Request body must be valid JSON.'));
+      }
+    };
+    const onError = err => finish(reject, err);
+    const onAborted = () => finish(reject, new HttpError(400, 'Request aborted.'));
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+  });
 }
 
 function runFixedNodeOrBinary(command, args, timeoutMs = 120_000) {
@@ -249,7 +339,7 @@ async function listProjectsSummary() {
         totalDurationFrames: frames,
         durationSeconds,
         deliveryStatus,
-        brandColors: proj?.brand?.colors || null,
+        brandColors: sanitizeBrandColors(proj?.brand?.colors),
         previewTitle: String(firstText || firstScene?.name || proj?.project?.name || entry.name).slice(0, 64),
         engines: [...new Set((proj?.scenes || []).flatMap(s => (s.layers || []).map(l => l?.engineHint).filter(Boolean)))]
       });
@@ -314,6 +404,45 @@ async function listProjectArtifacts(id) {
   return { projectId: id, artifacts: all };
 }
 
+function parseSingleRange(header, total) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim());
+  if (!match) return null;
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) return null;
+  if (!rawStart) {
+    const suffix = Number(rawEnd);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0 || total <= 0) return null;
+    return { start: Math.max(0, total - suffix), end: total - 1 };
+  }
+  const start = Number(rawStart);
+  if (!Number.isSafeInteger(start) || total <= 0) return null;
+  const end = rawEnd ? Math.min(total - 1, Number(rawEnd)) : total - 1;
+  if (!Number.isSafeInteger(end) || start > end || start >= total) return null;
+  return { start, end };
+}
+
+function streamFileToResponse(res, abs, options) {
+  const stream = createReadStream(abs, options);
+  let settled = false;
+  const cleanup = () => {
+    if (settled) return;
+    settled = true;
+    res.removeListener('close', onClientClose);
+  };
+  const onClientClose = () => {
+    if (!res.writableEnded && !stream.destroyed) stream.destroy();
+    cleanup();
+  };
+  res.once('close', onClientClose);
+  stream.once('close', cleanup);
+  stream.once('error', () => {
+    cleanup();
+    if (!res.headersSent) send(res, 404, { error: 'Media file not available.' });
+    else if (!res.destroyed) res.destroy();
+  });
+  stream.pipe(res);
+}
+
 async function streamContainedMedia(req, res, projectId, rawRelPath) {
   const projDir = await resolveProjectRoot(projectId);
   const decodedRel = rawRelPath.split('/').map(seg => {
@@ -336,17 +465,12 @@ async function streamContainedMedia(req, res, projectId, rawRelPath) {
   const range = req.headers.range;
 
   if (range && typeof range === 'string') {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-    if (!match) {
+    const parsedRange = parseSingleRange(range, total);
+    if (!parsedRange) {
       res.writeHead(416, { 'content-range': 'bytes */' + total });
       return res.end();
     }
-    const start = match[1] ? Number(match[1]) : 0;
-    const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
-      res.writeHead(416, { 'content-range': 'bytes */' + total });
-      return res.end();
-    }
+    const { start, end } = parsedRange;
     res.writeHead(206, {
       'content-type': contentType,
       'content-length': end - start + 1,
@@ -355,7 +479,7 @@ async function streamContainedMedia(req, res, projectId, rawRelPath) {
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff'
     });
-    createReadStream(abs, { start, end }).pipe(res);
+    streamFileToResponse(res, abs, { start, end });
     return;
   }
 
@@ -366,7 +490,7 @@ async function streamContainedMedia(req, res, projectId, rawRelPath) {
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff'
   });
-  createReadStream(abs).pipe(res);
+  streamFileToResponse(res, abs);
 }
 
 function buildStarterProject({ id, name, width = 1920, height = 1080, fpsNum = 30, fpsDen = 1, durationFrames = 300 }) {
@@ -383,9 +507,9 @@ function buildStarterProject({ id, name, width = 1920, height = 1080, fpsNum = 3
       revision: 1
     },
     creative: {
-      concept: '',
-      audience: '',
-      message: ''
+      concept: 'A short opening title sequence for ' + (name || id) + '.',
+      audience: 'General audience.',
+      message: 'Introduce the core idea clearly.'
     },
     brand: {
       name: name || id,
@@ -405,6 +529,7 @@ function buildStarterProject({ id, name, width = 1920, height = 1080, fpsNum = 3
             id: 'layer-title',
             kind: 'text',
             content: { text: name || 'Motion Studio' },
+            typography: { family: 'Inter', sizePx: 96, weight: 700 },
             engineHint: 'hyperframes',
             startFrame: 0,
             durationFrames: Math.min(150, durationFrames)
@@ -413,7 +538,19 @@ function buildStarterProject({ id, name, width = 1920, height = 1080, fpsNum = 3
       }
     ],
     delivery: {
-      profiles: [{ id: 'master', width, height, codec: 'h264', container: 'mp4', alpha: false, audioRequired: false }]
+      primaryTargetId: 'master',
+      targets: [{
+        id: 'master',
+        format: 'mp4',
+        width,
+        height,
+        frameRate: { numerator: fpsNum, denominator: fpsDen },
+        videoCodec: 'libx264',
+        audioCodec: 'aac',
+        colorSpace: 'sRGB',
+        alpha: false,
+        audioRequired: false
+      }]
     },
     qa: { defects: [], repairHistory: [], approvals: [] }
   };
@@ -519,7 +656,7 @@ const server = createServer(async (req, res) => {
       }
       const validation = validateProject(project);
       await mkdir(targetDir, { recursive: true });
-      await writeFile(path.join(targetDir, 'project.json'), JSON.stringify(project, null, 2) + '\n', 'utf8');
+      await writeFileAtomic(path.join(targetDir, 'project.json'), JSON.stringify(project, null, 2) + '\n', 'utf8');
       return send(res, 201, { id, project, validation });
     }
 
@@ -530,12 +667,60 @@ const server = createServer(async (req, res) => {
     if (projMatch && req.method === 'PUT') {
       const id = projMatch[1];
       const body = await readJson(req);
+      const project = body?.project;
+      if (!project || typeof project !== 'object' || Array.isArray(project)) {
+        return send(res, 400, { saved: false, error: 'Request body must include a project object.' });
+      }
+      if (project.project?.id !== id) {
+        return send(res, 400, { saved: false, error: 'Project id mismatch: project.project.id must equal "' + id + '".' });
+      }
       const projDir = await resolveProjectRoot(id);
-      const project = body.project;
+      const projFile = path.join(projDir, 'project.json');
+      let existingRaw = null;
+      try {
+        existingRaw = await readFile(projFile, 'utf8');
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+      let currentRevision = null;
+      if (existingRaw !== null) {
+        try {
+          const parsed = JSON.parse(existingRaw);
+          if (Number.isInteger(parsed?.project?.revision)) currentRevision = parsed.project.revision;
+        } catch {
+          // Corrupt on-disk project: allow a validated overwrite and keep the raw backup.
+        }
+      }
+      const expectedRevision = body.expectedRevision !== undefined ? body.expectedRevision : body.baseRevision;
+      if (expectedRevision !== undefined && expectedRevision !== null) {
+        if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
+          return send(res, 400, { saved: false, error: 'expectedRevision must be a positive integer.' });
+        }
+        if (currentRevision !== null && expectedRevision !== currentRevision) {
+          return send(res, 409, {
+            saved: false,
+            error: 'Revision conflict: project has changed on disk since it was loaded.',
+            currentRevision,
+            expectedRevision
+          });
+        }
+      }
+      const incomingRevision = Number.isInteger(project.project?.revision) ? project.project.revision : null;
+      if (currentRevision !== null && incomingRevision !== null && incomingRevision < currentRevision) {
+        return send(res, 409, {
+          saved: false,
+          error: 'Revision conflict: incoming revision is older than the on-disk project.',
+          currentRevision,
+          incomingRevision
+        });
+      }
       const validation = validateProject(project);
       if (!validation.valid) return send(res, 422, { saved: false, validation });
-      await writeFile(path.join(projDir, 'project.json'), JSON.stringify(project, null, 2) + '\n', 'utf8');
-      return send(res, 200, { saved: true, id, validation });
+      if (existingRaw !== null) {
+        await writeFileAtomic(projFile + '.bak', existingRaw, 'utf8');
+      }
+      await writeFileAtomic(projFile, JSON.stringify(project, null, 2) + '\n', 'utf8');
+      return send(res, 200, { saved: true, id, revision: incomingRevision, validation });
     }
 
     const artMatch = /^\/api\/projects\/([a-zA-Z0-9_-]{1,80})\/artifacts$/.exec(pathname);
@@ -640,14 +825,22 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'POST' && pathname === '/api/chat/sessions') {
       const body = await readJson(req);
+      const projectId = await validateProjectRef(body.projectId ?? null);
       const llmSlot = await resolveProviderSlotRuntime('llm', providerOpts);
+      const provider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : llmSlot.provider;
+      if (provider && !PROVIDER_ID_PATTERN.test(provider)) throw new HttpError(400, 'Invalid provider id.');
+      let model = llmSlot.model;
+      if (body.model !== undefined && body.model !== null) {
+        if (typeof body.model !== 'string' || body.model.length > 200) throw new HttpError(400, 'Invalid model id.');
+        model = body.model.trim() || llmSlot.model;
+      }
       const session = await createSession({
         title: body.title,
         mode: body.mode,
         permissionMode: body.permissionMode,
-        projectId: body.projectId,
-        provider: body.provider || llmSlot.provider,
-        model: body.model || llmSlot.model,
+        projectId,
+        provider,
+        model,
         ...sessOpts
       });
       return send(res, 201, { session });
@@ -658,13 +851,24 @@ const server = createServer(async (req, res) => {
     }
     if (sessMatch && req.method === 'PATCH') {
       const body = await readJson(req);
+      if (activeTurnControllers.has(sessMatch[1]) && body.projectId !== undefined) {
+        return send(res, 409, { error: 'Cannot re-bind the project while a turn is running for this session.' });
+      }
       const session = await loadSession(sessMatch[1], sessOpts);
       if (typeof body.title === 'string' && body.title.trim()) session.title = body.title.trim().slice(0, 120);
       if (body.mode === 'plan' || body.mode === 'build') session.mode = body.mode;
       if (body.permissionMode === 'ask' || body.permissionMode === 'allow-workspace') session.permissionMode = body.permissionMode;
-      if (body.projectId !== undefined) session.projectId = body.projectId || null;
-      if (body.provider !== undefined) session.provider = body.provider || null;
-      if (body.model !== undefined) session.model = body.model || null;
+      if (body.projectId !== undefined) session.projectId = await validateProjectRef(body.projectId);
+      if (body.provider !== undefined) {
+        if (body.provider === null || body.provider === '') session.provider = null;
+        else if (typeof body.provider !== 'string' || !PROVIDER_ID_PATTERN.test(body.provider.trim())) throw new HttpError(400, 'Invalid provider id.');
+        else session.provider = body.provider.trim();
+      }
+      if (body.model !== undefined) {
+        if (body.model === null || body.model === '') session.model = null;
+        else if (typeof body.model !== 'string' || body.model.length > 200) throw new HttpError(400, 'Invalid model id.');
+        else session.model = body.model.trim() || null;
+      }
       return send(res, 200, { session: await saveSession(session, sessOpts) });
     }
     if (sessMatch && req.method === 'DELETE') {
@@ -699,77 +903,78 @@ const server = createServer(async (req, res) => {
       const sessionId = turnMatch[1];
       const action = turnMatch[2];
       const body = await readJson(req);
-      const session = await loadSession(sessionId, sessOpts);
-      if (body.mode === 'plan' || body.mode === 'build') session.mode = body.mode;
-      if (body.permissionMode === 'ask' || body.permissionMode === 'allow-workspace') session.permissionMode = body.permissionMode;
-      if (body.projectId !== undefined) session.projectId = body.projectId || null;
-      await saveSession(session, sessOpts);
-
-      const wantsStream = String(req.headers.accept || '').includes('application/x-ndjson');
-      if (wantsStream) {
-        res.writeHead(200, {
-          'content-type': 'application/x-ndjson; charset=utf-8',
-          'cache-control': 'no-store',
-          'x-content-type-options': 'nosniff',
-          'x-accel-buffering': 'no',
-          'connection': 'keep-alive'
-        });
-        res.flushHeaders?.();
-        res.write(JSON.stringify({ type: 'turn_ack', sessionId, startedAt: Date.now() }) + '\n');
+      if (activeTurnControllers.has(sessionId)) {
+        return send(res, 409, { error: 'A turn is already running for this session.' });
       }
-
-      const llmSlot = await resolveProviderSlotRuntime('llm', providerOpts);
-      if (!cachedConfiguredSlots || Date.now() - cachedConfiguredSlots.at > 60_000) {
-        const summary = await getProviderSummary(providerOpts);
-        cachedConfiguredSlots = {
-          at: Date.now(),
-          slots: summary.slots.map(s => ({ id: s.id, provider: s.provider, hasKey: Boolean(s.hasApiKey || s.hasAuthToken) }))
-        };
-      }
-      const configuredSlots = cachedConfiguredSlots.slots;
-      const tools = createMotionStudioTools({
-        projectsRoot: PROJECTS_ROOT,
-        configDir,
-        modelsDir,
-        env: process.env,
-        secretStore,
-        doctorRunner: runDoctorCheck
-      });
-      const skillNames = await listSkillNames();
       const ctrl = new AbortController();
       activeTurnControllers.set(sessionId, ctrl);
-
-      const overrideProvider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : null;
-      const overrideBaseUrl = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : null;
-      const matchesSavedEndpoint = (!overrideProvider || overrideProvider === llmSlot.provider) && (!overrideBaseUrl || overrideBaseUrl === (llmSlot.baseUrl || ''));
-      const llmConfig = {
-        provider: overrideProvider || llmSlot.provider,
-        baseUrl: overrideBaseUrl || llmSlot.baseUrl || undefined,
-        model: body.model || llmSlot.model || undefined,
-        authMode: matchesSavedEndpoint ? llmSlot.authMode : 'auto',
-        apiKey: matchesSavedEndpoint ? llmSlot.apiKey : '',
-        authToken: matchesSavedEndpoint ? llmSlot.authToken : '',
-        stream: wantsStream
+      const wantsStream = String(req.headers.accept || '').includes('application/x-ndjson');
+      const writeEvent = evt => {
+        if (res.writableEnded || res.destroyed) return;
+        res.write(JSON.stringify(evt) + '\n');
       };
-
+      const onClientClose = () => {
+        if (!res.writableEnded) ctrl.abort();
+      };
+      res.once('close', onClientClose);
+      let session = null;
       try {
-        if (wantsStream) {
-          const result = await runAgentTurn({
-            session,
-            ...(action === 'approve' ? { approvalDecision: body } : { userMessage: body.message }),
-            llmConfig,
-            tools,
-            configuredSlots,
-            skillNames,
-            ...sessOpts,
-            signal: ctrl.signal,
-            onEvent: evt => { res.write(JSON.stringify(evt) + '\n'); }
-          });
-          res.write(JSON.stringify({ type: 'snapshot', status: result.status, pendingApproval: result.pendingApproval, session: result.session }) + '\n');
-          res.end();
-          return;
+        session = await loadSession(sessionId, sessOpts);
+        if (body.mode === 'plan' || body.mode === 'build') session.mode = body.mode;
+        if (body.permissionMode === 'ask' || body.permissionMode === 'allow-workspace') session.permissionMode = body.permissionMode;
+        // Note: /message and /approve never re-bind an existing session to a different project.
+        // Use PATCH /api/chat/sessions/:id or create a new session instead.
+        await saveSession(session, sessOpts);
+
+        const llmSlot = await resolveProviderSlotRuntime('llm', providerOpts);
+        if (!cachedConfiguredSlots || Date.now() - cachedConfiguredSlots.at > 60_000) {
+          const summary = await getProviderSummary(providerOpts);
+          cachedConfiguredSlots = {
+            at: Date.now(),
+            slots: summary.slots.map(s => ({ id: s.id, provider: s.provider, hasKey: Boolean(s.hasApiKey || s.hasAuthToken) }))
+          };
         }
-        const result = await runAgentTurn({
+        const configuredSlots = cachedConfiguredSlots.slots;
+        const tools = createMotionStudioTools({
+          projectsRoot: PROJECTS_ROOT,
+          configDir,
+          modelsDir,
+          env: process.env,
+          secretStore,
+          doctorRunner: runDoctorCheck
+        });
+        const skillNames = await listSkillNames();
+
+        const overrideProvider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : null;
+        const overrideBaseUrl = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : null;
+        if (overrideProvider && !PROVIDER_ID_PATTERN.test(overrideProvider)) throw new HttpError(400, 'Invalid provider id.');
+        const matchesSavedEndpoint = (!overrideProvider || overrideProvider === llmSlot.provider) && (!overrideBaseUrl || overrideBaseUrl === (llmSlot.baseUrl || ''));
+        const requestedModel = typeof body.model === 'string' && body.model.trim()
+          ? body.model.trim().slice(0, 200)
+          : (session.model || llmSlot.model || undefined);
+        const llmConfig = {
+          provider: overrideProvider || llmSlot.provider,
+          baseUrl: overrideBaseUrl || llmSlot.baseUrl || undefined,
+          model: requestedModel,
+          authMode: matchesSavedEndpoint ? llmSlot.authMode : 'auto',
+          apiKey: matchesSavedEndpoint ? llmSlot.apiKey : '',
+          authToken: matchesSavedEndpoint ? llmSlot.authToken : '',
+          stream: wantsStream
+        };
+
+        if (wantsStream) {
+          res.writeHead(200, {
+            'content-type': 'application/x-ndjson; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+            'x-accel-buffering': 'no',
+            'connection': 'keep-alive'
+          });
+          res.flushHeaders?.();
+          writeEvent({ type: 'turn_ack', sessionId, startedAt: Date.now() });
+        }
+
+        const turnArgs = {
           session,
           ...(action === 'approve' ? { approvalDecision: body } : { userMessage: body.message }),
           llmConfig,
@@ -778,36 +983,71 @@ const server = createServer(async (req, res) => {
           skillNames,
           ...sessOpts,
           signal: ctrl.signal
-        });
-        return send(res, 200, result);
-      } catch (err) {
-        if (wantsStream && res.headersSent) {
-          res.write(JSON.stringify({ type: 'error', error: err.message }) + '\n');
-          res.end();
+        };
+        if (wantsStream) {
+          const result = await runAgentTurn({ ...turnArgs, onEvent: writeEvent });
+          writeEvent({ type: 'snapshot', status: result.status, pendingApproval: result.pendingApproval, session: result.session });
+          if (!res.writableEnded) res.end();
           return;
         }
-        throw err;
+        const result = await runAgentTurn(turnArgs);
+        return send(res, 200, result);
+      } catch (err) {
+        if (!wantsStream) throw err;
+        const cancelled = ctrl.signal.aborted || err?.name === 'AbortError';
+        // If nothing has been streamed yet and this was not a cancellation (for example an
+        // unknown session or bad request), let the outer handler return a proper JSON error.
+        if (!res.headersSent && !cancelled) throw err;
+        let latestSession = session;
+        if (!latestSession) {
+          latestSession = await loadSession(sessionId, sessOpts).catch(() => null);
+        } else {
+          await saveSession(latestSession, sessOpts).catch(() => {});
+        }
+        if (!res.headersSent) {
+          res.writeHead(200, {
+            'content-type': 'application/x-ndjson; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+            'x-accel-buffering': 'no'
+          });
+        }
+        const message = cancelled ? 'Turn cancelled.' : (err?.message || String(err));
+        if (!cancelled) writeEvent({ type: 'error', error: message });
+        writeEvent({
+          type: 'snapshot',
+          status: cancelled ? 'cancelled' : 'failed',
+          ...(cancelled ? {} : { error: message }),
+          pendingApproval: latestSession?.pendingApproval || null,
+          session: latestSession
+        });
+        if (!res.writableEnded) res.end();
+        return;
       } finally {
+        res.removeListener('close', onClientClose);
         if (activeTurnControllers.get(sessionId) === ctrl) activeTurnControllers.delete(sessionId);
       }
     }
 
-    if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
-    const body = await readJson(req);
-    if (pathname === '/api/validate') return send(res, 200, validateProject(body.project));
-    if (pathname === '/api/route') {
-      const validation = validateProject(body.project);
-      if (!validation.valid) return send(res, 422, { validation });
-      return send(res, 200, routeScenes(body.project, { availableEngines: body.availableEngines }));
-    }
-    if (pathname === '/api/qa') {
+    if (req.method === 'POST' && (pathname === '/api/validate' || pathname === '/api/route' || pathname === '/api/qa')) {
+      const body = await readJson(req);
+      if (pathname === '/api/validate') return send(res, 200, validateProject(body.project));
+      if (pathname === '/api/route') {
+        const validation = validateProject(body.project);
+        if (!validation.valid) return send(res, 422, { validation });
+        return send(res, 200, routeScenes(body.project, { availableEngines: body.availableEngines }));
+      }
       const validation = validateProject(body.project);
       const routing = routeScenes(body.project, { availableEngines: body.availableEngines });
       return send(res, 200, { validation, routing, qa: runProjectQA(body.project, routing) });
     }
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
-    return send(res, 400, { error: error.message });
+    if (res.headersSent) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    return send(res, errorStatus(error), { error: error?.message || 'Internal error' });
   }
 });
 

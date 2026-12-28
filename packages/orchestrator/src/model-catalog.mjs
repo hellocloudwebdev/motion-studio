@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { validateProviderUrl } from './provider-config.mjs';
@@ -114,7 +115,11 @@ export function assertValidModelId(id) {
   return id;
 }
 
-function validateModelUrlAllowQuery(rawUrl, label = 'Model URL') {
+const LOOPBACK_HOSTS = new Set(['localhost', 'localhost.', '127.0.0.1', '[::1]', '::1']);
+
+function isLoopbackHost(host) { return LOOPBACK_HOSTS.has(String(host || '').toLowerCase()); }
+
+function validateModelUrlAllowQuery(rawUrl, label = 'Model URL', { allowLoopbackHttp = true } = {}) {
   if (!rawUrl || typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
   let parsed;
   try { parsed = new URL(rawUrl.trim()); }
@@ -125,11 +130,83 @@ function validateModelUrlAllowQuery(rawUrl, label = 'Model URL') {
   if (host.startsWith('169.254.') || host === 'metadata.google.internal') {
     throw new Error(label + ' cannot target link-local metadata endpoints.');
   }
-  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
-  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
+  const loopback = isLoopbackHost(host);
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback && allowLoopbackHttp)) {
     throw new Error(label + ' must use https:// (http:// is allowed only for localhost/127.0.0.1/[::1]).');
   }
   return parsed.toString();
+}
+
+// Converts the dotted or hex form of an IPv4-mapped IPv6 suffix (e.g. "127.0.0.1" or "7f00:1") to dotted IPv4.
+function ipv4FromMappedSuffix(suffix) {
+  const lower = String(suffix || '').trim().toLowerCase();
+  if (!lower) return null;
+  if (lower.includes('.')) return lower;
+  const groups = lower.split(':');
+  if (groups.length !== 2) return null;
+  if (!/^[0-9a-f]{1,4}$/.test(groups[0]) || !/^[0-9a-f]{1,4}$/.test(groups[1])) return null;
+  const hi = parseInt(groups[0], 16), lo = parseInt(groups[1], 16);
+  return [(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255].join('.');
+}
+
+// Returns true for private, loopback, link-local, CGNAT, multicast, and otherwise non-public addresses.
+function isDisallowedDownloadAddress(address) {
+  let addr = String(address || '').trim().toLowerCase();
+  if (addr.startsWith('[') && addr.endsWith(']')) addr = addr.slice(1, -1);
+  if (!addr) return true;
+  if (addr.includes(':')) {
+    // IPv6 transition forms that can embed an arbitrary IPv4 address (mapped, compatible, NAT64).
+    const mappedPrefix = /^(?:::ffff:|::ffff:0:|64:ff9b(?:-1)?::)/.exec(addr);
+    if (mappedPrefix) {
+      const mapped = ipv4FromMappedSuffix(addr.slice(mappedPrefix[0].length));
+      if (!mapped) return true;
+      addr = mapped;
+    } else if (addr.startsWith('::')) {
+      return true; // unspecified, loopback, or IPv4-compatible ::/96
+    } else {
+      if (/^f[cd][0-9a-f]{0,2}:/.test(addr)) return true; // unique local fc00::/7
+      if (/^fe[89ab][0-9a-f]?:/.test(addr)) return true; // link-local fe80::/10
+      if (/^ff[0-9a-f]{0,2}:/.test(addr)) return true; // multicast
+      if (/^2001:db8:/.test(addr)) return true; // documentation
+      return false;
+    }
+  }
+  // The IPv6 branch above may have unwrapped an IPv4-mapped address; validate it as IPv4.
+  const parts = addr.split('.').map(Number);
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // link-local
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && c === 0) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true; // multicast / reserved / broadcast
+  return false;
+}
+
+// Refuses hostnames that resolve to private or link-local addresses (SSRF guard).
+// Explicit loopback URLs stay allowed for local model servers and test fixtures.
+async function assertPublicDownloadHost(urlString, { lookupImpl = dnsLookup, label = 'Model download URL' } = {}) {
+  const parsed = new URL(urlString);
+  const host = parsed.hostname.toLowerCase();
+  if (isLoopbackHost(host)) return;
+  const hostForLookup = host.replace(/^\[|\]$/g, '');
+  let records;
+  try {
+    records = await lookupImpl(hostForLookup, { all: true, verbatim: true });
+  } catch {
+    throw new Error(`${label} host "${host}" could not be resolved.`);
+  }
+  const list = Array.isArray(records) ? records : [records];
+  if (!list.length) throw new Error(`${label} host "${host}" could not be resolved.`);
+  for (const record of list) {
+    const address = typeof record === 'string' ? record : record?.address;
+    if (isDisallowedDownloadAddress(address)) {
+      throw new Error(`${label} host "${host}" resolves to a private or link-local address (${address}).`);
+    }
+  }
 }
 
 export async function loadModelState({ configDir = DEFAULT_CONFIG_DIR() } = {}) {
@@ -226,11 +303,16 @@ export async function downloadModel(modelId, {
   configDir = DEFAULT_CONFIG_DIR(),
   modelsDir = DEFAULT_MODELS_DIR(),
   fetchImpl = fetch,
+  lookupImpl = dnsLookup,
   signal,
   timeoutMs = 300_000,
+  maxRedirects = 5,
+  maxBytes = MAX_DOWNLOAD_BYTES,
   onFilmcraftTtsDownload = null
 } = {}) {
   const id = assertValidModelId(modelId);
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) throw new Error('maxBytes must be a positive number.');
+  const sizeLimitLabel = maxBytes === MAX_DOWNLOAD_BYTES ? '2 GiB safety limit' : 'configured download size limit';
   const state = await loadModelState({ configDir });
   const entry = [...DEFAULT_MODEL_CATALOG, ...state.customModels].find(m => m.id === id);
   if (!entry) throw new Error('Unknown model id: ' + id);
@@ -251,6 +333,7 @@ export async function downloadModel(modelId, {
   if (!effectiveUrl) {
     throw new Error('This catalog entry links to a model repository (' + entry.sourceUrl + '). Supply a direct HTTPS file URL (e.g. .safetensors/.onnx/.gguf) to download it directly into Motion Studio.');
   }
+  const initialLoopbackHttp = new URL(effectiveUrl).protocol === 'http:';
 
   const targetDir = path.resolve(modelsDir, id);
   const rel = path.relative(path.resolve(modelsDir), targetDir);
@@ -259,29 +342,93 @@ export async function downloadModel(modelId, {
 
   const urlObj = new URL(effectiveUrl);
   const rawBase = path.basename(urlObj.pathname) || 'model.bin';
-  const safeFile = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'model.bin';
+  const safeFile = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'model.bin';
   const dest = path.join(targetDir, safeFile);
+  const destRel = path.relative(targetDir, dest);
+  if (!destRel || destRel.startsWith('..') || path.isAbsolute(destRel)) throw new Error('Model path escaped model directory.');
   const tmp = dest + '.tmp-' + process.pid + '-' + Date.now();
+  const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
 
+  let tmpCreated = false;
   try {
-    const response = await fetchImpl(effectiveUrl, {
-      method: 'GET',
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)
-    });
-    if (!response.ok) throw new Error('Model download returned HTTP ' + response.status + '.');
-    const contentLength = Number(response.headers.get('content-length') || 0);
-    if (contentLength > MAX_DOWNLOAD_BYTES) throw new Error('Model file exceeds the 2 GiB safety limit.');
-    const bytes = Buffer.from(await response.arrayBuffer());
-    if (!bytes.length) throw new Error('Downloaded model file is empty.');
-    if (bytes.length > MAX_DOWNLOAD_BYTES) throw new Error('Model file exceeds the 2 GiB safety limit.');
-    await writeFile(tmp, bytes, { flag: 'wx', mode: 0o600 });
+    // Follow redirects manually so every hop is re-validated for scheme, credentials, and private-IP targets.
+    let response = null;
+    let finalUrl = effectiveUrl;
+    let currentUrl = effectiveUrl;
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      await assertPublicDownloadHost(currentUrl, { lookupImpl });
+      response = await fetchImpl(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { accept: 'application/octet-stream, */*' },
+        signal: requestSignal
+      });
+      const status = Number(response?.status) || 0;
+      if ([301, 302, 303, 307, 308].includes(status)) {
+        const location = response.headers?.get?.('location');
+        await response.body?.cancel?.().catch?.(() => {});
+        if (!location) throw new Error('Model download redirect was missing a Location header.');
+        if (hop === maxRedirects) throw new Error('Model download exceeded the redirect limit.');
+        const nextRaw = new URL(location, currentUrl).toString();
+        const nextUrl = validateModelUrlAllowQuery(nextRaw, 'Model download redirect URL', { allowLoopbackHttp: initialLoopbackHttp });
+        if (!nextUrl) throw new Error('Model download redirect URL is invalid.');
+        currentUrl = nextUrl;
+        finalUrl = nextUrl;
+        continue;
+      }
+      break;
+    }
+    if (!response) throw new Error('Model download did not return a response.');
+    if (!response.ok) {
+      await response.body?.cancel?.().catch?.(() => {});
+      throw new Error('Model download returned HTTP ' + response.status + '.');
+    }
+    const contentLength = Number(response.headers?.get?.('content-length') || 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await response.body?.cancel?.().catch?.(() => {});
+      throw new Error('Model file exceeds the ' + sizeLimitLabel + '.');
+    }
+
+    const hash = createHash('sha256');
+    const handle = await open(tmp, 'wx', 0o600);
+    tmpCreated = true;
+    let total = 0;
+    const absorb = async chunk => {
+      if (!chunk || !chunk.length) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) throw new Error('Model file exceeds the ' + sizeLimitLabel + '.');
+      hash.update(buf);
+      await handle.write(buf);
+    };
+    try {
+      const reader = typeof response.body?.getReader === 'function' ? response.body.getReader() : null;
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          try { await absorb(value); }
+          catch (err) { await reader.cancel().catch(() => {}); throw err; }
+        }
+      } else if (response.body && typeof response.body[Symbol.asyncIterator] === 'function') {
+        for await (const chunk of response.body) await absorb(chunk);
+      } else {
+        await absorb(Buffer.from(await response.arrayBuffer()));
+      }
+      if (total === 0) throw new Error('Downloaded model file is empty.');
+      await handle.sync().catch(() => {});
+    } finally {
+      await handle.close().catch(() => {});
+    }
+
     await rename(tmp, dest);
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
-    state.installed[id] = { localPath: dest, byteSize: bytes.length, sha256, sourceUrl: effectiveUrl, downloadedAt: new Date().toISOString() };
+    tmpCreated = false;
+    const sha256 = hash.digest('hex');
+    state.installed[id] = { localPath: dest, byteSize: total, sha256, sourceUrl: finalUrl, downloadedAt: new Date().toISOString() };
     await saveModelState(state, { configDir });
-    return { ok: true, id, status: 'installed', localPath: dest, byteSize: bytes.length, sha256 };
+    return { ok: true, id, status: 'installed', localPath: dest, byteSize: total, sha256 };
   } finally {
-    await rm(tmp, { force: true });
+    if (tmpCreated) await rm(tmp, { force: true }).catch(() => {});
   }
 }
 

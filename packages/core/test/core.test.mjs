@@ -98,3 +98,17 @@ test('delivery validation rejects unknown fit modes and dangling primaryTargetId
   assert.equal(danglingResult.valid, false);
   assert.ok(danglingResult.issues.some(x => x.code === 'INVALID_PRIMARY_TARGET_ID' && x.severity === 'error'));
 });
+test('validateProject reports malformed scenes and layers instead of throwing', () => {
+  const badScenes = structuredClone(project);
+  badScenes.assets = [{ id: 'asset-1' }];
+  badScenes.scenes = 'not-an-array';
+  const scenesResult = validateProject(badScenes);
+  assert.equal(scenesResult.valid, false);
+  assert.ok(scenesResult.issues.some(x => x.code === 'SCENES_REQUIRED'));
+  const badLayers = structuredClone(project);
+  badLayers.assets = [{ id: 'asset-1' }];
+  badLayers.scenes[0].layers = 'not-an-array';
+  const layersResult = validateProject(badLayers);
+  assert.equal(layersResult.valid, false);
+  assert.ok(layersResult.issues.some(x => x.code === 'LAYERS_REQUIRED'));
+});

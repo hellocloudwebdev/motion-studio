@@ -4,14 +4,17 @@
 
 > **Current milestone: 1.0.0-alpha.1.** Milestones 0.5–0.8 added evidence-driven QA, verified production approvals, governed asset intake and local media derivatives; 0.9 adds frame-accurate editorial assembly planning; 1.0 adds FCPXML interchange export with provenance. Motion Studio runs a **craft-only specialist/editorial stack**: the free open-source **EffectCraft + FilmCraft** tools handle compositing/VFX and editorial assembly.
 
-## Unified Desktop Client (`opencode/`)
+## Motion Studio Desktop app & local Studio (`apps/desktop`, `apps/local-runtime`)
 
-This public repository also embeds the customized **OpenCode (Rune) Desktop & core system** (`anomalyco/opencode` v2.6.7, MIT License — full attribution preserved in [`opencode/LICENSE`](opencode/LICENSE) and [`opencode/packages/desktop/THIRD_PARTY_NOTICES.md`](opencode/packages/desktop/THIRD_PARTY_NOTICES.md)) under [`opencode/`](opencode/):
-- **`opencode/packages/desktop/`** — native Rust/Rune GPU desktop client with the built-in **`motion-studio`** plugin (`packages/desktop/plugins/motion-studio/`, zero Rust forks needed; `/motion` slash command, doctor readiness, loopback runtime health, and V2 `mcp.servers` copy).
-- **`opencode/motion-studio-kit/`** — OpenCode V2 `opencode.jsonc` template, 15 agent role files, and 9 skills.
-- **`opencode/packages/`** — complete OpenCode TypeScript/Bun/Rust engine (`core`, `server`, `ai`, `ai-rs`, `cli`, `cli-rs`, `ui`, `theme`, `plugin`, `sdk`).
-- **`.github/workflows/build-desktop.yml`** — builds & packages **Motion Studio Desktop** for **Windows x64** (single-click `setup.exe` installer via `opencode-rune-setup` + portable `.zip` + bundled updated `motion-studio/` repo) and **macOS arm64** (ad-hoc signed `.app` inside `.dmg` + `.zip` + bundled updated `motion-studio/` repo) via GitHub Actions (`workflow_dispatch`), and publishes GitHub Releases on `ms-v*` tags (`SHA256SUMS.txt`). Linux builds are paused for now.
-- **`adapters/opencode/`** — standalone V2 MCP adapter config for connecting stock OpenCode Desktop/CLI as well.
+The primary client is our own Electron desktop app built around a loopback-only local runtime and first-party agent harness (no external OpenCode runtime or UI required):
+- **`apps/desktop/`** — sandboxed Electron shell (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`) that launches the local runtime on an ephemeral loopback port (`127.0.0.1:0`) with an in-memory 32-byte CSPRNG auth token. The renderer receives `{ origin, token }` only through a preload `contextBridge` IPC call that checks the sender origin; external links are restricted to `https://`.
+- **`apps/local-runtime/`** — Node 24 HTTP server bound to `127.0.0.1` with bearer-token auth (plus an HttpOnly, `SameSite=Strict` media cookie so `<video>` Range requests work). It serves the unified Studio UI and APIs for project CRUD (optimistic concurrency with `expectedRevision`), provider/model settings via `createSecretStore()`, reference-video analysis, and the NDJSON agent turn stream (streaming deltas, approvals, steering, cancel, and turn concurrency guard).
+- **`apps/local-runtime/public/`** — zero-build Studio UI: thread-first agent command center, live Canonical Video IR canvas preview and video artifact playback synced to the timeline, collapsible Preview/IR/Files/QA drawer, Projects browser, IR workbench with revision-conflict detection, Settings, command palette, and responsive off-canvas sidebar.
+- **`packages/agent-harness/`** — built-in agent harness with provider-neutral LLM client (OpenAI-compatible/OpenRouter/Anthropic/Ollama/LM Studio/custom), permission-gated tool registry, session store, and slash commands.
+- **`.github/workflows/build-motion-studio-app.yml`** — builds & packages Motion Studio Desktop for Windows x64 (NSIS `setup.exe` + portable `.zip`) and macOS arm64 (`.dmg` + `.zip`) with `electron-builder`, and publishes GitHub Releases on `ms-v*` tags.
+- **`adapters/opencode/`** — optional standalone V2 MCP adapter config for connecting an external OpenCode host to Motion Studio's governed MCP servers.
+
+Run the Studio with the desktop shell (`cd apps/desktop; npm install; npm start`) or start the local runtime directly with `MOTION_STUDIO_TOKEN=<at least 32 random bytes> npm run runtime` and open the printed loopback URL.
 
 ## Install on a new PC
 
