@@ -580,12 +580,13 @@ input[type="range"].scrub-slider::-moz-range-track { block-size: 3px; border-rad
 input[type="range"].scrub-slider::-moz-range-progress { block-size: 3px; border-radius: 99px; background: var(--slider-fill-color); }
 input[type="range"].scrub-slider::-moz-range-thumb { inline-size: 11px; block-size: 11px; border-radius: 50%; background: var(--slider-thumb-color); border: 0; }
 
-.tl-lane { display: flex; gap: 3px; padding: 3px; background: var(--canvas); border: 1px solid var(--line); border-radius: 8px; height: 34px; position: relative; }
-.tl-needle { position: absolute; inset-block: -2px; inline-size: 1.5px; background: var(--accent); pointer-events: none; }
+.tl-lane { display: block; padding: 3px; background: var(--canvas); border: 1px solid var(--line); border-radius: 8px; height: 34px; position: relative; overflow: hidden; }
+.tl-needle { position: absolute; inset-block: -2px; inline-size: 1.5px; background: var(--accent); pointer-events: none; z-index: 2; }
 .tl-clip {
-  border-radius: 5px; padding: 0 7px; font-size: 11px; font-weight: 500;
+  position: absolute; inset-block: 3px;
+  border-radius: 5px; padding: 0 6px; font-size: 11px; font-weight: 500;
   background: var(--surface-2); border: 1px solid var(--line); color: var(--text-2);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-inline-size: 18px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-inline-size: 10px;
 }
 .tl-clip[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
 

@@ -304,6 +304,13 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     const afterPut = (await (await fetch(origin + '/api/projects/studio-demo', { headers: auth })).json()).project;
     assert.equal(afterPut.project.revision, 2);
     assert.equal(afterPut.project.name, 'Studio Demo v2');
+    // Re-saving with unchanged revision bumps monotonically so stale peers get 409.
+    const sameRevPut = await putProject('studio-demo', { project: projV2, expectedRevision: 2 });
+    assert.equal(sameRevPut.status, 200);
+    assert.equal((await sameRevPut.json()).revision, 3);
+    const latePeerPut = await putProject('studio-demo', { project: projV2, expectedRevision: 2 });
+    assert.equal(latePeerPut.status, 409);
+    assert.equal((await latePeerPut.json()).currentRevision, 3);
 
     // Blank starter projects created through POST /api/projects must validate cleanly.
     const freshProj = await fetch(origin + '/api/projects', {
@@ -418,7 +425,11 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     assert.match((await busyMsg.json()).error, /already running/);
     const busyPatch = await fetch(origin + '/api/chat/sessions/' + slowSess.id, { method: 'PATCH', headers: authJson, body: JSON.stringify({ projectId: 'studio-demo' }) });
     assert.equal(busyPatch.status, 409);
-    assert.match((await busyPatch.json()).error, /Cannot re-bind/);
+    assert.match((await busyPatch.json()).error, /Cannot modify session/);
+    const busyTitlePatch = await fetch(origin + '/api/chat/sessions/' + slowSess.id, { method: 'PATCH', headers: authJson, body: JSON.stringify({ title: 'Race title' }) });
+    assert.equal(busyTitlePatch.status, 409);
+    const busyDelete = await fetch(origin + '/api/chat/sessions/' + slowSess.id, { method: 'DELETE', headers: auth });
+    assert.equal(busyDelete.status, 409);
 
     const cancelRes = await fetch(origin + '/api/chat/sessions/' + slowSess.id + '/cancel', { method: 'POST', headers: auth });
     assert.equal(cancelRes.status, 200);

@@ -222,3 +222,35 @@ test('downloadModel enforces a streaming size cap and cleans up temp files', asy
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('downloadModel rejects concurrent duplicate downloads and serializes models.json writes across models', async () => {
+  const cfg = await mkdtemp(path.join(os.tmpdir(), 'ms-models-cfg-'));
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ms-models-dir-'));
+  try {
+    await addCustomModel({ id: 'model-a', name: 'Model A', category: 'music', downloadUrl: 'http://127.0.0.1:9999/a.bin' }, { configDir: cfg });
+    await addCustomModel({ id: 'model-b', name: 'Model B', category: 'sfx', downloadUrl: 'http://127.0.0.1:9999/b.bin' }, { configDir: cfg });
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const delayedFetch = payload => async () => {
+      await gate;
+      return new Response(streamOf([payload]), { status: 200 });
+    };
+
+    const dlA = downloadModel('model-a', { configDir: cfg, modelsDir: dir, fetchImpl: delayedFetch('aaaa') });
+    await assert.rejects(
+      () => downloadModel('model-a', { configDir: cfg, modelsDir: dir, fetchImpl: delayedFetch('dup') }),
+      /already in progress/
+    );
+    const dlB = downloadModel('model-b', { configDir: cfg, modelsDir: dir, fetchImpl: delayedFetch('bbbb') });
+    release();
+    const [resA, resB] = await Promise.all([dlA, dlB]);
+    assert.equal(resA.ok, true);
+    assert.equal(resB.ok, true);
+    const listed = await listModels({ configDir: cfg, modelsDir: dir });
+    assert.equal(listed.models.find(m => m.id === 'model-a').installed, true);
+    assert.equal(listed.models.find(m => m.id === 'model-b').installed, true);
+  } finally {
+    await rm(cfg, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true });
+  }
+});

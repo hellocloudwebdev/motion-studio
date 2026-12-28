@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -16,6 +16,22 @@ const DEFAULT_MODELS_DIR = () => path.join(os.homedir(), '.motion-studio-models'
 const MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 const CATEGORIES = new Set(['music', 'sfx', 'voice']);
 const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB safety cap
+const activeDownloads = new Set();
+const stateWriteQueues = new Map();
+
+async function updateModelState(configDir, updater) {
+  const key = path.resolve(configDir);
+  const prior = stateWriteQueues.get(key) || Promise.resolve();
+  const next = prior.catch(() => {}).then(async () => {
+    const current = await loadModelState({ configDir });
+    const updated = await updater(current);
+    await saveModelState(updated || current, { configDir });
+    return updated || current;
+  });
+  stateWriteQueues.set(key, next);
+  try { return await next; }
+  finally { if (stateWriteQueues.get(key) === next) stateWriteQueues.delete(key); }
+}
 
 export const DEFAULT_MODEL_CATALOG = [
   {
@@ -311,6 +327,32 @@ export async function downloadModel(modelId, {
   onFilmcraftTtsDownload = null
 } = {}) {
   const id = assertValidModelId(modelId);
+  const lockKey = path.resolve(modelsDir, id);
+  if (activeDownloads.has(lockKey)) {
+    throw new Error('A download is already in progress for model: ' + id);
+  }
+  activeDownloads.add(lockKey);
+  try {
+    return await downloadModelLocked(id, {
+      downloadUrl: overrideUrl, configDir, modelsDir, fetchImpl, lookupImpl, signal, timeoutMs, maxRedirects, maxBytes, onFilmcraftTtsDownload
+    });
+  } finally {
+    activeDownloads.delete(lockKey);
+  }
+}
+
+async function downloadModelLocked(id, {
+  downloadUrl: overrideUrl = null,
+  configDir,
+  modelsDir,
+  fetchImpl,
+  lookupImpl,
+  signal,
+  timeoutMs,
+  maxRedirects,
+  maxBytes,
+  onFilmcraftTtsDownload
+}) {
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) throw new Error('maxBytes must be a positive number.');
   const sizeLimitLabel = maxBytes === MAX_DOWNLOAD_BYTES ? '2 GiB safety limit' : 'configured download size limit';
   const state = await loadModelState({ configDir });
@@ -324,8 +366,10 @@ export async function downloadModel(modelId, {
       throw new Error('FilmCraft Kokoro-82M download requires FilmCraft CLI integration (not configured in this runtime call).');
     }
     const result = await onFilmcraftTtsDownload();
-    state.installed[id] = { downloadedAt: new Date().toISOString(), source: 'filmcraft-cli' };
-    await saveModelState(state, { configDir });
+    await updateModelState(configDir, cur => {
+      cur.installed[id] = { downloadedAt: new Date().toISOString(), source: 'filmcraft-cli' };
+      return cur;
+    });
     return { ok: true, id, status: 'installed', result };
   }
 
@@ -346,7 +390,7 @@ export async function downloadModel(modelId, {
   const dest = path.join(targetDir, safeFile);
   const destRel = path.relative(targetDir, dest);
   if (!destRel || destRel.startsWith('..') || path.isAbsolute(destRel)) throw new Error('Model path escaped model directory.');
-  const tmp = dest + '.tmp-' + process.pid + '-' + Date.now();
+  const tmp = dest + '.tmp-' + process.pid + '-' + Date.now() + '-' + randomBytes(6).toString('hex');
   const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
 
   let tmpCreated = false;
@@ -424,8 +468,10 @@ export async function downloadModel(modelId, {
     await rename(tmp, dest);
     tmpCreated = false;
     const sha256 = hash.digest('hex');
-    state.installed[id] = { localPath: dest, byteSize: total, sha256, sourceUrl: finalUrl, downloadedAt: new Date().toISOString() };
-    await saveModelState(state, { configDir });
+    await updateModelState(configDir, cur => {
+      cur.installed[id] = { localPath: dest, byteSize: total, sha256, sourceUrl: finalUrl, downloadedAt: new Date().toISOString() };
+      return cur;
+    });
     return { ok: true, id, status: 'installed', localPath: dest, byteSize: total, sha256 };
   } finally {
     if (tmpCreated) await rm(tmp, { force: true }).catch(() => {});
@@ -434,13 +480,18 @@ export async function downloadModel(modelId, {
 
 export async function removeModel(modelId, { configDir = DEFAULT_CONFIG_DIR(), modelsDir = DEFAULT_MODELS_DIR(), removeCustomEntry = false } = {}) {
   const id = assertValidModelId(modelId);
-  const state = await loadModelState({ configDir });
+  const lockKey = path.resolve(modelsDir, id);
+  if (activeDownloads.has(lockKey)) {
+    throw new Error('Cannot remove model while a download is in progress: ' + id);
+  }
   const targetDir = path.resolve(modelsDir, id);
   const rel = path.relative(path.resolve(modelsDir), targetDir);
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('Model path escaped modelsDir.');
   await rm(targetDir, { recursive: true, force: true });
-  delete state.installed[id];
-  if (removeCustomEntry) state.customModels = state.customModels.filter(m => m.id !== id);
-  await saveModelState(state, { configDir });
+  await updateModelState(configDir, cur => {
+    delete cur.installed[id];
+    if (removeCustomEntry) cur.customModels = cur.customModels.filter(m => m.id !== id);
+    return cur;
+  });
   return { ok: true, id, removed: true };
 }

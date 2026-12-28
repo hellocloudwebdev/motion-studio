@@ -47,6 +47,13 @@ const PROJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{3,79}$/;
 const activeTurnControllers = new Map();
 let cachedConfiguredSlots = null;
+const cacheConfiguredSlots = summary => {
+  cachedConfiguredSlots = {
+    at: Date.now(),
+    slots: summary.slots.map(s => ({ id: s.id, provider: s.provider, hasKey: Boolean(s.hasApiKey || s.hasAuthToken) }))
+  };
+  return cachedConfiguredSlots.slots;
+};
 const invalidateConfiguredSlots = () => { cachedConfiguredSlots = null; };
 
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
@@ -716,11 +723,18 @@ const server = createServer(async (req, res) => {
       }
       const validation = validateProject(project);
       if (!validation.valid) return send(res, 422, { saved: false, validation });
+      const nextProject = structuredClone(project);
+      nextProject.project = nextProject.project && typeof nextProject.project === 'object' && !Array.isArray(nextProject.project) ? nextProject.project : {};
+      // Guarantee monotonic revisions so two clients sharing the same expectedRevision cannot silently overwrite each other.
+      const nextRevision = currentRevision !== null
+        ? (incomingRevision !== null && incomingRevision > currentRevision ? incomingRevision : currentRevision + 1)
+        : Math.max(1, incomingRevision ?? 1);
+      nextProject.project.revision = nextRevision;
       if (existingRaw !== null) {
         await writeFileAtomic(projFile + '.bak', existingRaw, 'utf8');
       }
-      await writeFileAtomic(projFile, JSON.stringify(project, null, 2) + '\n', 'utf8');
-      return send(res, 200, { saved: true, id, revision: incomingRevision, validation });
+      await writeFileAtomic(projFile, JSON.stringify(nextProject, null, 2) + '\n', 'utf8');
+      return send(res, 200, { saved: true, id, revision: nextRevision, validation });
     }
 
     const artMatch = /^\/api\/projects\/([a-zA-Z0-9_-]{1,80})\/artifacts$/.exec(pathname);
@@ -729,12 +743,15 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/providers') {
-      return send(res, 200, await getProviderSummary(providerOpts));
+      const summary = await getProviderSummary(providerOpts);
+      cacheConfiguredSlots(summary);
+      return send(res, 200, summary);
     }
     if (req.method === 'PUT' && pathname === '/api/providers') {
       const body = await readJson(req);
+      const saved = await saveProviderSettings(body, providerOpts);
       invalidateConfiguredSlots();
-      return send(res, 200, await saveProviderSettings(body, providerOpts));
+      return send(res, 200, saved);
     }
     const testMatch = /^\/api\/providers\/([a-z0-9-]+)\/test$/.exec(pathname);
     if (req.method === 'POST' && testMatch) {
@@ -763,8 +780,9 @@ const server = createServer(async (req, res) => {
     const deleteMatch = /^\/api\/providers\/([a-z0-9-]+)\/secret$/.exec(pathname);
     if (req.method === 'DELETE' && deleteMatch) {
       const kind = parsedUrl.searchParams.get('kind') || 'all';
+      const deleted = await deleteProviderSecret(deleteMatch[1], kind, providerOpts);
       invalidateConfiguredSlots();
-      return send(res, 200, await deleteProviderSecret(deleteMatch[1], kind, providerOpts));
+      return send(res, 200, deleted);
     }
 
     if (req.method === 'GET' && pathname === '/api/models') {
@@ -851,8 +869,8 @@ const server = createServer(async (req, res) => {
     }
     if (sessMatch && req.method === 'PATCH') {
       const body = await readJson(req);
-      if (activeTurnControllers.has(sessMatch[1]) && body.projectId !== undefined) {
-        return send(res, 409, { error: 'Cannot re-bind the project while a turn is running for this session.' });
+      if (activeTurnControllers.has(sessMatch[1])) {
+        return send(res, 409, { error: 'Cannot modify session while a turn is running for this session.' });
       }
       const session = await loadSession(sessMatch[1], sessOpts);
       if (typeof body.title === 'string' && body.title.trim()) session.title = body.title.trim().slice(0, 120);
@@ -872,6 +890,9 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { session: await saveSession(session, sessOpts) });
     }
     if (sessMatch && req.method === 'DELETE') {
+      if (activeTurnControllers.has(sessMatch[1])) {
+        return send(res, 409, { error: 'Cannot delete session while a turn is running for this session.' });
+      }
       return send(res, 200, await deleteSession(sessMatch[1], sessOpts));
     }
     const forkMatch = /^\/api\/chat\/sessions\/([a-zA-Z0-9_-]{4,80})\/fork$/.exec(pathname);
@@ -922,17 +943,29 @@ const server = createServer(async (req, res) => {
         session = await loadSession(sessionId, sessOpts);
         if (body.mode === 'plan' || body.mode === 'build') session.mode = body.mode;
         if (body.permissionMode === 'ask' || body.permissionMode === 'allow-workspace') session.permissionMode = body.permissionMode;
+        const overrideProvider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : null;
+        const overrideBaseUrl = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : null;
+        if (overrideProvider && !PROVIDER_ID_PATTERN.test(overrideProvider)) throw new HttpError(400, 'Invalid provider id.');
         // Note: /message and /approve never re-bind an existing session to a different project.
         // Use PATCH /api/chat/sessions/:id or create a new session instead.
         await saveSession(session, sessOpts);
 
+        // Flush NDJSON headers + turn_ack immediately after session validation so clients get live feedback during vault/tool setup.
+        if (wantsStream) {
+          res.writeHead(200, {
+            'content-type': 'application/x-ndjson; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+            'x-accel-buffering': 'no',
+            'connection': 'keep-alive'
+          });
+          res.flushHeaders?.();
+          writeEvent({ type: 'turn_ack', sessionId, startedAt: Date.now() });
+        }
+
         const llmSlot = await resolveProviderSlotRuntime('llm', providerOpts);
         if (!cachedConfiguredSlots || Date.now() - cachedConfiguredSlots.at > 60_000) {
-          const summary = await getProviderSummary(providerOpts);
-          cachedConfiguredSlots = {
-            at: Date.now(),
-            slots: summary.slots.map(s => ({ id: s.id, provider: s.provider, hasKey: Boolean(s.hasApiKey || s.hasAuthToken) }))
-          };
+          cacheConfiguredSlots(await getProviderSummary(providerOpts));
         }
         const configuredSlots = cachedConfiguredSlots.slots;
         const tools = createMotionStudioTools({
@@ -945,9 +978,6 @@ const server = createServer(async (req, res) => {
         });
         const skillNames = await listSkillNames();
 
-        const overrideProvider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : null;
-        const overrideBaseUrl = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : null;
-        if (overrideProvider && !PROVIDER_ID_PATTERN.test(overrideProvider)) throw new HttpError(400, 'Invalid provider id.');
         const matchesSavedEndpoint = (!overrideProvider || overrideProvider === llmSlot.provider) && (!overrideBaseUrl || overrideBaseUrl === (llmSlot.baseUrl || ''));
         const requestedModel = typeof body.model === 'string' && body.model.trim()
           ? body.model.trim().slice(0, 200)
@@ -961,18 +991,6 @@ const server = createServer(async (req, res) => {
           authToken: matchesSavedEndpoint ? llmSlot.authToken : '',
           stream: wantsStream
         };
-
-        if (wantsStream) {
-          res.writeHead(200, {
-            'content-type': 'application/x-ndjson; charset=utf-8',
-            'cache-control': 'no-store',
-            'x-content-type-options': 'nosniff',
-            'x-accel-buffering': 'no',
-            'connection': 'keep-alive'
-          });
-          res.flushHeaders?.();
-          writeEvent({ type: 'turn_ack', sessionId, startedAt: Date.now() });
-        }
 
         const turnArgs = {
           session,
@@ -994,14 +1012,14 @@ const server = createServer(async (req, res) => {
         return send(res, 200, result);
       } catch (err) {
         if (!wantsStream) throw err;
-        const cancelled = ctrl.signal.aborted || err?.name === 'AbortError';
-        // If nothing has been streamed yet and this was not a cancellation (for example an
-        // unknown session or bad request), let the outer handler return a proper JSON error.
+        // Only treat an error as user/client cancellation when our turn AbortController actually fired.
+        const cancelled = ctrl.signal.aborted;
         if (!res.headersSent && !cancelled) throw err;
         let latestSession = session;
         if (!latestSession) {
           latestSession = await loadSession(sessionId, sessOpts).catch(() => null);
         } else {
+          if (cancelled) latestSession.pendingApproval = null;
           await saveSession(latestSession, sessOpts).catch(() => {});
         }
         if (!res.headersSent) {
