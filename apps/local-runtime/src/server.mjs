@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { access, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateProject, routeScenes, runProjectQA } from '../../../packages/core/src/index.mjs';
@@ -787,6 +788,52 @@ const server = createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname === '/api/models') {
       return send(res, 200, await listModels(modelOpts));
+    }
+    if (req.method === 'GET' && pathname === '/api/settings/info') {
+      const version = (await readFile(path.join(REPO_ROOT, 'VERSION'), 'utf8').catch(() => '1.0.0-alpha.1')).trim();
+      const [skills, sessions, overviewProjects] = await Promise.all([
+        listSkillNames().catch(() => []),
+        listSessions(sessOpts).catch(() => []),
+        listProjectsSummary().catch(() => [])
+      ]);
+      const resolvedConfigDir = path.resolve(configDir || path.join(os.homedir(), '.motion-studio-secrets'));
+      const resolvedModelsDir = path.resolve(modelsDir || path.join(os.homedir(), '.motion-studio-models'));
+      const resolvedSessionsDir = path.resolve(sessionsDir || path.join(os.homedir(), '.motion-studio-sessions'));
+      return send(res, 200, {
+        version,
+        nodeVersion: process.version,
+        platform: process.platform,
+        arch: process.arch,
+        host,
+        port: actualPort,
+        secretBackend: secretStore.backend || 'file',
+        paths: {
+          projectsRoot: PROJECTS_ROOT,
+          configDir: resolvedConfigDir,
+          modelsDir: resolvedModelsDir,
+          sessionsDir: resolvedSessionsDir
+        },
+        counts: {
+          projects: overviewProjects.length,
+          sessions: sessions.length,
+          skills: skills.length,
+          slashCommands: SLASH_COMMANDS.length
+        },
+        skills,
+        slashCommands: SLASH_COMMANDS.map(({ name, description, kind }) => ({ name, description, kind })),
+        policies: {
+          craftOnlyStack: true,
+          craftMutationsRequireApproval: true,
+          maxRenderWorkersDefault: 1,
+          blenderThreads: 2,
+          fixedArgvZeroShell: true
+        },
+        mcpServers: [
+          { id: 'motion-studio', command: 'node', args: [path.join(REPO_ROOT, 'servers/mcp-server/src/index.mjs')] },
+          { id: 'effectcraft-motion-studio', command: 'node', args: [path.join(REPO_ROOT, 'packages/effectcraft-mcp-server/src/index.mjs')] },
+          { id: 'filmcraft-motion-studio', command: 'node', args: [path.join(REPO_ROOT, 'packages/filmcraft-mcp-server/src/index.mjs')] }
+        ]
+      });
     }
     if (req.method === 'POST' && pathname === '/api/models') {
       const body = await readJson(req);
