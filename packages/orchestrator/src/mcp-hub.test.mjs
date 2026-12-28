@@ -46,11 +46,24 @@ test('mcp-hub exposes built-in Craft servers, validates custom stdio/http server
     const afterDel = (await listMcpServers({ configDir: cfg, repoRoot: REPO_ROOT, secretStore: store })).servers;
     assert.equal(afterDel.some(s => s.id === 'figma-ext'), false);
 
-    const configs = buildClientMcpConfigs({ repoRoot: REPO_ROOT, projectsRoot: path.join(REPO_ROOT, 'projects') });
-    assert.equal(configs.servers.length, 3);
+    const configs = buildClientMcpConfigs({ baseUrl: 'http://127.0.0.1:47831' });
+    assert.equal(configs.transport, 'http');
+    assert.equal(configs.endpoint, 'http://127.0.0.1:47831/mcp');
+    assert.equal(configs.servers.length, 1);
+    assert.equal(configs.servers[0].url, 'http://127.0.0.1:47831/mcp');
     assert.match(configs.clients.codex, /\[mcp_servers\."motion-studio"\]/);
-    assert.match(configs.clients.opencode, /"motion-studio"/);
-    assert.equal(configs.clients.generic.includes('super-secret-tok-123'), false);
+    assert.match(configs.clients.codex, /url = "http:\/\/127\.0\.0\.1:47831\/mcp"/);
+    assert.match(configs.clients.codex, /bearer_token_env_var = "MOTION_STUDIO_TOKEN"/);
+    assert.match(configs.clients.opencode, /"type": "remote"/);
+    assert.match(configs.clients.opencode, /\{env:MOTION_STUDIO_TOKEN\}/);
+    assert.match(configs.clients.claude, /"type": "http"/);
+    assert.match(configs.clients.cursor, /http:\/\/127\.0\.0\.1:47831\/mcp/);
+    for (const text of Object.values(configs.clients)) {
+      assert.equal(text.includes('super-secret-tok-123'), false);
+      assert.equal(text.includes('index.mjs'), false, 'URL-only configs must not include file paths');
+      assert.equal(text.includes('MOTION_STUDIO_PROJECTS_DIR'), false, 'URL-only configs must not include directory paths');
+      assert.equal(/[A-Za-z]:\\/.test(text), false, 'URL-only configs must not contain Windows drive paths');
+    }
   } finally {
     await rm(cfg, { recursive: true, force: true });
   }

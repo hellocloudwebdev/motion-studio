@@ -274,13 +274,14 @@ export async function listProviderModels({
   authMode = 'auto',
   apiKey,
   authToken,
+  modality = null,
   timeoutMs = 8_000,
   fetchImpl = fetch
 } = {}) {
   const defaults = PROVIDER_DEFAULTS[provider] || PROVIDER_DEFAULTS.custom;
   const resolvedBase = (baseUrl || defaults.baseUrl || '').trim();
   if (!resolvedBase) return { provider, models: [], note: 'No baseUrl configured.' };
-  const clean = validateProviderUrl(resolvedBase, { label: 'LLM baseUrl' });
+  const clean = validateProviderUrl(resolvedBase, { label: 'Provider baseUrl' });
   const headers = { Accept: 'application/json' };
   const key = (apiKey || '').trim();
   const tok = (authToken || '').trim();
@@ -293,24 +294,41 @@ export async function listProviderModels({
     else if (key) headers.Authorization = 'Bearer ' + key;
   }
 
+  const baseNoEndpoint = clean.replace(/\/(chat\/completions|responses|messages|images\/generations|videos\/generations)$/, '');
   const candidateUrl = provider === 'ollama'
-    ? clean.replace(/\/v1$/, '') + '/api/tags'
-    : (clean.endsWith('/models') ? clean : clean + '/models');
+    ? baseNoEndpoint.replace(/\/v1$/, '') + '/api/tags'
+    : (baseNoEndpoint.endsWith('/models') ? baseNoEndpoint : baseNoEndpoint + '/models');
 
   const response = await fetchImpl(candidateUrl, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
   if (!response.ok) {
-    throw new Error(`Model discovery failed for ${provider} (HTTP ${response.status}).`);
+    const err = new Error(`Model discovery failed for ${provider} (HTTP ${response.status}).`);
+    err.httpStatus = response.status;
+    err.endpoint = candidateUrl;
+    throw err;
   }
   const data = await response.json();
-  let models = [];
+  let rawModels = [];
   if (provider === 'ollama' && Array.isArray(data?.models)) {
-    models = data.models.map(m => ({ id: String(m.name || m.model || ''), label: String(m.name || m.model || '') })).filter(m => m.id);
+    rawModels = data.models.map(m => ({ id: String(m.name || m.model || ''), label: String(m.name || m.model || ''), modalities: [] })).filter(m => m.id);
   } else if (Array.isArray(data?.data)) {
-    models = data.data.map(m => ({ id: String(m.id || ''), label: String(m.name || m.id || '') })).filter(m => m.id);
+    rawModels = data.data.map(m => ({
+      id: String(m.id || ''),
+      label: String(m.name || m.id || ''),
+      modalities: Array.isArray(m?.architecture?.output_modalities) ? m.architecture.output_modalities : []
+    })).filter(m => m.id);
   } else if (Array.isArray(data?.models)) {
-    models = data.models.map(m => ({ id: String(m.id || m.name || ''), label: String(m.display_name || m.name || m.id || '') })).filter(m => m.id);
+    rawModels = data.models.map(m => ({
+      id: String(m.id || m.name || ''),
+      label: String(m.display_name || m.name || m.id || ''),
+      modalities: Array.isArray(m?.architecture?.output_modalities) ? m.architecture.output_modalities : []
+    })).filter(m => m.id);
   }
-  return { provider, endpoint: candidateUrl, models: models.slice(0, 120) };
+  let filtered = rawModels;
+  if (modality && rawModels.some(m => m.modalities.includes(modality))) {
+    filtered = rawModels.filter(m => m.modalities.includes(modality));
+  }
+  const models = filtered.slice(0, 300).map(({ id, label }) => ({ id, label }));
+  return { provider, endpoint: candidateUrl, models, totalAvailable: rawModels.length };
 }
 
 export async function chatTurn({

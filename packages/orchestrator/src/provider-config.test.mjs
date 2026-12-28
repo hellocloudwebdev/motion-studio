@@ -1,14 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
   PROVIDER_SLOTS,
+  activateProviderEntry,
+  deleteProviderEntry,
   deleteProviderSecret,
   getProviderSummary,
   normalizeSlotPatch,
   resolveProviderSlotRuntime,
+  saveProviderEntry,
   saveProviderSettings,
   validateProviderUrl
 } from './provider-config.mjs';
@@ -119,6 +122,110 @@ test('custom llm provider prefers saved vault secret over env and never inherits
     const summary = (await getProviderSummary({ configDir: dir, env, secretStore: store })).slots.find(s => s.id === 'llm');
     assert.equal(summary.apiKeySource, 'encrypted-vault');
     assert.equal(summary.apiKeySecretName, 'LLM_CUSTOM_API_KEY');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('multi-provider profiles isolate secrets across llm, image-gen, and video-gen and migrate legacy providers.json', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ms-provider-multi-'));
+  try {
+    const store = createSecretStore({ platform: 'win32', vaultDir: dir, preferVault: true, env: {} });
+    const env = { OPENROUTER_API_KEY: 'sk-env-must-not-leak' };
+
+    // Legacy v1.0 flat providers.json migrates transparently into entries[].
+    await writeFile(path.join(dir, 'providers.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      slots: {
+        llm: { provider: 'custom', baseUrl: 'https://primary.example.com/v1', model: 'primary-model' }
+      }
+    }), 'utf8');
+    await store.setSecret('LLM_CUSTOM_API_KEY', 'sk-primary-legacy');
+
+    const migrated = (await getProviderSummary({ configDir: dir, env, secretStore: store })).slots.find(s => s.id === 'llm');
+    assert.equal(migrated.activeEntryId, 'default');
+    assert.equal(migrated.entries.length, 1);
+    assert.equal(migrated.hasApiKey, true);
+    assert.equal((await resolveProviderSlotRuntime('llm', { configDir: dir, env, secretStore: store })).apiKey, 'sk-primary-legacy');
+
+    // Add a second custom LLM profile with isolated secrets + activate: false.
+    await saveProviderEntry('llm', {
+      id: 'backup-llm',
+      label: 'Backup LLM',
+      provider: 'custom',
+      baseUrl: 'https://backup.example.com/v1',
+      model: 'backup-model',
+      apiKey: 'sk-backup-isolated',
+      activate: false
+    }, { configDir: dir, env, secretStore: store });
+
+    // Add a third local Ollama profile with authMode none (must succeed on loopback).
+    await saveProviderEntry('llm', {
+      id: 'local-ollama',
+      label: 'Local Ollama',
+      provider: 'ollama',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'qwen2.5:14b',
+      authMode: 'none',
+      activate: false
+    }, { configDir: dir, env, secretStore: store });
+
+    // Multiple profiles for image-gen and video-gen as well.
+    await saveProviderEntry('image-gen', {
+      id: 'img-primary', label: 'OpenRouter Images', provider: 'openrouter', enabled: true,
+      baseUrl: 'https://openrouter.ai/api/v1', model: 'google/gemini-2.5-flash-image', apiKey: 'sk-img-one', activate: true
+    }, { configDir: dir, env, secretStore: store });
+    await saveProviderEntry('image-gen', {
+      id: 'img-custom', label: 'Custom Image Studio', provider: 'custom', enabled: true,
+      baseUrl: 'https://images.example.com/v1', model: 'flux-pro', apiKey: 'sk-img-two', activate: false
+    }, { configDir: dir, env, secretStore: store });
+    await saveProviderEntry('video-gen', {
+      id: 'vid-one', label: 'Local Gradient', provider: 'local-gradient', enabled: true, activate: true
+    }, { configDir: dir, env, secretStore: store });
+    await saveProviderEntry('video-gen', {
+      id: 'vid-two', label: 'Custom Video API', provider: 'custom', enabled: true,
+      baseUrl: 'https://video.example.com/v1', model: 'veo-custom', apiKey: 'sk-vid-two', activate: false
+    }, { configDir: dir, env, secretStore: store });
+
+    const summary = await getProviderSummary({ configDir: dir, env, secretStore: store });
+    const serialized = JSON.stringify(summary);
+    for (const secret of ['sk-primary-legacy', 'sk-backup-isolated', 'sk-img-one', 'sk-img-two', 'sk-vid-two', 'sk-env-must-not-leak']) {
+      assert.equal(serialized.includes(secret), false, 'Summary must never echo secrets');
+    }
+    const disk = await readFile(path.join(dir, 'providers.json'), 'utf8');
+    for (const secret of ['sk-primary-legacy', 'sk-backup-isolated', 'sk-img-one', 'sk-img-two', 'sk-vid-two']) {
+      assert.equal(disk.includes(secret), false, 'providers.json must never store secrets');
+    }
+
+    assert.equal(summary.slots.find(s => s.id === 'llm').entries.length, 3);
+    assert.equal(summary.slots.find(s => s.id === 'image-gen').entries.length, 2);
+    assert.equal(summary.slots.find(s => s.id === 'video-gen').entries.length, 2);
+
+    // Non-active custom profile gets ONLY its own isolated secret (never primary or env).
+    const backupRt = await resolveProviderSlotRuntime('llm', { configDir: dir, env, secretStore: store, entryId: 'backup-llm' });
+    assert.equal(backupRt.apiKey, 'sk-backup-isolated');
+    const localRt = await resolveProviderSlotRuntime('llm', { configDir: dir, env, secretStore: store, entryId: 'local-ollama' });
+    assert.equal(localRt.apiKey, undefined);
+
+    // Activating switches top-level mirror cleanly.
+    const activated = await activateProviderEntry('image-gen', 'img-custom', { configDir: dir, env, secretStore: store });
+    const imgSlot = activated.slots.find(s => s.id === 'image-gen');
+    assert.equal(imgSlot.activeEntryId, 'img-custom');
+    assert.equal(imgSlot.model, 'flux-pro');
+    assert.equal((await resolveProviderSlotRuntime('image-gen', { configDir: dir, env, secretStore: store })).apiKey, 'sk-img-two');
+
+    // Deleting active entry promotes remaining entry and deletes only the deleted entry's secret.
+    const afterDel = await deleteProviderEntry('image-gen', 'img-custom', { configDir: dir, env, secretStore: store });
+    const imgAfter = afterDel.slots.find(s => s.id === 'image-gen');
+    assert.equal(imgAfter.activeEntryId, 'img-primary');
+    assert.equal(imgAfter.entries.length, 1);
+    assert.equal((await resolveProviderSlotRuntime('image-gen', { configDir: dir, env, secretStore: store })).apiKey, 'sk-img-one');
+
+    // Deleting the last entry resets slot cleanly.
+    const afterLast = await deleteProviderEntry('image-gen', 'img-primary', { configDir: dir, env, secretStore: store });
+    const imgReset = afterLast.slots.find(s => s.id === 'image-gen');
+    assert.equal(imgReset.activeEntryId, 'default');
+    assert.equal(imgReset.entries[0].persisted, false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

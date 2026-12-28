@@ -7,6 +7,8 @@ import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 const entry = path.resolve('apps/local-runtime/src/server.mjs');
 
@@ -84,7 +86,21 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
 
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'mock-director-1' }] }));
+      return res.end(JSON.stringify({
+        data: [
+          { id: 'mock-director-1', architecture: { output_modalities: ['text'] } },
+          { id: 'mock-image-1', architecture: { output_modalities: ['image'] } }
+        ]
+      }));
+    }
+    if (req.url === '/v1/other-host/models') {
+      if (req.headers.authorization) leakedHeader = req.headers.authorization;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ data: [{ id: 'other-model' }] }));
+    }
+    if (req.url === '/v1/missing/models') {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Not found' }));
     }
     const msgs = body.messages || [];
     const lastUser = [...msgs].reverse().find(m => m.role === 'user')?.content || '';
@@ -509,11 +525,15 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     const info = JSON.parse(infoText);
     assert.equal(info.host, '127.0.0.1');
     assert.ok(info.paths?.projectsRoot && info.paths?.configDir && info.paths?.modelsDir && info.paths?.sessionsDir);
-    assert.ok(Array.isArray(info.mcpServers) && info.mcpServers.length === 3);
+    assert.ok(Array.isArray(info.mcpServers) && info.mcpServers.length === 1);
+    assert.equal(info.mcpServers[0].transport, 'http');
+    assert.equal(info.mcpEndpoint, origin + '/mcp');
     assert.equal(info.policies?.craftOnlyStack, true);
     assert.equal(info.policies?.maxRenderWorkersDefault, 1);
     assert.ok(Array.isArray(info.slashCommands) && info.slashCommands.length > 0);
     assert.ok(info.mcpClients?.claude && info.mcpClients?.codex && info.mcpClients?.opencode);
+    assert.equal(info.mcpClients.claude.includes('index.mjs'), false);
+    assert.equal(info.mcpClients.claude.includes(token), false);
     assert.ok(failSnap.session.messages.some(m => m.role === 'user' && m.content === 'fail-test please'));
 
     // ---- Project PATCH, duplicate, and DELETE ----
@@ -578,7 +598,107 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     const mcpDel = await fetch(origin + '/api/mcp/servers/ext-demo', { method: 'DELETE', headers: auth });
     assert.equal(mcpDel.status, 200);
     const clientCfgs = await (await fetch(origin + '/api/mcp/client-configs', { headers: auth })).json();
+    assert.equal(clientCfgs.endpoint, origin + '/mcp');
     assert.ok(clientCfgs.clients?.claude && clientCfgs.clients?.codex && clientCfgs.clients?.cursor && clientCfgs.clients?.opencode);
+    for (const text of Object.values(clientCfgs.clients)) {
+      assert.equal(text.includes(origin + '/mcp'), true);
+      assert.equal(text.includes('index.mjs'), false, 'Client config must be URL-only with no file locations');
+      assert.equal(text.includes(token), false, 'Client config must never embed the live token');
+    }
+
+    // ---- Stateless Streamable HTTP /mcp endpoint ----
+    const unauthMcp = await fetch(origin + '/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(unauthMcp.status, 401);
+    const getMcp = await fetch(origin + '/mcp', { method: 'GET', headers: auth });
+    assert.equal(getMcp.status, 405);
+
+    const mcpClient = new Client({ name: 'runtime-test-client', version: '1.0.0' });
+    const httpTransport = new StreamableHTTPClientTransport(new URL(origin + '/mcp'), {
+      requestInit: { headers: { Authorization: 'Bearer ' + token } }
+    });
+    try {
+      await mcpClient.connect(httpTransport);
+      const listed = await mcpClient.listTools();
+      assert.ok(listed.tools.length >= 56, `Expected >= 56 tools over HTTP /mcp, got ${listed.tools.length}`);
+      const listRes = await mcpClient.callTool({ name: 'video.list_projects', arguments: {} });
+      const parsedList = JSON.parse(listRes.content[0].text);
+      assert.ok(parsedList.projects.some(p => p.id === 'fresh-starter'));
+      assert.equal(parsedList.projectsRoot, undefined, 'video.list_projects should not expose filesystem root');
+    } finally {
+      await mcpClient.close().catch(() => {});
+    }
+
+    // ---- Multi-provider profiles CRUD across llm, image-gen, video-gen ----
+    const addImg1 = await fetch(origin + '/api/providers/image-gen/entries', {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ id: 'img-a', label: 'Img A', provider: 'openrouter', enabled: true, baseUrl: 'https://openrouter.ai/api/v1', model: 'm-a', apiKey: 'img-secret-a', activate: true })
+    });
+    assert.equal(addImg1.status, 201);
+    const addImg2Text = await (await fetch(origin + '/api/providers/image-gen/entries', {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ id: 'img-b', label: 'Img B', provider: 'custom', enabled: true, baseUrl: 'https://img-b.example.com/v1', model: 'm-b', apiKey: 'img-secret-b', activate: false })
+    })).text();
+    assert.equal(addImg2Text.includes('img-secret-b'), false);
+    const addImg2Json = JSON.parse(addImg2Text);
+    const imgSlot = addImg2Json.slots.find(s => s.id === 'image-gen');
+    assert.equal(imgSlot.entries.length, 2);
+    assert.equal(imgSlot.activeEntryId, 'img-a');
+
+    const testImgB = await (await fetch(origin + '/api/providers/image-gen/entries/img-b/test', { method: 'POST', headers: authJson, body: '{}' })).json();
+    assert.equal(testImgB.ok, true);
+    assert.equal(testImgB.entryId, 'img-b');
+    assert.equal(testImgB.hasCredentials, true);
+
+    const actImgB = await (await fetch(origin + '/api/providers/image-gen/entries/img-b/activate', { method: 'POST', headers: authJson, body: '{}' })).json();
+    assert.equal(actImgB.slots.find(s => s.id === 'image-gen').activeEntryId, 'img-b');
+
+    const putImgB = await (await fetch(origin + '/api/providers/image-gen/entries/img-b', {
+      method: 'PUT', headers: authJson, body: JSON.stringify({ label: 'Img B Renamed', model: 'm-b-2' })
+    })).json();
+    assert.equal(putImgB.slots.find(s => s.id === 'image-gen').model, 'm-b-2');
+
+    const clearImgB = await (await fetch(origin + '/api/providers/image-gen/entries/img-b/secret?kind=all', { method: 'DELETE', headers: auth })).json();
+    const imgBEntry = clearImgB.slots.find(s => s.id === 'image-gen').entries.find(e => e.id === 'img-b');
+    assert.equal(imgBEntry.hasApiKey, false);
+
+    const delImgB = await (await fetch(origin + '/api/providers/image-gen/entries/img-b', { method: 'DELETE', headers: auth })).json();
+    assert.equal(delImgB.slots.find(s => s.id === 'image-gen').activeEntryId, 'img-a');
+
+    const addVid = await fetch(origin + '/api/providers/video-gen/entries', {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ id: 'vid-alt', label: 'Alt Video', provider: 'custom', enabled: true, baseUrl: 'https://video.example.com/v1', apiKey: 'vid-secret-x', activate: false })
+    });
+    assert.equal(addVid.status, 201);
+    const addLlm = await fetch(origin + '/api/providers/llm/entries', {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ id: 'llm-alt', label: 'Alt LLM', provider: 'openai-compatible', baseUrl: mockUrl, model: 'mock-director-1', apiKey: 'llm-secret-alt', activate: false })
+    });
+    assert.equal(addLlm.status, 201);
+    const testLlmAlt = await (await fetch(origin + '/api/providers/llm/entries/llm-alt/test', { method: 'POST', headers: authJson, body: '{}' })).json();
+    assert.equal(testLlmAlt.ok, true);
+    assert.equal(testLlmAlt.modelCount, 2);
+
+    // ---- Model fetch across slots (saved entry, image modality filter, unsaved URL safety, 404 handling) ----
+    const fetchLlmModels = await (await fetch(origin + '/api/providers/llm/entries/llm-alt/models', { headers: auth })).json();
+    assert.equal(fetchLlmModels.ok, true);
+    assert.equal(fetchLlmModels.models.length, 2);
+    const fetchImgModels = await (await fetch(origin + '/api/providers/image-gen/models', {
+      method: 'POST', headers: authJson, body: JSON.stringify({ provider: 'openrouter', baseUrl: mockUrl, authMode: 'none' })
+    })).json();
+    assert.equal(fetchImgModels.ok, true);
+    assert.deepEqual(fetchImgModels.models.map(m => m.id), ['mock-image-1']);
+    const fetchMissing = await (await fetch(origin + '/api/providers/audio/models', {
+      method: 'POST', headers: authJson, body: JSON.stringify({ provider: 'fish-audio', baseUrl: mockUrl + '/missing', authMode: 'none' })
+    })).json();
+    assert.equal(fetchMissing.ok, false);
+    assert.match(fetchMissing.warning || '', /does not expose a standard \/models endpoint/i);
+
+    leakedHeader = null;
+    const fetchDiffHost = await (await fetch(origin + '/api/providers/llm/models', {
+      method: 'POST', headers: authJson, body: JSON.stringify({ entryId: 'llm-alt', provider: 'openai-compatible', baseUrl: mockUrl + '/other-host' })
+    })).json();
+    assert.equal(fetchDiffHost.ok, true);
+    assert.equal(leakedHeader, null, 'Stored API key must never be sent to a different typed baseUrl');
   } finally {
     child.kill();
     await once(child, 'exit').catch(() => {});

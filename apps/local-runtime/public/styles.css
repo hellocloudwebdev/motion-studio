@@ -671,6 +671,12 @@ th { border-top: 0; font-size: 11px; font-weight: 500; color: var(--text-3); bac
 .kv-val { font: 12px/1.4 var(--font-mono); color: var(--text); word-break: break-all; flex: 1 1 200px; text-align: right; }
 .chip-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
 .code-pre { margin: 0; padding: 12px 14px; border-radius: 10px; background: var(--sidebar); border: 1px solid var(--line); font: 11.5px/1.55 var(--font-mono); color: var(--text-2); overflow-x: auto; max-block-size: 280px; }
+.endpoint-bar { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 10px; background: var(--sidebar); border: 1px solid var(--line); flex-wrap: wrap; }
+.endpoint-url { flex: 1 1 200px; font-size: 12.5px; color: var(--text); word-break: break-all; }
+.provider-row.is-active { background: color-mix(in srgb, var(--accent-soft) 45%, var(--elevated)); }
+.provider-row.is-editing { box-shadow: inset 2px 0 0 var(--accent); }
+.provider-row-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 600; font-size: 13px; color: var(--text); }
+.provider-row-sub { font-size: 11.5px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings-nav-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 6px 8px; border-bottom: 1px solid var(--line); }
 .settings-nav-title { font-size: 13px; font-weight: 600; color: var(--text); }
 .ctx-menu {

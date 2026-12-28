@@ -5,7 +5,8 @@ export { defaultRunState, loadRunState, saveRunState, runStatePath, invalidateOn
 export { createSecretStore } from './secret-store.mjs';
 export {
   PROVIDER_SLOTS, getProviderSlot, validateProviderUrl, loadProviderConfig, normalizeSlotPatch,
-  getProviderSummary, saveProviderSettings, deleteProviderSecret, resolveProviderSlotRuntime
+  getProviderSummary, saveProviderSettings, saveProviderEntry, activateProviderEntry, deleteProviderEntry,
+  deleteProviderSecret, resolveProviderSlotRuntime
 } from './provider-config.mjs';
 export {
   DEFAULT_MODEL_CATALOG, assertValidModelId, loadModelState, listModels, addCustomModel, downloadModel, removeModel

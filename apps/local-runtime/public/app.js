@@ -65,6 +65,8 @@
     mcpClientTab: 'claude',
     mcpProbeResults: {},
     mcpEditingId: null,
+    providerEditing: {},
+    fetchedModels: {},
     skillsList: null,
     selectedSkillId: null,
     skillDraft: null,
@@ -2532,9 +2534,10 @@
     const info = state.settingsInfo;
     const servers = state.mcpServers || [];
     const skills = state.skillsList || [];
+    const endpoint = info?.mcpEndpoint || (info ? `http://${info.host}:${info.port}/mcp` : `${location.origin}/mcp`);
     const clients = info?.mcpClients || {};
     const clientLabels = [['claude', 'Claude'], ['cursor', 'Cursor'], ['codex', 'Codex (TOML)'], ['opencode', 'OpenCode'], ['generic', 'JSON']];
-    const activeClient = clients[state.mcpClientTab] || clients.generic || (info ? JSON.stringify({ mcpServers: Object.fromEntries((info.mcpServers || []).map(s => [s.id, { command: s.command, args: s.args }])) }, null, 2) : '');
+    const activeClient = clients[state.mcpClientTab] || clients.generic || '';
 
     // Add / Edit MCP server form
     const editTarget = state.mcpEditingId ? servers.find(s => s.id === state.mcpEditingId) : null;
@@ -2589,7 +2592,13 @@
           el('h2', { class: 'settings-section-title', text: '1. Connect External Agents to Motion Studio' }),
           el('button', { type: 'button', class: 'btn btn-primary small', text: 'Copy config', disabled: !activeClient, onclick: () => copyText(activeClient, `${state.mcpClientTab} MCP config copied.`) })
         ]),
-        el('p', { class: 'settings-row-desc', text: 'Paste into your external agent config (zero API keys included; paths set MOTION_STUDIO_PROJECTS_DIR automatically).' }),
+        el('p', { class: 'settings-row-desc', text: 'Connect over Streamable HTTP using this local URL — no file paths required. Exposes all 56 Motion Studio tools (including EffectCraft & FilmCraft bridge). Set MOTION_STUDIO_TOKEN in your client environment; raw tokens are never embedded.' }),
+        el('div', { class: 'endpoint-bar' }, [
+          el('span', { class: 'tag ok mono', text: 'HTTP MCP' }),
+          el('code', { class: 'endpoint-url mono', text: endpoint }),
+          el('button', { type: 'button', class: 'btn small', text: 'Copy URL', onclick: () => copyText(endpoint, 'MCP URL copied.') })
+        ]),
+        el('div', { class: 'dim', style: 'font-size:11.5px', text: 'Desktop app binds an ephemeral loopback port per launch. Run standalone npm run runtime for the fixed http://127.0.0.1:47831/mcp URL.' }),
         segControl(clientLabels, state.mcpClientTab, v => { state.mcpClientTab = v; render(); }, 'External agent client format'),
         activeClient ? el('pre', { class: 'code-pre', text: activeClient }) : el('div', { class: 'empty-state', text: state.settingsInfoError || 'Loading MCP client configs…' })
       ]),
@@ -2786,16 +2795,118 @@
   }
 
   function buildSlotPane(slot) {
-    const idp = 'slot-' + slot.id;
-    const pSel = el('select', { id: idp + '-provider' }, slot.providers.map(p => el('option', { value: p, text: p, selected: p === slot.provider })));
-    const aSel = el('select', { id: idp + '-auth' }, ['auto', 'api-key', 'bearer', 'none'].map(m => el('option', { value: m, text: m, selected: m === slot.authMode })));
-    const base = el('input', { id: idp + '-base', type: 'url', class: 'mono', value: slot.baseUrl || '', placeholder: slot.defaultBaseUrl || 'https://...' });
-    const modListId = slot.id === 'llm' ? 'llm-model-datalist' : null;
-    const mod = el('input', { id: idp + '-model', type: 'text', class: 'mono', value: slot.model || '', placeholder: 'Model ID', ...(modListId ? { list: modListId } : {}) });
-    const modDatalist = modListId ? el('datalist', { id: modListId }, state.llmModels.map(m => el('option', { value: m.id, text: m.label || m.id }))) : null;
-    const key = el('input', { id: idp + '-key', type: 'password', autocomplete: 'off', placeholder: slot.hasApiKey ? 'Stored — enter to replace' : 'API key' });
-    const tok = el('input', { id: idp + '-token', type: 'password', autocomplete: 'off', placeholder: slot.hasAuthToken ? 'Stored — enter to replace' : 'Bearer token' });
+    const entries = Array.isArray(slot.entries) && slot.entries.length ? slot.entries : [{
+      id: slot.activeEntryId || 'default',
+      label: slot.activeLabel || 'Default',
+      provider: slot.provider,
+      baseUrl: slot.baseUrl,
+      model: slot.model,
+      authMode: slot.authMode,
+      enabled: slot.enabled,
+      transport: slot.transport,
+      mcpUrl: slot.mcpUrl,
+      mcpTool: slot.mcpTool,
+      voiceId: slot.voiceId,
+      apiKeySecretName: slot.apiKeySecretName,
+      authTokenSecretName: slot.authTokenSecretName,
+      hasApiKey: slot.hasApiKey,
+      apiKeySource: slot.apiKeySource,
+      hasAuthToken: slot.hasAuthToken,
+      authTokenSource: slot.authTokenSource,
+      isActive: true,
+      persisted: false
+    }];
+    const editChoice = state.providerEditing[slot.id] || slot.activeEntryId || entries[0].id;
+    const isNew = editChoice === '__new__';
+    const current = isNew
+      ? {
+        id: '', label: '', provider: slot.defaultProvider || slot.providers[0],
+        baseUrl: '', model: '', authMode: 'auto', enabled: !slot.supportsOptIn,
+        transport: 'api', mcpUrl: '', mcpTool: 'text_to_speech', voiceId: '',
+        apiKeySecretName: '(auto-isolated per profile)', authTokenSecretName: '(auto-isolated per profile)',
+        hasApiKey: false, apiKeySource: null, hasAuthToken: false, authTokenSource: null, isActive: false, persisted: false
+      }
+      : (entries.find(e => e.id === editChoice) || entries.find(e => e.isActive) || entries[0]);
+    const idp = 'slot-' + slot.id + '-' + (isNew ? 'new' : current.id);
+    const cacheKey = slot.id + ':' + (isNew ? '__new__' : current.id);
+    const cachedFetch = state.fetchedModels[cacheKey] || null;
+    const labelIn = el('input', { id: idp + '-label', type: 'text', placeholder: 'e.g. Primary, Local Ollama, Backup', value: current.label || '' });
+    const idIn = isNew ? el('input', { id: idp + '-id', type: 'text', class: 'mono', placeholder: 'Optional slug (auto-generated)' }) : null;
+    const pSel = el('select', { id: idp + '-provider' }, slot.providers.map(p => el('option', { value: p, text: p, selected: p === current.provider })));
+    const aSel = el('select', { id: idp + '-auth' }, ['auto', 'api-key', 'bearer', 'none'].map(m => el('option', { value: m, text: m, selected: m === current.authMode })));
+    const base = el('input', { id: idp + '-base', type: 'url', class: 'mono', value: current.baseUrl || '', placeholder: slot.defaultBaseUrl || 'https://...' });
+    const dlModels = cachedFetch?.models?.length ? cachedFetch.models : (slot.id === 'llm' && current.isActive ? state.llmModels : []);
+    const modListId = idp + '-model-datalist';
+    const mod = el('input', { id: idp + '-model', type: 'text', class: 'mono', value: current.model || '', placeholder: 'Model ID', list: modListId });
+    const modDatalist = el('datalist', { id: modListId }, dlModels.map(m => el('option', { value: m.id, text: m.label || m.id })));
+    const key = el('input', { id: idp + '-key', type: 'password', autocomplete: 'off', placeholder: current.hasApiKey ? 'Stored — enter to replace' : 'API key' });
+    const tok = el('input', { id: idp + '-token', type: 'password', autocomplete: 'off', placeholder: current.hasAuthToken ? 'Stored — enter to replace' : 'Bearer token' });
+    const activateChk = isNew ? el('input', { id: idp + '-activate', type: 'checkbox', checked: true }) : null;
+
+    const refreshLlmIfNeeded = () => {
+      if (slot.id === 'llm') api('GET', '/api/chat/models').then(r => { state.llmModels = r.models || []; syncModelDropdown(); }).catch(() => {});
+    };
+    const modelPickerSlot = el('div', { style: 'display:flex;flex-direction:column;gap:5px' });
+    const renderModelPicker = fetchInfo => {
+      const list = fetchInfo?.models?.length ? fetchInfo.models : (slot.id === 'llm' && current.isActive ? state.llmModels : []);
+      modDatalist.replaceChildren(...list.map(m => el('option', { value: m.id, text: m.label || m.id })));
+      const kids = [];
+      if (list.length) {
+        kids.push(el('select', {
+          id: idp + '-model-picker',
+          class: 'mono',
+          'aria-label': 'Choose a fetched model',
+          onchange: e => { if (e.currentTarget.value) mod.value = e.currentTarget.value; }
+        }, [
+          el('option', { value: '', text: `Pick from ${list.length} fetched model${list.length === 1 ? '' : 's'}…` }),
+          ...list.map(m => el('option', {
+            value: m.id,
+            text: m.label && m.label !== m.id ? `${m.id} — ${m.label}` : m.id,
+            selected: m.id === (mod.value || current.model)
+          }))
+        ]));
+      }
+      if (fetchInfo?.warning) {
+        kids.push(el('div', { class: 'dim', style: 'font-size:11.5px', text: fetchInfo.warning }));
+      } else if (fetchInfo?.models?.length) {
+        kids.push(el('div', { class: 'dim', style: 'font-size:11px', text: `Loaded from ${fetchInfo.endpoint || 'provider endpoint'}` }));
+      }
+      modelPickerSlot.replaceChildren(...kids);
+    };
+    renderModelPicker(cachedFetch);
+    const canFetchModels = () => !['local', 'local-gradient', 'pexels', 'unsplash'].includes(pSel.value);
+    const fetchBtn = el('button', {
+      type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:1px 6px;border-radius:4px', text: 'Fetch models',
+      onclick: e => withBusy(e.currentTarget, async () => {
+        if (!canFetchModels()) { toast(`"${pSel.value}" does not expose a live model list.`, ''); return; }
+        const body = {
+          provider: pSel.value,
+          baseUrl: base.value.trim(),
+          authMode: aSel.value
+        };
+        if (!isNew && current.persisted) body.entryId = current.id;
+        if (key.value.trim()) body.apiKey = key.value.trim();
+        if (tok.value.trim()) body.authToken = tok.value.trim();
+        const r = await api('POST', '/api/providers/' + encodeURIComponent(slot.id) + '/models', body);
+        const info = {
+          models: r.models || [],
+          endpoint: r.endpoint || null,
+          warning: r.warning || null,
+          fetchedAt: Date.now()
+        };
+        state.fetchedModels[cacheKey] = info;
+        if (slot.id === 'llm' && current.isActive && r.models?.length) {
+          state.llmModels = r.models;
+          syncModelDropdown();
+        }
+        renderModelPicker(info);
+        toast(r.models?.length ? `Fetched ${r.models.length} model${r.models.length === 1 ? '' : 's'}.` : (r.warning || 'No models returned.'), r.models?.length ? 'ok' : '');
+      })
+    });
+
     const grid = el('div', { class: 'form-grid' }, [
+      el('div', { class: isNew ? 'field' : 'field full' }, [el('label', { for: idp + '-label', text: 'Profile label' }), labelIn]),
+      isNew ? el('div', { class: 'field' }, [el('label', { for: idp + '-id', text: 'Profile ID (optional)' }), idIn]) : null,
       el('div', { class: 'field' }, [el('label', { for: idp + '-provider', text: 'Provider' }), pSel]),
       el('div', { class: 'field' }, [el('label', { for: idp + '-auth', text: 'Auth mode' }), aSel]),
       el('div', { class: 'field full' }, [
@@ -2808,26 +2919,18 @@
       el('div', { class: 'field full' }, [
         el('div', { class: 'field-head' }, [
           el('label', { for: idp + '-model', text: 'Model ID' }),
-          slot.id === 'llm' ? el('button', {
-            type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:1px 6px;border-radius:4px', text: 'Load live models',
-            onclick: e => withBusy(e.currentTarget, async () => {
-              const r = await api('GET', '/api/chat/models');
-              state.llmModels = r.models || [];
-              render();
-              toast(r.models?.length ? `Loaded ${r.models.length} live models.` : (r.warning || 'No models returned.'), r.models?.length ? 'ok' : '');
-            })
-          }) : null
+          fetchBtn
         ]),
-        mod, modDatalist
+        mod, modDatalist, modelPickerSlot
       ]),
-      el('div', { class: 'field' }, [el('label', { for: idp + '-key' }, ['API Key ', el('span', { class: 'mono dim', text: slot.apiKeySecretName })]), key]),
-      el('div', { class: 'field' }, [el('label', { for: idp + '-token' }, ['Bearer Token ', el('span', { class: 'mono dim', text: slot.authTokenSecretName })]), tok])
+      el('div', { class: 'field' }, [el('label', { for: idp + '-key' }, ['API Key ', el('span', { class: 'mono dim', text: current.apiKeySecretName || '' })]), key]),
+      el('div', { class: 'field' }, [el('label', { for: idp + '-token' }, ['Bearer Token ', el('span', { class: 'mono dim', text: current.authTokenSecretName || '' })]), tok])
     ]);
     let trSel, mcpUrl, mcpTool, voiceIn, optIn;
     if (slot.supportsTransport) {
-      trSel = el('select', { id: idp + '-transport' }, ['api', 'mcp'].map(t => el('option', { value: t, text: t, selected: t === slot.transport })));
-      mcpUrl = el('input', { id: idp + '-mcp-url', type: 'url', class: 'mono', value: slot.mcpUrl || '', placeholder: 'https://mcp.example.com/mcp' });
-      mcpTool = el('input', { id: idp + '-mcp-tool', type: 'text', class: 'mono', value: slot.mcpTool || 'text_to_speech' });
+      trSel = el('select', { id: idp + '-transport' }, ['api', 'mcp'].map(t => el('option', { value: t, text: t, selected: t === current.transport })));
+      mcpUrl = el('input', { id: idp + '-mcp-url', type: 'url', class: 'mono', value: current.mcpUrl || '', placeholder: 'https://mcp.example.com/mcp' });
+      mcpTool = el('input', { id: idp + '-mcp-tool', type: 'text', class: 'mono', value: current.mcpTool || 'text_to_speech' });
       grid.append(
         el('div', { class: 'field' }, [el('label', { for: idp + '-transport', text: 'Transport' }), trSel]),
         el('div', { class: 'field' }, [el('label', { for: idp + '-mcp-tool', text: 'MCP Tool' }), mcpTool]),
@@ -2835,61 +2938,167 @@
       );
     }
     if (slot.supportsVoice) {
-      voiceIn = el('input', { id: idp + '-voice', type: 'text', class: 'mono', value: slot.voiceId || '', placeholder: 'Voice ID (optional)' });
+      voiceIn = el('input', { id: idp + '-voice', type: 'text', class: 'mono', value: current.voiceId || '', placeholder: 'Voice ID (optional)' });
       grid.appendChild(el('div', { class: 'field full' }, [el('label', { for: idp + '-voice', text: 'Voice ID' }), voiceIn]));
     }
-    if (slot.supportsOptIn) optIn = el('input', { id: idp + '-enabled', type: 'checkbox', checked: Boolean(slot.enabled) });
-    const hasVault = (slot.apiKeySource && slot.apiKeySource !== 'env') || (slot.authTokenSource && slot.authTokenSource !== 'env');
+    if (slot.supportsOptIn) optIn = el('input', { id: idp + '-enabled', type: 'checkbox', checked: Boolean(current.enabled) });
+    const hasVault = !isNew && ((current.apiKeySource && current.apiKeySource !== 'env') || (current.authTokenSource && current.authTokenSource !== 'env'));
+
+    const savedList = el('div', { class: 'model-list', role: 'list', 'aria-label': `Saved ${slot.label} providers` }, entries.map(entry => {
+      const isEditing = !isNew && entry.id === current.id;
+      return el('div', { class: 'model-row provider-row' + (entry.isActive ? ' is-active' : '') + (isEditing ? ' is-editing' : ''), role: 'listitem' }, [
+        el('div', { class: 'model-top' }, [
+          el('div', { style: 'min-inline-size:0' }, [
+            el('div', { class: 'provider-row-title' }, [
+              el('span', { class: 'dot ' + ((entry.hasApiKey || entry.hasAuthToken) ? 'ok' : 'idle'), 'aria-hidden': 'true' }),
+              el('span', { text: entry.label || entry.id }),
+              entry.isActive ? el('span', { class: 'tag ok', text: 'Active' }) : null,
+              isEditing && !entry.isActive ? el('span', { class: 'tag', text: 'Editing' }) : null
+            ]),
+            el('div', { class: 'dim mono provider-row-sub', text: [entry.provider, entry.model, entry.baseUrl].filter(Boolean).join(' · ') || entry.provider })
+          ]),
+          el('div', { class: 'toolbar-row' }, [
+            el('span', { class: 'tag ' + (entry.hasApiKey ? 'ok' : ''), text: 'Key: ' + (entry.hasApiKey ? entry.apiKeySource : 'unset') }),
+            entry.hasAuthToken ? el('span', { class: 'tag ok', text: 'Bearer: ' + entry.authTokenSource }) : null
+          ])
+        ]),
+        el('div', { class: 'model-ops' }, [
+          !entry.isActive && entry.persisted ? el('button', {
+            type: 'button', class: 'btn small btn-primary', text: 'Set active',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              state.providers = await api('POST', '/api/providers/' + encodeURIComponent(slot.id) + '/entries/' + encodeURIComponent(entry.id) + '/activate', {});
+              state.providerEditing[slot.id] = entry.id;
+              refreshLlmIfNeeded();
+              render();
+              toast(`Activated “${entry.label || entry.id}”.`, 'ok');
+            })
+          }) : null,
+          !isEditing ? el('button', {
+            type: 'button', class: 'btn small', text: 'Edit',
+            onclick: () => { state.providerEditing[slot.id] = entry.id; render(); }
+          }) : null,
+          entry.persisted ? el('button', {
+            type: 'button', class: 'btn small', text: 'Test',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const r = await api('POST', '/api/providers/' + encodeURIComponent(slot.id) + '/entries/' + encodeURIComponent(entry.id) + '/test', {});
+              toast(`${entry.label || entry.id}: OK${r.modelCount !== undefined ? ` (${r.modelCount} models)` : ''}.`, 'ok');
+            })
+          }) : null,
+          entry.persisted ? el('button', {
+            type: 'button', class: 'btn small btn-danger', text: 'Delete',
+            onclick: e => withBusy(e.currentTarget, async () => {
+              const ok = await confirmAction({
+                title: `Delete provider “${entry.label || entry.id}”?`,
+                message: 'Removes this profile and its stored API key/bearer token. Other saved profiles in this slot are untouched.',
+                confirmLabel: 'Delete'
+              });
+              if (!ok) return;
+              state.providers = await api('DELETE', '/api/providers/' + encodeURIComponent(slot.id) + '/entries/' + encodeURIComponent(entry.id));
+              delete state.providerEditing[slot.id];
+              refreshLlmIfNeeded();
+              render();
+              toast('Provider profile deleted.', 'ok');
+            })
+          }) : null
+        ])
+      ]);
+    }));
+
     return el('div', { class: 'settings-card' }, [
       el('div', { class: 'settings-head' }, [
         el('div', {}, [el('h1', { text: slot.label }), el('p', { text: slot.description })]),
         el('div', { class: 'toolbar-row' }, [
-          el('span', { class: 'tag ' + (slot.hasApiKey ? 'ok' : ''), text: 'Key: ' + (slot.hasApiKey ? slot.apiKeySource : 'unset') }),
-          el('span', { class: 'tag ' + (slot.hasAuthToken ? 'ok' : ''), text: 'Bearer: ' + (slot.hasAuthToken ? slot.authTokenSource : 'unset') })
+          el('span', { class: 'tag', text: `${entries.length} profile${entries.length === 1 ? '' : 's'}` }),
+          el('button', {
+            type: 'button', class: 'btn small btn-primary', text: '+ Add provider',
+            onclick: () => {
+              state.providerEditing[slot.id] = '__new__';
+              render();
+              requestAnimationFrame(() => document.querySelector(`[id^="slot-${slot.id}-new-label"]`)?.focus());
+            }
+          })
         ])
       ]),
-      grid,
-      el('div', { class: 'settings-foot' }, [
-        slot.supportsOptIn
-          ? el('label', { for: idp + '-enabled', style: 'display:inline-flex;align-items:center;gap:8px;cursor:pointer' }, [optIn, 'Enable external calls'])
-          : el('span', { class: 'dim mono', text: 'Vault: ' + (state.providers?.secretBackend || 'local') }),
-        el('div', { class: 'toolbar-row' }, [
-          el('button', {
-            type: 'button', class: 'btn', text: 'Test', 'data-focus-key': 'slot-test',
-            onclick: e => withBusy(e.currentTarget, async () => {
-              const r = await api('POST', '/api/providers/' + encodeURIComponent(slot.id) + '/test', {});
-              toast(`OK${r.modelCount !== undefined ? ` (${r.modelCount} models)` : ''}.`, 'ok');
+      el('div', { class: 'settings-section' }, [
+        el('h2', { class: 'settings-section-title', text: 'Saved Providers' }),
+        savedList
+      ]),
+      el('div', { class: 'settings-section' }, [
+        el('div', { class: 'settings-row' }, [
+          el('h2', { class: 'settings-section-title', text: isNew ? 'Add New Provider Profile' : `Edit Profile: ${current.label || current.id}` }),
+          isNew ? el('button', {
+            type: 'button', class: 'btn small', text: 'Cancel',
+            onclick: () => { delete state.providerEditing[slot.id]; render(); }
+          }) : el('span', { class: 'tag ' + (current.isActive ? 'ok' : ''), text: current.isActive ? 'Active' : 'Saved' })
+        ]),
+        grid,
+        el('div', { class: 'settings-foot' }, [
+          el('div', { class: 'toolbar-row' }, [
+            slot.supportsOptIn
+              ? el('label', { for: idp + '-enabled', style: 'display:inline-flex;align-items:center;gap:8px;cursor:pointer' }, [optIn, 'Enable external calls'])
+              : null,
+            isNew
+              ? el('label', { for: idp + '-activate', style: 'display:inline-flex;align-items:center;gap:8px;cursor:pointer' }, [activateChk, 'Set active on save'])
+              : null,
+            !slot.supportsOptIn && !isNew
+              ? el('span', { class: 'dim mono', text: 'Vault: ' + (state.providers?.secretBackend || 'local') })
+              : null
+          ]),
+          el('div', { class: 'toolbar-row' }, [
+            !isNew ? el('button', {
+              type: 'button', class: 'btn', text: 'Test', 'data-focus-key': 'slot-test',
+              onclick: e => withBusy(e.currentTarget, async () => {
+                const url = current.persisted
+                  ? '/api/providers/' + encodeURIComponent(slot.id) + '/entries/' + encodeURIComponent(current.id) + '/test'
+                  : '/api/providers/' + encodeURIComponent(slot.id) + '/test';
+                const r = await api('POST', url, {});
+                toast(`OK${r.modelCount !== undefined ? ` (${r.modelCount} models)` : ''}.`, 'ok');
+              })
+            }) : null,
+            !isNew ? el('button', {
+              type: 'button', class: 'btn btn-danger', text: 'Clear secrets', 'data-focus-key': 'slot-clear', disabled: !hasVault,
+              onclick: e => withBusy(e.currentTarget, async () => {
+                const ok = await confirmAction({
+                  title: `Clear stored secrets for “${current.label || current.id}”?`,
+                  message: 'Removes the saved API key and bearer token for this profile only. Other profiles and URLs are kept.',
+                  confirmLabel: 'Clear secrets'
+                });
+                if (!ok) return;
+                state.providers = await api('DELETE', '/api/providers/' + encodeURIComponent(slot.id) + '/entries/' + encodeURIComponent(current.id) + '/secret?kind=all');
+                render();
+                toast('Secrets cleared.', 'ok');
+              })
+            }) : null,
+            el('button', {
+              type: 'button', class: 'btn btn-primary', text: isNew ? 'Add provider' : 'Save', 'data-focus-key': 'slot-save',
+              onclick: e => withBusy(e.currentTarget, async () => {
+                const patch = {
+                  label: labelIn.value.trim() || pSel.value,
+                  provider: pSel.value,
+                  authMode: aSel.value,
+                  baseUrl: base.value.trim(),
+                  model: mod.value.trim()
+                };
+                if (isNew && idIn.value.trim()) patch.id = idIn.value.trim().toLowerCase();
+                if (isNew) patch.activate = activateChk.checked;
+                if (slot.supportsOptIn) patch.enabled = optIn.checked;
+                if (slot.supportsTransport) { patch.transport = trSel.value; patch.mcpUrl = mcpUrl.value.trim(); patch.mcpTool = mcpTool.value.trim(); }
+                if (slot.supportsVoice) patch.voiceId = voiceIn.value.trim();
+                if (key.value.trim()) patch.apiKey = key.value.trim();
+                if (tok.value.trim()) patch.authToken = tok.value.trim();
+                const res = isNew
+                  ? await api('POST', '/api/providers/' + encodeURIComponent(slot.id) + '/entries', patch)
+                  : await api('PUT', '/api/providers/' + encodeURIComponent(slot.id) + '/entries/' + encodeURIComponent(current.id), patch);
+                state.providers = res;
+                const updatedSlot = res.slots?.find(x => x.id === slot.id);
+                if (isNew) delete state.providerEditing[slot.id];
+                else if (updatedSlot) state.providerEditing[slot.id] = current.id;
+                refreshLlmIfNeeded();
+                render();
+                toast(isNew ? 'Provider added.' : 'Saved.', 'ok');
+              })
             })
-          }),
-          el('button', {
-            type: 'button', class: 'btn btn-danger', text: 'Clear secrets', 'data-focus-key': 'slot-clear', disabled: !hasVault,
-            onclick: e => withBusy(e.currentTarget, async () => {
-              const ok = await confirmAction({
-                title: 'Clear stored secrets?',
-                message: `This removes the saved API key and bearer token for ${slot.label}. Configured URLs and model settings are kept.`,
-                confirmLabel: 'Clear secrets'
-              });
-              if (!ok) return;
-              state.providers = await api('DELETE', '/api/providers/' + encodeURIComponent(slot.id) + '/secret?kind=all');
-              render();
-              toast('Secrets cleared.', 'ok');
-            })
-          }),
-          el('button', {
-            type: 'button', class: 'btn btn-primary', text: 'Save', 'data-focus-key': 'slot-save',
-            onclick: e => withBusy(e.currentTarget, async () => {
-              const patch = { provider: pSel.value, authMode: aSel.value, baseUrl: base.value.trim(), model: mod.value.trim() };
-              if (slot.supportsOptIn) patch.enabled = optIn.checked;
-              if (slot.supportsTransport) { patch.transport = trSel.value; patch.mcpUrl = mcpUrl.value.trim(); patch.mcpTool = mcpTool.value.trim(); }
-              if (slot.supportsVoice) patch.voiceId = voiceIn.value.trim();
-              if (key.value.trim()) patch.apiKey = key.value.trim();
-              if (tok.value.trim()) patch.authToken = tok.value.trim();
-              state.providers = await api('PUT', '/api/providers', { slots: { [slot.id]: patch } });
-              if (slot.id === 'llm') api('GET', '/api/chat/models').then(r => { state.llmModels = r.models || []; syncModelDropdown(); }).catch(() => {});
-              render();
-              toast('Saved.', 'ok');
-            })
-          })
+          ])
         ])
       ])
     ]);
