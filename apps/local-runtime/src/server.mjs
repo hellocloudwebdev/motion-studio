@@ -57,6 +57,13 @@ const modelsDir = process.env.MOTION_STUDIO_MODELS_DIR || undefined;
 const sessionsDir = process.env.MOTION_STUDIO_SESSIONS_DIR || undefined;
 const secretStore = createSecretStore(configDir ? { vaultDir: configDir } : undefined);
 const token = process.env.MOTION_STUDIO_TOKEN || await secretStore.getSecret('MOTION_STUDIO_TOKEN');
+const MCP_TOKEN_SECRET = 'MCP_ACCESS_TOKEN';
+let mcpAccessToken = await secretStore.getSecret(MCP_TOKEN_SECRET).catch(() => null);
+let mcpTokenPersisted = typeof mcpAccessToken === 'string' && Buffer.byteLength(mcpAccessToken) >= 32;
+if (!mcpTokenPersisted) {
+  mcpAccessToken = randomBytes(32).toString('hex');
+  mcpTokenPersisted = await secretStore.setSecret(MCP_TOKEN_SECRET, mcpAccessToken).then(() => true, () => false);
+}
 const mediaCookieName = 'ms_media_sess';
 const mediaCookieSecret = randomBytes(32).toString('hex');
 const maxBody = 2 * 1024 * 1024;
@@ -190,6 +197,14 @@ function safeEqualStr(a, b) {
 function authorized(header) {
   if (typeof header !== 'string' || !header.startsWith('Bearer ')) return false;
   return safeEqualStr(header.slice(7), token);
+}
+
+// External agents holding MCP_ACCESS_TOKEN can ONLY call /mcp (never /api/* admin or secret routes).
+function mcpAuthorized(header) {
+  if (typeof header !== 'string' || !header.startsWith('Bearer ')) return false;
+  const presented = header.slice(7);
+  if (safeEqualStr(presented, token)) return true;
+  return typeof mcpAccessToken === 'string' && mcpAccessToken.length >= 32 && safeEqualStr(presented, mcpAccessToken);
 }
 
 function parseCookies(header) {
@@ -620,23 +635,17 @@ const server = createServer(async (req, res) => {
     catch (err) { return send(res, 400, { error: err.message }); }
   }
 
-  if (!authorized(req.headers.authorization)) return send(res, 401, { error: 'Unauthorized' });
-
-  try {
-    const modelOpts = { ...(configDir ? { configDir } : {}), ...(modelsDir ? { modelsDir } : {}) };
-    const sessOpts = sessionsDir ? { sessionsDir } : {};
-    const providerOpts = { ...(configDir ? { configDir } : {}), env: process.env, secretStore };
-    const runtimeBaseUrl = 'http://' + host + ':' + actualPort;
-
-    // ---- Stateless Streamable HTTP MCP Endpoint (URL-only external agent connect) ----
-    if (pathname === '/mcp') {
-      if (req.method !== 'POST') {
-        return send(res, 405, {
-          jsonrpc: '2.0',
-          error: { code: -32000, message: 'Method not allowed in stateless HTTP MCP mode.' },
-          id: null
-        }, { allow: 'POST' });
-      }
+  // ---- Stateless Streamable HTTP MCP Endpoint (accepts scoped MCP_ACCESS_TOKEN or admin token) ----
+  if (pathname === '/mcp') {
+    if (!mcpAuthorized(req.headers.authorization)) return send(res, 401, { error: 'Unauthorized' });
+    if (req.method !== 'POST') {
+      return send(res, 405, {
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Method not allowed in stateless HTTP MCP mode.' },
+        id: null
+      }, { allow: 'POST' });
+    }
+    try {
       const body = await readJson(req);
       const mcpServer = createMotionStudioMcpServer({
         projectsRoot: PROJECTS_ROOT,
@@ -653,7 +662,19 @@ const server = createServer(async (req, res) => {
       await mcpServer.connect(transport);
       await transport.handleRequest(req, res, body);
       return;
+    } catch (error) {
+      if (res.headersSent) { if (!res.writableEnded) res.end(); return; }
+      return send(res, errorStatus(error), { error: error?.message || 'MCP request failed.' });
     }
+  }
+
+  if (!authorized(req.headers.authorization)) return send(res, 401, { error: 'Unauthorized' });
+
+  try {
+    const modelOpts = { ...(configDir ? { configDir } : {}), ...(modelsDir ? { modelsDir } : {}) };
+    const sessOpts = sessionsDir ? { sessionsDir } : {};
+    const providerOpts = { ...(configDir ? { configDir } : {}), env: process.env, secretStore };
+    const runtimeBaseUrl = 'http://' + host + ':' + actualPort;
 
     if (req.method === 'POST' && pathname === '/api/auth/media-cookie') {
       return send(res, 200, { ok: true }, {
@@ -1071,8 +1092,10 @@ const server = createServer(async (req, res) => {
           fixedArgvZeroShell: true
         },
         mcpEndpoint: runtimeBaseUrl + '/mcp',
-        mcpServers: [{ id: 'motion-studio', transport: 'http', url: runtimeBaseUrl + '/mcp', authEnvVar: 'MOTION_STUDIO_TOKEN' }],
-        mcpClients: buildClientMcpConfigs({ baseUrl: runtimeBaseUrl }).clients
+        mcpAuthEnvVar: 'MOTION_STUDIO_MCP_TOKEN',
+        mcpTokenPersisted,
+        mcpServers: [{ id: 'motion-studio', transport: 'http', url: runtimeBaseUrl + '/mcp', authEnvVar: 'MOTION_STUDIO_MCP_TOKEN' }],
+        mcpClients: buildClientMcpConfigs({ baseUrl: runtimeBaseUrl, authEnvVar: 'MOTION_STUDIO_MCP_TOKEN' }).clients
       });
     }
 
@@ -1102,7 +1125,18 @@ const server = createServer(async (req, res) => {
     // ---- MCP Hub (EffectCraft, FilmCraft, and external agent/engine servers) ----
     const mcpOpts = { ...(configDir ? { configDir } : {}), repoRoot: REPO_ROOT, projectsRoot: PROJECTS_ROOT, env: process.env, secretStore };
     if (req.method === 'GET' && pathname === '/api/mcp/client-configs') {
-      return send(res, 200, buildClientMcpConfigs({ baseUrl: runtimeBaseUrl }));
+      return send(res, 200, buildClientMcpConfigs({ baseUrl: runtimeBaseUrl, authEnvVar: 'MOTION_STUDIO_MCP_TOKEN' }));
+    }
+    if (req.method === 'POST' && pathname === '/api/mcp/token/reveal') {
+      // Strictly requires desktop/admin MOTION_STUDIO_TOKEN (never accessible via MCP_ACCESS_TOKEN).
+      return send(res, 200, { token: mcpAccessToken, envVar: 'MOTION_STUDIO_MCP_TOKEN', persisted: mcpTokenPersisted, secretBackend: secretStore.backend || 'file' });
+    }
+    if (req.method === 'POST' && pathname === '/api/mcp/token/rotate') {
+      const next = randomBytes(32).toString('hex');
+      const saved = await secretStore.setSecret(MCP_TOKEN_SECRET, next).then(() => true, () => false);
+      mcpAccessToken = next;
+      mcpTokenPersisted = saved;
+      return send(res, 200, { ok: true, hasToken: true, persisted: mcpTokenPersisted, envVar: 'MOTION_STUDIO_MCP_TOKEN', secretBackend: secretStore.backend || 'file' });
     }
     if (req.method === 'GET' && pathname === '/api/mcp/servers') {
       return send(res, 200, await listMcpServers(mcpOpts));
@@ -1407,6 +1441,18 @@ const server = createServer(async (req, res) => {
     }
     return send(res, errorStatus(error), { error: error?.message || 'Internal error' });
   }
+});
+
+let fallbackTried = false;
+const allowPortFallback = process.env.MOTION_STUDIO_PORT_FALLBACK === '1' && requestedPort !== 0;
+server.on('error', err => {
+  if (err?.code === 'EADDRINUSE' && allowPortFallback && !fallbackTried) {
+    fallbackTried = true;
+    server.listen(0, host);
+    return;
+  }
+  console.error(err?.message || err);
+  process.exit(1);
 });
 
 server.listen(requestedPort, host, () => {

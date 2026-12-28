@@ -53,9 +53,9 @@ test('mcp-hub exposes built-in Craft servers, validates custom stdio/http server
     assert.equal(configs.servers[0].url, 'http://127.0.0.1:47831/mcp');
     assert.match(configs.clients.codex, /\[mcp_servers\."motion-studio"\]/);
     assert.match(configs.clients.codex, /url = "http:\/\/127\.0\.0\.1:47831\/mcp"/);
-    assert.match(configs.clients.codex, /bearer_token_env_var = "MOTION_STUDIO_TOKEN"/);
+    assert.match(configs.clients.codex, /bearer_token_env_var = "MOTION_STUDIO_MCP_TOKEN"/);
     assert.match(configs.clients.opencode, /"type": "remote"/);
-    assert.match(configs.clients.opencode, /\{env:MOTION_STUDIO_TOKEN\}/);
+    assert.match(configs.clients.opencode, /\{env:MOTION_STUDIO_MCP_TOKEN\}/);
     assert.match(configs.clients.claude, /"type": "http"/);
     assert.match(configs.clients.cursor, /http:\/\/127\.0\.0\.1:47831\/mcp/);
     for (const text of Object.values(configs.clients)) {

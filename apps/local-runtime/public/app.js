@@ -2592,13 +2592,33 @@
           el('h2', { class: 'settings-section-title', text: '1. Connect External Agents to Motion Studio' }),
           el('button', { type: 'button', class: 'btn btn-primary small', text: 'Copy config', disabled: !activeClient, onclick: () => copyText(activeClient, `${state.mcpClientTab} MCP config copied.`) })
         ]),
-        el('p', { class: 'settings-row-desc', text: 'Connect over Streamable HTTP using this local URL — no file paths required. Exposes all 56 Motion Studio tools (including EffectCraft & FilmCraft bridge). Set MOTION_STUDIO_TOKEN in your client environment; raw tokens are never embedded.' }),
+        el('p', { class: 'settings-row-desc', text: 'Connect over Streamable HTTP using this local URL — no file paths required. Exposes all 56 Motion Studio tools (including EffectCraft & FilmCraft bridge). Set MOTION_STUDIO_MCP_TOKEN in your client environment; raw tokens are never embedded in configs.' }),
         el('div', { class: 'endpoint-bar' }, [
           el('span', { class: 'tag ok mono', text: 'HTTP MCP' }),
           el('code', { class: 'endpoint-url mono', text: endpoint }),
           el('button', { type: 'button', class: 'btn small', text: 'Copy URL', onclick: () => copyText(endpoint, 'MCP URL copied.') })
         ]),
-        el('div', { class: 'dim', style: 'font-size:11.5px', text: 'Desktop app binds an ephemeral loopback port per launch. Run standalone npm run runtime for the fixed http://127.0.0.1:47831/mcp URL.' }),
+        el('div', { class: 'endpoint-bar' }, [
+          el('span', { class: 'tag mono', text: 'MCP Token' }),
+          el('code', { class: 'endpoint-url mono dim', text: info?.mcpTokenPersisted ? `Saved in ${info.secretBackend || 'vault'} (scoped to /mcp only)` : 'Session-only token (scoped to /mcp only)' }),
+          el('button', { type: 'button', class: 'btn small', text: 'Copy token', onclick: e => withBusy(e.currentTarget, async () => {
+            const res = await api('POST', '/api/mcp/token/reveal', {});
+            await copyText(res.token, 'MOTION_STUDIO_MCP_TOKEN copied to clipboard.');
+          }) }),
+          el('button', { type: 'button', class: 'btn small btn-danger', text: 'Rotate', onclick: e => withBusy(e.currentTarget, async () => {
+            const ok = await confirmAction({
+              title: 'Rotate MCP access token?',
+              message: 'Immediately invalidates the previous MOTION_STUDIO_MCP_TOKEN for external agents. The open desktop app stays connected.',
+              confirmLabel: 'Rotate token'
+            });
+            if (!ok) return;
+            const res = await api('POST', '/api/mcp/token/rotate', {});
+            if (state.settingsInfo) state.settingsInfo.mcpTokenPersisted = Boolean(res.persisted);
+            render();
+            toast('MCP access token rotated. Copy the new token for external agents.', 'ok');
+          }) })
+        ]),
+        el('div', { class: 'dim', style: 'font-size:11.5px', text: 'Desktop defaults to http://127.0.0.1:47831/mcp (falling back to an ephemeral port only if busy). The scoped token stays stable across restarts and cannot access /api/* admin or secret routes.' }),
         segControl(clientLabels, state.mcpClientTab, v => { state.mcpClientTab = v; render(); }, 'External agent client format'),
         activeClient ? el('pre', { class: 'code-pre', text: activeClient }) : el('div', { class: 'empty-state', text: state.settingsInfoError || 'Loading MCP client configs…' })
       ]),

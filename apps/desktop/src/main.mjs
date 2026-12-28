@@ -50,7 +50,8 @@ function startLocalRuntime() {
   const env = {
     ...process.env,
     ELECTRON_RUN_AS_NODE: '1',
-    MOTION_STUDIO_PORT: '0',
+    MOTION_STUDIO_PORT: process.env.MOTION_STUDIO_PORT || '47831',
+    MOTION_STUDIO_PORT_FALLBACK: '1',
     MOTION_STUDIO_TOKEN: runtimeToken,
     MOTION_STUDIO_PROJECTS_DIR: resolveDefaultProjectsDir(),
     MOTION_STUDIO_SESSIONS_DIR: process.env.MOTION_STUDIO_SESSIONS_DIR || path.join(os.homedir(), '.motion-studio-sessions')

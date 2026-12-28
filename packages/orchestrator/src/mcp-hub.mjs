@@ -275,10 +275,10 @@ export async function callMcpServerTool(id, toolName, args = {}, opts = {}) {
   });
 }
 
-export function buildClientMcpConfigs({ baseUrl = 'http://127.0.0.1:47831', authEnvVar = 'MOTION_STUDIO_TOKEN' } = {}) {
+export function buildClientMcpConfigs({ baseUrl = 'http://127.0.0.1:47831', authEnvVar = 'MOTION_STUDIO_MCP_TOKEN' } = {}) {
   const normalizedBase = validateProviderUrl(String(baseUrl || '').trim(), { label: 'MCP base URL' });
   const endpoint = normalizedBase.endsWith('/mcp') ? normalizedBase : normalizedBase + '/mcp';
-  const envVar = /^[A-Z][A-Z0-9_]{1,63}$/.test(String(authEnvVar || '')) ? String(authEnvVar) : 'MOTION_STUDIO_TOKEN';
+  const envVar = /^[A-Z][A-Z0-9_]{1,63}$/.test(String(authEnvVar || '')) ? String(authEnvVar) : 'MOTION_STUDIO_MCP_TOKEN';
   const escapeToml = s => String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const httpConfig = {
     type: 'http',

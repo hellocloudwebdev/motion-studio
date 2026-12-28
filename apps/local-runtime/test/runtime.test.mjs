@@ -599,6 +599,7 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     assert.equal(mcpDel.status, 200);
     const clientCfgs = await (await fetch(origin + '/api/mcp/client-configs', { headers: auth })).json();
     assert.equal(clientCfgs.endpoint, origin + '/mcp');
+    assert.equal(clientCfgs.authEnvVar, 'MOTION_STUDIO_MCP_TOKEN');
     assert.ok(clientCfgs.clients?.claude && clientCfgs.clients?.codex && clientCfgs.clients?.cursor && clientCfgs.clients?.opencode);
     for (const text of Object.values(clientCfgs.clients)) {
       assert.equal(text.includes(origin + '/mcp'), true);
@@ -606,15 +607,29 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
       assert.equal(text.includes(token), false, 'Client config must never embed the live token');
     }
 
-    // ---- Stateless Streamable HTTP /mcp endpoint ----
+    // ---- Stateless Streamable HTTP /mcp endpoint + scoped MCP_ACCESS_TOKEN ----
     const unauthMcp = await fetch(origin + '/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     assert.equal(unauthMcp.status, 401);
     const getMcp = await fetch(origin + '/mcp', { method: 'GET', headers: auth });
     assert.equal(getMcp.status, 405);
 
+    const reveal1 = await (await fetch(origin + '/api/mcp/token/reveal', { method: 'POST', headers: authJson, body: '{}' })).json();
+    assert.ok(typeof reveal1.token === 'string' && reveal1.token.length >= 64);
+    assert.notEqual(reveal1.token, token);
+    assert.equal(reveal1.envVar, 'MOTION_STUDIO_MCP_TOKEN');
+    // Scoped token MUST be rejected by all /api/* admin routes.
+    const scopedHeaders = { authorization: 'Bearer ' + reveal1.token };
+    assert.equal((await fetch(origin + '/api/providers', { headers: scopedHeaders })).status, 401);
+    assert.equal((await fetch(origin + '/api/settings/info', { headers: scopedHeaders })).status, 401);
+    assert.equal((await fetch(origin + '/api/mcp/token/reveal', { method: 'POST', headers: scopedHeaders })).status, 401);
+    // Client configs must never embed either token.
+    for (const text of Object.values(clientCfgs.clients)) {
+      assert.equal(text.includes(reveal1.token), false, 'Client config must never embed MCP_ACCESS_TOKEN');
+    }
+
     const mcpClient = new Client({ name: 'runtime-test-client', version: '1.0.0' });
     const httpTransport = new StreamableHTTPClientTransport(new URL(origin + '/mcp'), {
-      requestInit: { headers: { Authorization: 'Bearer ' + token } }
+      requestInit: { headers: { Authorization: 'Bearer ' + reveal1.token } }
     });
     try {
       await mcpClient.connect(httpTransport);
@@ -627,6 +642,16 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     } finally {
       await mcpClient.close().catch(() => {});
     }
+
+    // Rotate immediately invalidates old scoped token without breaking admin token.
+    const rotateText = await (await fetch(origin + '/api/mcp/token/rotate', { method: 'POST', headers: authJson, body: '{}' })).text();
+    const rotateJson = JSON.parse(rotateText);
+    assert.equal(rotateJson.ok, true);
+    assert.equal(rotateJson.token, undefined, 'rotate must not echo the new token');
+    assert.equal((await fetch(origin + '/mcp', { method: 'POST', headers: { ...scopedHeaders, 'content-type': 'application/json' }, body: '{}' })).status, 401);
+    const reveal2 = await (await fetch(origin + '/api/mcp/token/reveal', { method: 'POST', headers: authJson, body: '{}' })).json();
+    assert.notEqual(reveal2.token, reveal1.token);
+    assert.equal((await fetch(origin + '/health')).status, 200);
 
     // ---- Multi-provider profiles CRUD across llm, image-gen, video-gen ----
     const addImg1 = await fetch(origin + '/api/providers/image-gen/entries', {
@@ -677,6 +702,19 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     const testLlmAlt = await (await fetch(origin + '/api/providers/llm/entries/llm-alt/test', { method: 'POST', headers: authJson, body: '{}' })).json();
     assert.equal(testLlmAlt.ok, true);
     assert.equal(testLlmAlt.modelCount, 2);
+
+    // ---- Port fallback when MOTION_STUDIO_PORT_FALLBACK=1 and port is occupied ----
+    const fbChild = spawn(process.execPath, [entry], {
+      env: { ...process.env, MOTION_STUDIO_PORT: String(port), MOTION_STUDIO_PORT_FALLBACK: '1', MOTION_STUDIO_TOKEN: token, MOTION_STUDIO_CONFIG_DIR: cfgDir },
+      shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+    });
+    try {
+      const fbOrigin = await waitForReady(fbChild);
+      assert.notEqual(fbOrigin, origin, 'Fallback must bind a different free port when requested port is busy');
+    } finally {
+      fbChild.kill();
+      await once(fbChild, 'exit').catch(() => {});
+    }
 
     // ---- Model fetch across slots (saved entry, image modality filter, unsaved URL safety, 404 handling) ----
     const fetchLlmModels = await (await fetch(origin + '/api/providers/llm/entries/llm-alt/models', { headers: auth })).json();
