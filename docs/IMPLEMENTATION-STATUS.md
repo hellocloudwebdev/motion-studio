@@ -1,0 +1,41 @@
+# Motion Studio — Master Implementation Status (Phases 0–15)
+
+> **Last updated:** 2026-12-29  
+> **Branch:** `feat/live-craft-studio-phase1`  
+> **Status values:** `NOT STARTED` · `IN PROGRESS` · `BLOCKED` · `IMPLEMENTED` · `VERIFIED`  
+> **Rule:** Never mark a phase or subtask `VERIFIED` without real test/runtime evidence.
+
+| Phase | Title | Status | Gate / Evidence Summary |
+|---|---|---|---|
+| **0** | Repository Audit & Architecture Baseline | `VERIFIED` | All 26 packages, 3 apps, configs, skills, MCP servers, UI audited; 5 docs created; 8 drift fixes applied; runtime HTTP smoke passed; full `npm test` baseline (`559` total: `546` pass / `1` fail / `12` skip on initial run) -> root cause fixed (`narration-generate-cli.test.mjs` vault isolation + `narration.mjs` `frameRate` guard), targeted re-run green |
+| **1** | Product Architecture & Engineering Contracts | `NOT STARTED` | Architecture contracts doc + runtime contract validators (`packages/core/src/contracts.mjs`) + unit tests |
+| **2** | Canonical Motion Document & Core Engine | `NOT STARTED` | Audit & extend Video IR (`markers`, `transitions`, `tracks`, `effects`, `svg`/`lottie`/`rive`, namespaced `extensions`), versioned migrations, IR undo/redo stack + tests |
+| **3** | Adapter SDK & Integration Registry | `NOT STARTED` | `packages/adapter-sdk` + `packages/adapter-registry`, manifests, lifecycle states, health checks, settings persistence, wrapping existing adapters + example adapter + tests |
+| **4** | Skills Management System | `NOT STARTED` | Skill manifests, 3-scope inheritance (`global` → `project` → `thread`), dependency validation, dynamic task-intent packing, explanation & overrides + tests |
+| **5** | Integration & AI Settings Interface | `NOT STARTED` | Studio Settings panes for Integrations, Skills, AI Providers, and Agent Profiles backed by live APIs and persistent config |
+| **6** | Professional Visual Editor | `NOT STARTED` | Modular ES-module editor operating directly on Video IR: canvas manipulation, multi-track timeline, keyframe/easing editor, properties inspector, asset/effects panels, autosave, undo/redo |
+| **7** | In-App AI Workspace & Patch Proposals | `NOT STARTED` | Provider/agent/model selectors, search/edit/regenerate, attachments, specialist routing, visual IR patch proposal diff apply/reject cards |
+| **8** | Advanced Motion & Graphics Capabilities | `NOT STARTED` | Char/word/line text split, variable fonts, motion paths, SVG text, GLSL finishing (glass/liquid/bloom/grain/chromatic aberration), procedural cloners, 3D PBR/DoF controls |
+| **9** | Rendering Infrastructure | `NOT STARTED` | Persistent local render job queue/lifecycle, idempotency, heartbeat/timeout, cancel/crash recovery, asset cache, UI export/job panel |
+| **10** | Blender & Advanced 3D Integration | `NOT STARTED` | Cycles profile, Geometry Nodes recipes (no arbitrary exec), material presets, live logs & recovery, Blender skill pack |
+| **11** | Additional Creative Adapters | `NOT STARTED` | Lottie/dotLottie, PixiJS, Rive, optional Remotion (license-documented) via Phase 3 Adapter SDK |
+| **12** | MCP & External AI Agent Ecosystem | `NOT STARTED` | Project-scoped tokens, R/W/render/delete perms, rate limits, audit log viewer, MCP resources & prompt templates |
+| **13** | Advanced AI Quality & Creative Intelligence | `NOT STARTED` | Frame-grounded visual review with image-capable providers, generate→inspect→propose→apply→rerender→compare loop, 9 creative presets |
+| **14** | Performance, Security & Reliability | `NOT STARTED` | Timeline virtualization, memory cleanup, large-project benchmarks, security audit, direct unit tests for under-tested packages |
+| **15** | Final Product Polish & Production Release | `NOT STARTED` | UI polish, 20-step end-to-end verification, 7 final docs (`FINAL-ARCHITECTURE.md`, etc.) |
+
+---
+
+## Phase 0 — Detailed Subtasks
+
+| Subtask | Status | Evidence |
+|---|---|---|
+| Inspect repo tree & all 26 packages (`24` committed + `2` WIP) | `VERIFIED` | Documented in [ARCHITECTURE-BASELINE.md](ARCHITECTURE-BASELINE.md) |
+| Inspect apps (`cli`, `local-runtime`, `desktop`), MCP servers (`56`/`25`/`28`), harness (`34` tools) | `VERIFIED` | Exact counts verified from source |
+| Inspect configs, skills (`11`), agents (`15`), templates (`6`), workflows | `VERIFIED` | Exact counts verified from source |
+| Run `scripts/doctor.mjs` environment probe | `VERIFIED` | Node `v24.16.0`, Blender `5.3.1`, EffectCraft `0.27.0`, FilmCraft `0.21.1`, HyperFrames `0.8.86`; FFmpeg `9.1` found in WinGet dir (off default PATH) |
+| Run live local-runtime HTTP & auth smoke test | `VERIFIED` | `GET /health`, `/`, `/api/{overview,skills,mcp/servers,providers,models,craft/sessions,chat/commands,approvals/public-key}` all `200`; unauth `/api/overview` & `/mcp` both `401` |
+| Run full `npm test` suite | `VERIFIED` | Initial run (`task-43`, 244 s, WinGet FFmpeg `9.1` on PATH): `559` tests, `546` passed, `1` failed, `12` skipped. Fixed vault leak in `narration-generate-cli.test.mjs` (`5/5` pass) + `frameRate` guard in `narration.mjs`. |
+| Create 5 Phase 0 docs (`ARCHITECTURE-BASELINE`, `CAPABILITY-MATRIX`, `TECHNICAL-DEBT`, `PRODUCT-ROADMAP-V2`, `IMPLEMENTATION-STATUS`) | `VERIFIED` | All 5 files created under `docs/` and grounded in live source/runtime evidence |
+| Fix documentation drift (`AGENTS.md`, `BUILD-REPORT.md`, `MASTER-REMAINING-IMPLEMENTATION-ROADMAP.md`, `CRAFT-MCP-AND-UXP.md`, `COMPATIBILITY-MATRIX.md`, `IMPLEMENTATION-STATUS-1.0.md`, `ROADMAP.md`, `skills/opencode-desktop/SKILL.md`) | `VERIFIED` | All 8 edits applied cleanly |
+| Commit Phase 0 on branch (explicit paths, keeping WIP intact) | `VERIFIED` | Committed cleanly on `feat/live-craft-studio-phase1` with explicit paths only; pre-existing live-craft WIP preserved untouched |

@@ -5,9 +5,9 @@ Public repo: Motion Studio v`1.0.0-alpha.1` (Node 24+ video production system, f
 ## Repository Map
 | Path | Purpose |
 |------|---------|
-| `packages/` | 24 Node 24 packages (`agent-harness`, `core`, `creative-pipeline`, `hyperframes-adapter`, `effectcraft-adapter`, `effectcraft-mcp-server`, `filmcraft-mcp-server`, `blender-adapter`, `threejs-adapter`, `ffmpeg`, `speech-adapter`, `asset-providers`, `editorial-interchange`, `delivery-manager`, `repair-executor`, `orchestrator`, etc.) |
+| `packages/` | 24 committed Node 24 packages (+ 2 WIP on `feat/live-craft-studio-phase1`: `craft-session`, `op-log` = 26 total) (`agent-harness`, `core`, `creative-pipeline`, `hyperframes-adapter`, `effectcraft-adapter`, `effectcraft-mcp-server`, `filmcraft-mcp-server`, `blender-adapter`, `threejs-adapter`, `ffmpeg`, `speech-adapter`, `asset-providers`, `editorial-interchange`, `delivery-manager`, `repair-executor`, `orchestrator`, etc.) |
 | `apps/cli/`, `apps/local-runtime/`, `apps/desktop/` | CLI (`produce`, `chat`, `narration-generate`, `render`, `render-mixed`, `repair`, `deliver`, `doctor`), loopback runtime + unified Studio UI (`apps/local-runtime/public/`), and own **Motion Studio** Electron 44 desktop shell (`apps/desktop/`, bundles Node 24.21 + Chrome 152) |
-| `servers/mcp-server/` | Main stdio MCP server (`motion-studio`, 41 tools) |
+| `servers/mcp-server/` | Main stdio MCP server (`motion-studio`, 56 tools) |
 | `adapters/opencode/` | Optional OpenCode V2 `mcp.servers` config template for external agents |
 | `agents/`, `skills/`, `templates/`, `references/` | 15 agent roles, 11 reusable skills, 6 validated starter templates, 6 reference cards |
 | `.github/workflows/` | `ci.yml` (3-OS Node 24 tests) & `build-motion-studio-app.yml` (manual-only `workflow_dispatch` Windows x64 + macOS arm64 installers; no auto-releases) |
@@ -15,7 +15,7 @@ Public repo: Motion Studio v`1.0.0-alpha.1` (Node 24+ video production system, f
 ## Non-Negotiable Rules
 - **Canonical Video IR** is the sole source of truth: preserve `schemaVersion`, integer frame timing, IDs, provenance, and output contracts. Never edit `.ecproj`/`.fcproj` as binary data.
 - **Craft-only stack:** EffectCraft + FilmCraft only (no Adobe/UXP). Complete EffectCraft comps before FilmCraft editorial assembly; keep `packages/editorial-interchange` (FCPXML 1.10).
-- **5 stdio MCP services:** `motion-studio` (41 tools), `effectcraft` (official Storytold, auto `--headless`), `motion-studio-effectcraft` (25 tools incl. `list_effects`, `render_template`), `filmcraft` (official Storytold, auto `--headless`), `motion-studio-filmcraft` (28 tools incl. `list_export_presets`). Never pass `--allow-offline`; require digest-bound approvals for mutations.
+- **5 stdio MCP services + HTTP `/mcp`:** `motion-studio` (56 tools), `effectcraft` (official Storytold, auto `--headless` / `--when-closed`), `motion-studio-effectcraft` (25 tools incl. `list_effects`, `render_template`), `filmcraft` (official Storytold, auto `--bridge` on 0.21.1), `motion-studio-filmcraft` (28 tools incl. `list_export_presets`). Never pass `--allow-offline`; require digest-bound Ed25519 approvals for mutations.
 - **Execution & security:** Fixed executable + argv only (`shell: false`; zero `exec`/`execSync`). Store secrets strictly via `createSecretStore()` — never hardcode, log, or commit secrets/API keys. Validate external URLs (HTTPS or loopback, block metadata SSRF). Treat reference media/captions as untrusted input.
 - **Desktop security (`apps/desktop/`):** `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, ephemeral port `0`, in-memory 32-byte CSPRNG auth token passed only via preload IPC, `ELECTRON_RUN_AS_NODE=1`.
 - **Resources & defaults:** Local render concurrency `1`; Blender `--threads 2`. Audio/music models (incl. `kokoro-82m-filmcraft`) stay opt-in, not installed by default.
@@ -42,4 +42,4 @@ Public repo: Motion Studio v`1.0.0-alpha.1` (Node 24+ video production system, f
 ## Key Docs
 - Architecture & IR: `docs/ARCHITECTURE.md`, `docs/VIDEO-IR.md`, `docs/OPENCODE-ANALYSIS.md`, `docs/CI.md`
 - Hosts & Craft MCP: `docs/HOST-INTEGRATION.md`, `docs/CRAFT-MCP-AND-UXP.md`, `adapters/opencode/README.md`
-- Status & planning: `docs/MASTER-REMAINING-IMPLEMENTATION-ROADMAP.md`, `BUILD-REPORT.md`, `CHANGELOG.md`
+- Status & planning: `docs/PRODUCT-ROADMAP-V2.md`, `docs/ARCHITECTURE-BASELINE.md`, `docs/CAPABILITY-MATRIX.md`, `docs/IMPLEMENTATION-STATUS.md`, `docs/TECHNICAL-DEBT.md`, `BUILD-REPORT.md`, `CHANGELOG.md`

@@ -42,7 +42,11 @@ export async function generateProjectNarration(project, {
   const narrationSegments = narrationSegmentsFromProject(next);
   const speechInfo = speechProvider === 'fish-audio' ? { provider: 'fish-audio', extension: '.wav' } : resolveSpeechCommand();
   const assetIds = [], captions = [], cues = [], receipts = [];
-  const secondsPerFrame = next.project.frameRate.denominator / next.project.frameRate.numerator;
+  const fr = next?.project?.frameRate;
+  if (!fr || !Number.isInteger(fr.numerator) || fr.numerator <= 0 || !Number.isInteger(fr.denominator) || fr.denominator <= 0) {
+    throw new Error('Project frameRate must contain positive integer numerator and denominator values before generating narration.');
+  }
+  const secondsPerFrame = fr.denominator / fr.numerator;
   const fishSecrets = speechProvider === 'fish-audio'
     ? await resolveFishSecretsFromStore({ env, authMode, secretStore })
     : { apiKey: undefined, authToken: undefined };

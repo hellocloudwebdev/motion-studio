@@ -1,9 +1,13 @@
 ---
 name: opencode-desktop
-description: Customize, validate, and package the embedded Rust/Rune OpenCode Desktop app (opencode/packages/desktop/) inside Motion Studio.
+description: "[DEPRECATED] Legacy notes for the removed Rust/Rune OpenCode Desktop fork. Motion Studio now ships its own Electron 44 desktop app in apps/desktop/."
 ---
 
-# Motion Studio Desktop (OpenCode Rune fork)
+# [DEPRECATED] Motion Studio Desktop (Legacy OpenCode Rune fork)
+
+> **Deprecated (2026-12-29):** The embedded Rust/Rune `opencode/packages/desktop/` fork referenced below is **no longer shipped** in this repository. Motion Studio now ships its own **Electron 44.4.3** desktop app under `apps/desktop/` wrapping `apps/local-runtime/` and `packages/agent-harness/` (see `docs/OPENCODE-ANALYSIS.md` and `docs/ARCHITECTURE-BASELINE.md`). External OpenCode users can connect via `adapters/opencode/`.
+
+The original reference notes are kept below for historical provenance only.
 
 The unified public repo embeds `anomalyco/opencode` v2.6.7 (MIT License) under `opencode/`. Keep `opencode/LICENSE` and `opencode/packages/desktop/THIRD_PARTY_NOTICES.md` intact.
 

@@ -18,6 +18,7 @@ The matrix JSON contains one `engines.*` entry per engine with `available`, `pat
 | 2026-11-15 | Windows x64 (producer workstation) | 1.0.0-alpha.1 | 0.24.1 | 0.20.1 | 9.0.2 (winget Gyan.FFmpeg) | 5.3.0 (winget) | prepared (headless shell) | craft MCP round-trips, EffectCraft comp render, FilmCraft handoff + export — all FFprobe-verified |
 | 2026-11-17 | Same host | 1.0.0-alpha.1 | 0.24.1 | 0.20.1 | 9.0.2 | 5.3.0 | prepared | asset layers, editorial trims, effects wiring — FFprobe-verified |
 | 2026-11-19 | Same host | 1.0.0-alpha.1 | 0.24.1 | 0.20.1 | 9.0.2 | 5.3.0 | prepared | expressions + checkpoints live-verified; 3D rotating-cube render verified |
+| 2026-12-29 | Windows x64 (Phase 0 audit probe) | 1.0.0-alpha.1 | 0.27.0 | 0.21.1 | 9.1 (WinGet, off default shell PATH) | 5.3.1 | prepared (`152.0.7977.30`) | `scripts/doctor.mjs` probe + local runtime HTTP smoke (all read routes 200, unauth `/api/overview` & `/mcp` 401); see `ARCHITECTURE-BASELINE.md` |
 
 ## CI coverage (ubuntu-latest / windows-latest / macos-latest, Node 24)
 

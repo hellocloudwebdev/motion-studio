@@ -2,6 +2,10 @@
 
 **Purpose:** Drive implementation against the Architecture Lock and the end-to-end production definition of done. This document is the master tracker for milestones 1.0–1.9. Update status and attach evidence in the PR that implements each item.
 
+> **2026-12-29 superseded note:** Adobe After Effects / Premiere Pro / Media Encoder / `uxp/` were removed in the **2026-12-21 craft-only pivot**; this document is retained as the historical M1.0–M1.9 evidence ledger. For active local-first Phases 0–15, see [PRODUCT-ROADMAP-V2.md](PRODUCT-ROADMAP-V2.md), [ARCHITECTURE-BASELINE.md](ARCHITECTURE-BASELINE.md), and [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md).
+>
+> *(Historical 2026-11-14 dual-stack note below kept for provenance.)*
+>
 > **2026-11-14 dual-stack update:** Motion Studio now ships TWO supported specialist/editorial stacks — the free default **EffectCraft** (github.com/storytold/effectcraft) + **FilmCraft** (github.com/storytold/filmcraft) AND the retained licensed **After Effects + Premiere Pro/Media Encoder** Adobe stack. Both are first-class: `engineHint`/`MOTION_STUDIO_EDITORIAL_ENGINE` selects the stack per production, and milestone references to AE/Premiere below are valid on either stack. The external workstation gate is now craft-CLI validation (install the free CLIs, verify MCP + render round-trips) OR licensed-Adobe validation on subscribed hosts.
 
 ## Product acceptance target

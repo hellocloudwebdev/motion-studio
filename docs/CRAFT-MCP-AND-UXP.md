@@ -1,6 +1,6 @@
 # Craft MCP servers
 
-> **2026-12-21 update:** the Adobe UXP panels (`uxp/`) were removed when Motion Studio switched to a craft-only stack. The two first-party craft MCP servers and their optional loopback `--http` transport remain intact.
+> **2026-12-29 update:** the Adobe UXP panels (`uxp/`) were removed when Motion Studio switched to a craft-only stack (2026-12-21). The two first-party craft MCP servers (`25` EffectCraft tools, `28` FilmCraft tools) and their optional loopback `--http` transport remain intact. On `feat/live-craft-studio-phase1` WIP, approval gates upgraded to **Ed25519 human-signed approvals** (`packages/craft-mcp-client/src/approval.mjs`) + deny-by-default policy (`policy.mjs`). Historical UXP sections below are kept only as archive reference.
 
 Motion Studio ships **two first-party MCP servers** — one per craft engine. They wrap the same free craft CLIs the pass-through servers expose (`effectcraft-cli mcp`, `filmcraft-cli mcp`), but add Motion Studio conventions: zod-validated schemas, the producer-approval gate on mutations, and independent FFprobe/sha256 verification receipts (`isError` on every unverified artifact).
 
@@ -13,7 +13,7 @@ Motion Studio ships **two first-party MCP servers** — one per craft engine. Th
 
 Both layers launch over stdio from the root `mcp.json`, `adapters/zcode/mcp.json`, and `adapters/deepseek/mcp.json` (alongside `motion-studio`).
 
-## `motion-studio-effectcraft` (`packages/effectcraft-mcp-server`, 24 tools)
+## `motion-studio-effectcraft` (`packages/effectcraft-mcp-server`, 25 tools)
 
 Read-only / planning (no approval):
 
