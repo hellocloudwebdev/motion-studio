@@ -1,0 +1,11 @@
+{
+  "name": "@motion-studio/adapter-sdk",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "description": "Manifest definitions, adapter builder, built-in engine manifests, and extension catalog for Motion Studio."
+}

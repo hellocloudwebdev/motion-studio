@@ -1,0 +1,11 @@
+{
+  "name": "@motion-studio/adapter-registry",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "description": "Manifest-driven adapter registry with lifecycle states, capability routing, health checks, and 3-scope persistence."
+}
