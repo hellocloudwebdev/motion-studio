@@ -1,0 +1,194 @@
+import { randomBytes } from 'node:crypto';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+// Phase 5: Configurable Agent Profiles (7 built-in specialist roles + custom
+// user-defined profiles persisted atomically to agent-profiles.json, mode 0600).
+// Profiles never override platform security or secret handling rules.
+
+const DEFAULT_CONFIG_DIR = () => path.join(os.homedir(), '.motion-studio-secrets');
+const PROFILE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,63}$/;
+const ALLOWED_MODES = new Set(['plan', 'build']);
+const ALLOWED_CAPABILITIES = new Set([
+  '2d-motion', 'kinetic-typography', 'charts', 'shapes', 'web-layout',
+  'compositing', 'vfx', 'tracking', 'roto', 'advanced-typography',
+  '3d', 'simulation', 'product-visualization', 'camera-animation', 'lighting',
+  'webgl', 'shader', 'procedural-3d', 'timeline-editing', 'audio-assembly',
+  'captions', 'color', 'export', 'media-probe', 'qa', 'planning'
+]);
+
+export const BUILTIN_AGENT_PROFILES = Object.freeze([
+  Object.freeze({
+    id: 'motion-director',
+    name: 'Motion Director',
+    description: 'Interprets creative intent, structures storyboards, hooks, pacing, and selects specialist workflows.',
+    defaultMode: 'plan',
+    preferredSkills: ['video-production', 'engine-routing'],
+    capabilities: ['planning', '2d-motion', '3d', 'timeline-editing'],
+    instructions: 'Focus on narrative clarity, hook timing, scene pacing, brand consistency, and crisp creative rationale. Delegate engine execution details to the routed adapters.',
+    builtin: true
+  }),
+  Object.freeze({
+    id: 'motion-designer',
+    name: 'Motion Designer',
+    description: 'Builds polished 2D compositions, layouts, transitions, stagger choreography, and charts with HyperFrames + GSAP.',
+    defaultMode: 'build',
+    preferredSkills: ['hyperframes-gsap', 'typography-system'],
+    capabilities: ['2d-motion', 'kinetic-typography', 'charts', 'shapes', 'web-layout'],
+    instructions: 'Design balanced compositions inside safe areas using integer frames, deliberate easing curves, clean visual hierarchy, and reusable composite components.',
+    builtin: true
+  }),
+  Object.freeze({
+    id: 'typography-specialist',
+    name: 'Typography Specialist',
+    description: 'Handles kinetic typography, font pairing, script/glyph coverage, type scale, contrast, and animated captions.',
+    defaultMode: 'build',
+    preferredSkills: ['typography-system', 'hyperframes-gsap'],
+    capabilities: ['kinetic-typography', 'advanced-typography', 'captions', 'web-layout'],
+    instructions: 'Enforce 4.5:1 contrast, minimum readable size floors (>=18 px), verified local font/script availability, crisp line heights, and safe-area margins.',
+    builtin: true
+  }),
+  Object.freeze({
+    id: '3d-specialist',
+    name: '3D Specialist',
+    description: 'Designs Three.js WebGL scenes and Blender EEVEE/Cycles product visualizations, cameras, lighting, and shaders.',
+    defaultMode: 'build',
+    preferredSkills: ['engine-routing'],
+    capabilities: ['3d', 'webgl', 'shader', 'procedural-3d', 'lighting', 'camera-animation', 'product-visualization'],
+    instructions: 'Keep local Blender threads capped at 2 and validate GLSL shaders structurally before render. Use alpha PNG sequences when compositing over 2D scenes.',
+    builtin: true
+  }),
+  Object.freeze({
+    id: 'vfx-specialist',
+    name: 'Visual Effects Specialist',
+    description: 'Crafts compositing, masks, track mattes, expressions, and effects via EffectCraft.',
+    defaultMode: 'build',
+    preferredSkills: ['effectcraft'],
+    capabilities: ['compositing', 'vfx', 'tracking', 'roto', 'advanced-typography'],
+    instructions: 'Query live EffectCraft effect catalogs before applying effects, restrict expressions to allowlisted property namespaces, and obtain approval for every mutation.',
+    builtin: true
+  }),
+  Object.freeze({
+    id: 'render-engineer',
+    name: 'Rendering Engineer',
+    description: 'Manages rendering pipelines, FFmpeg finishing, codecs, audio stems, caching, checkpoints, and failed render diagnosis.',
+    defaultMode: 'build',
+    preferredSkills: ['qa-and-repair', 'filmcraft'],
+    capabilities: ['media-probe', 'export', 'color', 'audio-assembly', 'timeline-editing'],
+    instructions: 'Keep render concurrency at 1 by default. Never certify an output until FFprobe verifies dimensions, rational FPS, duration, codecs, and audio sync.',
+    builtin: true
+  }),
+  Object.freeze({
+    id: 'quality-reviewer',
+    name: 'Quality Reviewer',
+    description: 'Performs deterministic QA, frame-grounded visual review, bounded repair planning, and rights checks.',
+    defaultMode: 'plan',
+    preferredSkills: ['qa-and-repair'],
+    capabilities: ['qa', 'media-probe', 'captions'],
+    instructions: 'Distinguish hard deterministic failures from advisory creative notes. Never waive rights review, checksums, timing mismatches, or missing media checks.',
+    builtin: true
+  })
+]);
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function assertValidProfileId(id) {
+  if (typeof id !== 'string' || !PROFILE_ID_PATTERN.test(id)) {
+    throw new Error('Profile id must be 2-64 lowercase letters, digits, or hyphens.');
+  }
+  return id;
+}
+
+async function atomicWriteJson(file, value) {
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = file + '.tmp-' + process.pid + '-' + randomBytes(6).toString('hex');
+  try {
+    await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    await rename(tmp, file);
+    await chmod(file, 0o600).catch(() => {});
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+function normalizeProfile(input, existing = null) {
+  const id = assertValidProfileId(String(input?.id || existing?.id || '').trim().toLowerCase());
+  const name = String(input?.name ?? existing?.name ?? id).trim().slice(0, 80);
+  if (!name) throw new Error('Profile name must be non-empty.');
+  const description = String(input?.description ?? existing?.description ?? '').trim().slice(0, 300);
+  const defaultMode = ALLOWED_MODES.has(input?.defaultMode) ? input.defaultMode : (existing?.defaultMode || 'build');
+  const instructions = String(input?.instructions ?? existing?.instructions ?? '').trim().slice(0, 8000);
+  const preferredSkills = Array.isArray(input?.preferredSkills)
+    ? [...new Set(input.preferredSkills.map(s => String(s).trim()).filter(s => PROFILE_ID_PATTERN.test(s)))].slice(0, 16)
+    : (existing?.preferredSkills || []);
+  const capabilities = Array.isArray(input?.capabilities)
+    ? [...new Set(input.capabilities.map(c => String(c).trim()).filter(c => ALLOWED_CAPABILITIES.has(c)))]
+    : (existing?.capabilities || []);
+  return { id, name, description, defaultMode, preferredSkills, capabilities, instructions };
+}
+
+export function createAgentProfileStore({ configDir = DEFAULT_CONFIG_DIR() } = {}) {
+  const file = configDir ? path.join(configDir, 'agent-profiles.json') : null;
+
+  async function loadCustom() {
+    if (!file) return {};
+    try {
+      const parsed = JSON.parse(await readFile(file, 'utf8'));
+      return isPlainObject(parsed?.profiles) ? parsed.profiles : {};
+    } catch (err) {
+      if (err?.code === 'ENOENT') return {};
+      throw err;
+    }
+  }
+
+  async function saveCustom(profiles) {
+    if (!file) return;
+    await atomicWriteJson(file, { schemaVersion: '1.0.0', profiles });
+  }
+
+  return {
+    async list() {
+      const custom = await loadCustom();
+      const map = new Map(BUILTIN_AGENT_PROFILES.map(p => [p.id, structuredClone(p)]));
+      for (const [id, data] of Object.entries(custom)) {
+        if (map.has(id)) {
+          map.set(id, { ...map.get(id), ...data, id, builtin: true, customized: true });
+        } else {
+          map.set(id, { ...data, id, builtin: false, customized: false });
+        }
+      }
+      return [...map.values()].sort((a, b) => Number(b.builtin) - Number(a.builtin) || a.name.localeCompare(b.name));
+    },
+    async get(id) {
+      return (await this.list()).find(p => p.id === id) || null;
+    },
+    async save(input) {
+      const custom = await loadCustom();
+      const id = assertValidProfileId(String(input?.id || '').trim().toLowerCase());
+      const builtin = BUILTIN_AGENT_PROFILES.find(p => p.id === id) || null;
+      const existing = custom[id] || builtin || null;
+      const normalized = normalizeProfile({ ...input, id }, existing);
+      custom[id] = normalized;
+      await saveCustom(custom);
+      return { ...normalized, builtin: Boolean(builtin), customized: Boolean(builtin) };
+    },
+    async remove(id) {
+      const safeId = assertValidProfileId(id);
+      const custom = await loadCustom();
+      if (!(safeId in custom)) {
+        const isBuiltin = BUILTIN_AGENT_PROFILES.some(p => p.id === safeId);
+        if (isBuiltin) return { ok: true, id: safeId, reset: true };
+        const err = new Error('Agent profile not found: ' + safeId);
+        err.status = 404;
+        throw err;
+      }
+      delete custom[safeId];
+      await saveCustom(custom);
+      return { ok: true, id: safeId, deleted: !BUILTIN_AGENT_PROFILES.some(p => p.id === safeId), reset: BUILTIN_AGENT_PROFILES.some(p => p.id === safeId) };
+    }
+  };
+}

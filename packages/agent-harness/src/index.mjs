@@ -6,6 +6,7 @@ export { assertValidSessionId, compactSessionMessages, createSession, deleteSess
 export { buildSystemPrompt } from './system-prompt.mjs';
 export { assertValidSkillId, createSkill, deleteSkill, formatSkillMarkdown, getSkill, listSkills, parseSkillMarkdown, updateSkill } from './skills-manager.mjs';
 export { BUILTIN_SKILL_METADATA, createSkillsRegistry, extractFrontmatterExtras } from './skills-registry.mjs';
+export { BUILTIN_AGENT_PROFILES, createAgentProfileStore } from './agent-profiles.mjs';
 export { truncateToolOutput } from './tool-output.mjs';
 export { createMotionStudioTools } from './tool-registry.mjs';
 export { runAgentTurn } from './harness.mjs';
