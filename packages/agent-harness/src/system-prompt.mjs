@@ -8,6 +8,7 @@ export function buildSystemPrompt({
   configuredSlots = [],
   toolNames = [],
   skillNames = [],
+  activeSkills = [],
   sessionAllowTools = []
 } = {}) {
   const modeRule = mode === 'plan'
@@ -23,6 +24,11 @@ export function buildSystemPrompt({
     ? 'Repository skills available: ' + skillNames.join(', ') + '.'
     : null;
 
+  const packedSkillsBlock = Array.isArray(activeSkills) && activeSkills.length
+    ? 'ACTIVE SKILLS (' + activeSkills.map(s => s.id).join(', ') + '):\n' +
+      activeSkills.map(s => `## Skill: ${s.id} (${s.source || 'intent'}: ${s.reason || 'selected'})\n${s.instructions || ''}`).join('\n\n')
+    : null;
+
   return [
     'You are the Motion Studio autonomous video-production agent running inside Motion Studio\'s own local harness and desktop app.',
     'Core stack (craft-only): HyperFrames + GSAP (2D motion), EffectCraft (specialist VFX/compositing, 308 built-in effects), FilmCraft (editorial NLE + native FCPXML 1.10), Blender 5.3 (3D), Three.js (procedural WebGL), and FFmpeg/FFprobe (post/verification). Never suggest Adobe After Effects, Premiere Pro, or editing .ecproj/.fcproj as raw binaries.',
@@ -31,6 +37,7 @@ export function buildSystemPrompt({
     projectId ? 'Active project focus: ' + projectId + '.' : 'No project selected yet; list_projects can inspect available projects.',
     slotsLine,
     skillsLine,
+    packedSkillsBlock,
     'Available tools (' + toolNames.length + '): ' + toolNames.join(', ') + '.',
     'Keep answers concise, cite exact tool evidence and errors honestly, and never invent outputs or metrics.'
   ].filter(Boolean).join('\n\n');
