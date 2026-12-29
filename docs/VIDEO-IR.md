@@ -25,3 +25,5 @@ Project-level `audio.tracks` and scene-level `audioCues` reference declared asse
 
 ## Engine-neutral output contract
 Rendered scene artifacts must declare dimensions, frame rate, duration frames, color space, alpha support, codec/container and audio metadata. Never mark a render complete without a verified artifact.
+
+See [CONTRACTS.md](CONTRACTS.md) for cross-system contracts and adapter extension-namespace rules.

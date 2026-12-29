@@ -24,3 +24,6 @@ IR → route scene layers → render → optional EffectCraft comps → FilmCraf
 
 ## Safety
 Local process execution must use fixed executable paths and argument arrays (`shell: false`). Do not edit project binaries directly (`.ecproj`/`.fcproj` are versioned JSON — treat them as derived artifacts). Local render concurrency defaults to one. Skill evolution is proposal/evaluation/approval based; high-risk changes cannot be auto-promoted.
+
+## Contracts
+See [CONTRACTS.md](CONTRACTS.md) and runtime validators in `packages/core/src/contracts.mjs` for canonical adapter, provider, tool, skill, render-job, MCP, scoped-config, and extension-namespace contracts.

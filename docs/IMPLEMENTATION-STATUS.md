@@ -8,7 +8,7 @@
 | Phase | Title | Status | Gate / Evidence Summary |
 |---|---|---|---|
 | **0** | Repository Audit & Architecture Baseline | `VERIFIED` | All 26 packages, 3 apps, configs, skills, MCP servers, UI audited; 5 docs created; 8 drift fixes applied; runtime HTTP smoke passed; full `npm test` baseline (`559` total: `546` pass / `1` fail / `12` skip on initial run) -> root cause fixed (`narration-generate-cli.test.mjs` vault isolation + `narration.mjs` `frameRate` guard), targeted re-run green |
-| **1** | Product Architecture & Engineering Contracts | `NOT STARTED` | Architecture contracts doc + runtime contract validators (`packages/core/src/contracts.mjs`) + unit tests |
+| **1** | Product Architecture & Engineering Contracts | `VERIFIED` | [CONTRACTS.md](CONTRACTS.md) + [contracts.mjs](file:///d:/PROJECTS/motion-studio/packages/core/src/contracts.mjs) + [contracts.test.mjs](file:///d:/PROJECTS/motion-studio/packages/core/src/contracts.test.mjs) (`83/83` core + security tests pass, 0 fail) |
 | **2** | Canonical Motion Document & Core Engine | `NOT STARTED` | Audit & extend Video IR (`markers`, `transitions`, `tracks`, `effects`, `svg`/`lottie`/`rive`, namespaced `extensions`), versioned migrations, IR undo/redo stack + tests |
 | **3** | Adapter SDK & Integration Registry | `NOT STARTED` | `packages/adapter-sdk` + `packages/adapter-registry`, manifests, lifecycle states, health checks, settings persistence, wrapping existing adapters + example adapter + tests |
 | **4** | Skills Management System | `NOT STARTED` | Skill manifests, 3-scope inheritance (`global` → `project` → `thread`), dependency validation, dynamic task-intent packing, explanation & overrides + tests |

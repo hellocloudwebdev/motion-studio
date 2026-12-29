@@ -14,3 +14,13 @@ export {
   GAIN_BUDGET_DB, DEFECT_REPAIR_REGISTRY, registryEntryFor, classifyDefects,
   createPatchFromDefects, validateRepairPatch, applyRepairPatch, computeRunGainBudgetUsed
 } from './patch.mjs';
+export {
+  CONTRACT_SCHEMA_VERSION, ADAPTER_CATEGORIES, ADAPTER_STATES, SUPPORTED_PLATFORMS,
+  CONFIG_SCOPES, TOOL_RISK_TIERS, MCP_PERMISSION_SCOPES, SKILL_SELECTION_SOURCES,
+  RENDER_JOB_STATUSES, RENDER_JOB_TRANSITIONS, REQUIRED_ADAPTER_METHODS,
+  validateAdapterManifest, validateRendererAdapter, validateAnimationAdapter,
+  validate3dAdapter, validateAssetAdapter, validateAiProviderContract,
+  validateAgentToolContract, validateSkillManifest, canTransitionRenderJob,
+  validateRenderJob, validateMcpOperationContract, resolveScopedConfig,
+  validateExtensionNamespace
+} from './contracts.mjs';
