@@ -1,0 +1,105 @@
+/* Phase 7: AI Workspace Bar, Search, Context & IR Patch Proposal Cards */
+.aiw-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--sidebar);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.aiw-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.aiw-select {
+  height: 26px;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--elevated);
+  color: var(--text);
+  max-width: 170px;
+}
+.aiw-drawer {
+  border-bottom: 1px solid var(--line);
+  background: var(--elevated);
+  padding: 10px 14px;
+  max-height: 280px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.aiw-card {
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--canvas);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+.aiw-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.aiw-diff {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+.aiw-diff pre {
+  margin: 0;
+  padding: 6px;
+  border-radius: 5px;
+  background: var(--elevated);
+  border: 1px solid var(--line);
+  overflow: auto;
+  max-height: 110px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.aiw-diff-before { border-left: 3px solid var(--err) !important; }
+.aiw-diff-after { border-left: 3px solid var(--ok) !important; }
+.aiw-search-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.aiw-search-row input {
+  flex: 1 1 auto;
+  height: 28px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--canvas);
+  color: var(--text);
+  font-size: 12px;
+}
+.aiw-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  font-size: 11px;
+  color: var(--text-2);
+}
+@media (max-width: 720px) {
+  .aiw-diff { grid-template-columns: 1fr; }
+}
