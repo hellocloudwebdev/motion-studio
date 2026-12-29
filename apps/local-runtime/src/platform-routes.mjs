@@ -1,8 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { createAdapterRegistry } from '../../../packages/adapter-registry/src/index.mjs';
+import { getCreativeAdapters } from '../../../packages/creative-adapters/src/index.mjs';
 import { createAgentProfileStore, createSkillsRegistry } from '../../../packages/agent-harness/src/index.mjs';
 import { resolveCraftCommand } from '../../../packages/craft-mcp-client/src/index.mjs';
 import { resolveBlenderCommand } from '../../../scripts/software-detect.mjs';
+import { probeMediaExecutableVersion } from '../../../packages/ffmpeg/src/resolve.mjs';
 
 // Phase 5 modular route handler for Integrations, Scoped Skills Registry, and
 // Agent Profiles. Extracted from server.mjs to avoid bloating the runtime file.
@@ -19,9 +21,13 @@ function makeHealthProbes() {
     'motion.gsap': async () => ({ healthy: true, details: 'GSAP npm package bundled in workspace.' }),
     'motion.threejs': async () => ({ healthy: true, details: 'Three.js npm package bundled in workspace.' }),
     'motion.ffmpeg': async () => {
-      const version = probeBinaryVersion('ffmpeg', ['-version']);
-      if (version) return { healthy: true, version, details: version };
-      return { healthy: false, missingDependency: true, details: 'FFmpeg not found on shell PATH.' };
+      const ff = probeMediaExecutableVersion('ffmpeg');
+      const fp = probeMediaExecutableVersion('ffprobe');
+      if (ff.available && fp.available) {
+        return { healthy: true, version: ff.version, details: `${ff.executable} (${ff.source}); ffprobe: ${fp.executable} (${fp.source})` };
+      }
+      const missing = [!ff.available && (ff.hint || 'ffmpeg missing'), !fp.available && (fp.hint || 'ffprobe missing')].filter(Boolean).join(' ');
+      return { healthy: false, missingDependency: true, details: missing };
     },
     'motion.blender': async () => {
       const cmd = resolveBlenderCommand();
@@ -49,6 +55,9 @@ export function createPlatformRoutes({ configDir, skillsRoot, send, readJson }) 
     ...(configDir ? { configDir } : {}),
     healthProbes: makeHealthProbes()
   });
+  for (const adapter of getCreativeAdapters()) {
+    adapterRegistry.register(adapter, { overwrite: true });
+  }
   const skillsRegistry = createSkillsRegistry({
     skillsRoot,
     ...(configDir ? { configDir } : {})

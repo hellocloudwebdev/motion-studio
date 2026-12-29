@@ -2,6 +2,25 @@ import { spawn } from 'node:child_process';
 import { lstat, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { resolveMediaExecutable } from '../../ffmpeg/src/resolve.mjs';
+import {
+  BLENDER_MATERIAL_PRESETS,
+  CYCLES_PROFILES,
+  GEOMETRY_NODE_RECIPES,
+  parseBlenderRenderLogLine,
+  resolveMaterialPreset,
+  validateCyclesSettings,
+  validateGeometryNodesRecipe
+} from './advanced.mjs';
+export {
+  BLENDER_MATERIAL_PRESETS,
+  CYCLES_PROFILES,
+  GEOMETRY_NODE_RECIPES,
+  parseBlenderRenderLogLine,
+  resolveMaterialPreset,
+  validateCyclesSettings,
+  validateGeometryNodesRecipe
+};
 
 const OBJECTS = new Set(['cube', 'uv_sphere', 'ico_sphere', 'cylinder', 'cone', 'torus']);
 const IMPORT_EXTENSIONS = new Set(['.glb', '.gltf', '.obj']);
@@ -11,7 +30,7 @@ const CAMERA_FIELDS = new Set(['location', 'lens', 'rotation', 'keyframes']);
 const CAMERA_KEYFRAME_FIELDS = new Set(['frame', 'location', 'rotation']);
 const MATERIAL_FIELDS = new Set(['metallic', 'roughness', 'emission']);
 const MATERIAL_RANGES = { metallic: [0, 1], roughness: [0, 1], emission: [0, 10] };
-const CONTENT_FIELDS = new Set(['primitive', 'object', 'color', 'transform', 'keyframes', 'material', 'particles', 'physics']);
+const CONTENT_FIELDS = new Set(['primitive', 'object', 'color', 'transform', 'keyframes', 'material', 'materialPreset', 'geometryNodes', 'particles', 'physics']);
 const PHYSICS_FIELDS = new Set(['collisionPlane', 'rigidBody', 'gravity']);
 const RIGID_BODY_FIELDS = new Set(['type', 'mass', 'friction', 'restitution']);
 // Bounded particle workflow: emit-only Newton particles from the object's
@@ -111,7 +130,37 @@ def make_object(item):
     keyframe_object(obj, item.get('keyframes', []))
     make_particles(item, obj)
     make_physics(item, obj)
+    make_geometry_nodes(item, obj)
     return obj
+
+def make_geometry_nodes(item, obj):
+    gn = item.get('geometryNodes')
+    if not gn:
+        return None
+    recipe = gn.get('recipe')
+    if recipe == 'smooth-subdiv':
+        mod = obj.modifiers.new(name='MotionStudioSubdiv', type='SUBSURF')
+        mod.levels = int(gn.get('levels', 2))
+        mod.render_levels = int(gn.get('levels', 2))
+    elif recipe == 'bevel-extrude':
+        mod = obj.modifiers.new(name='MotionStudioBevel', type='BEVEL')
+        mod.width = float(gn.get('width', 0.08))
+        mod.segments = int(gn.get('segments', 3))
+    elif recipe == 'scatter-grid':
+        cx = int(gn.get('countX', 3)); cy = int(gn.get('countY', 3)); sp = float(gn.get('spacing', 2.2))
+        ax = obj.modifiers.new(name='MotionStudioGridX', type='ARRAY')
+        ax.count = cx; ax.use_relative_offset = False; ax.use_constant_offset = True; ax.constant_offset_displace = (sp, 0.0, 0.0)
+        ay = obj.modifiers.new(name='MotionStudioGridY', type='ARRAY')
+        ay.count = cy; ay.use_relative_offset = False; ay.use_constant_offset = True; ay.constant_offset_displace = (0.0, sp, 0.0)
+    elif recipe == 'radial-array':
+        count = int(gn.get('count', 8)); radius = float(gn.get('radius', 3.0))
+        import math
+        for idx in range(1, count):
+            angle = (2.0 * math.pi * idx) / count
+            dup = obj.copy(); dup.data = obj.data
+            dup.location = (obj.location.x + math.cos(angle) * radius, obj.location.y + math.sin(angle) * radius, obj.location.z)
+            bpy.context.scene.collection.objects.link(dup)
+    return gn
 
 def make_physics(item, obj):
     physics = item.get('physics')
@@ -237,10 +286,19 @@ if requested_renderer == 'cycles':
         pass
 scene.render.engine = render_engine
 quality = spec.get('quality') or {}
-samples = quality.get('samples')
+cycles_cfg = spec.get('cycles') or {}
+samples = cycles_cfg.get('samples') if render_engine == 'CYCLES' and cycles_cfg.get('samples') else quality.get('samples')
 if isinstance(samples, int) and samples > 0:
     if render_engine == 'CYCLES':
         try: scene.cycles.samples = samples
+        except Exception: pass
+        try: scene.cycles.use_adaptive_sampling = bool(cycles_cfg.get('adaptiveSampling', True))
+        except Exception: pass
+        try: scene.cycles.use_denoising = bool(cycles_cfg.get('denoising', True))
+        except Exception: pass
+        try: scene.cycles.max_bounces = int(cycles_cfg.get('maxBounces', 6))
+        except Exception: pass
+        try: scene.cycles.device = str(cycles_cfg.get('device', 'CPU'))
         except Exception: pass
     else:
         try: scene.eevee.taa_render_samples = samples
@@ -479,14 +537,15 @@ function validatePhysics(physics, label) {
   return out;
 }
 
-function buildPrimitiveObject(layer, content, transform, keyframes, materialParams, project) {
+function buildPrimitiveObject(layer, content, transform, keyframes, materialParams, project, presetResolved = null) {
   const primitive = content.primitive || content.object;
   if (!primitive) throw new Error('3D layer ' + layer.id + ' must declare a supported primitive or reference an imported asset with layer.assetId.');
   if (!OBJECTS.has(primitive)) throw new Error('Unsupported Blender primitive: ' + primitive);
-  const color = content.color || layer.style?.color || project.brand?.colors?.primary || project.brand?.colors?.accent;
+  const color = content.color || presetResolved?.color || layer.style?.color || project.brand?.colors?.primary || project.brand?.colors?.accent;
   if (typeof color !== 'string' || !/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(color)) throw new Error('3D layer ' + layer.id + ' must declare a hex color or project brand primary/accent color.');
   const object = { id: safeProjectId(layer.id), primitive, color, transform: validatedTransform(transform, '3D layer ' + layer.id), keyframes };
   if (materialParams) object.material = materialParams;
+  if (content.geometryNodes !== undefined) object.geometryNodes = validateGeometryNodesRecipe(content.geometryNodes, '3D layer ' + layer.id);
   if (content.particles !== undefined) object.particles = validateParticles(content.particles, '3D layer ' + layer.id);
   if (content.physics !== undefined) object.physics = validatePhysics(content.physics, '3D layer ' + layer.id);
   return object;
@@ -520,7 +579,7 @@ function buildAssetObject(layer, content, transform, keyframes, materialParams, 
 
 // M1.5 render quality: EEVEE/Cycles sample counts per named profile. Output
 // dimensions and duration are contract-fixed; quality only changes sampling.
-export const BLENDER_QUALITY_PROFILES = { draft: 16, standard: 64, high: 128 };
+export const BLENDER_QUALITY_PROFILES = { draft: 16, standard: 64, high: 128, final: 256 };
 const BLENDER_RENDERERS = new Set(['eevee', 'cycles']);
 
 export function buildBlenderSceneSpec(project, scene, { outputDirectory, metadataPath, projectRoot, quality } = {}) {
@@ -541,9 +600,10 @@ export function buildBlenderSceneSpec(project, scene, { outputDirectory, metadat
     }
     const transform = layer.transform3d || content.transform || {};
     const keyframes = validateKeyframes(content.keyframes, '3D keyframes for layer ' + layer.id, scene.durationFrames, KEYFRAME_FIELDS);
-    const materialParams = validateMaterial(content.material, '3D layer ' + layer.id + ' material');
+    const presetResolved = content.materialPreset !== undefined ? resolveMaterialPreset(content.materialPreset, content.material || {}) : null;
+    const materialParams = validateMaterial(presetResolved ? presetResolved.material : content.material, '3D layer ' + layer.id + ' material');
     if (layer.assetId !== undefined && layer.assetId !== null) return buildAssetObject(layer, content, transform, keyframes, materialParams, project, projectRoot);
-    return buildPrimitiveObject(layer, content, transform, keyframes, materialParams, project);
+    return buildPrimitiveObject(layer, content, transform, keyframes, materialParams, project, presetResolved);
   });
   const outputContract = scene.outputContract;
   if (outputContract !== undefined && outputContract !== null && (typeof outputContract !== 'object' || Array.isArray(outputContract))) throw new Error('Scene outputContract must be an object when provided.');
@@ -552,12 +612,16 @@ export function buildBlenderSceneSpec(project, scene, { outputDirectory, metadat
   const lighting = validateLighting(scene.lighting);
   const qualityName = String(quality ?? 'standard');
   if (!BLENDER_QUALITY_PROFILES[qualityName]) throw new Error('Blender render quality must be one of ' + Object.keys(BLENDER_QUALITY_PROFILES).join(', ') + '.');
+  const cycles = outputContract?.renderer === 'cycles' || scene.production?.cycles !== undefined
+    ? validateCyclesSettings(scene.production?.cycles, qualityName)
+    : null;
   return {
     schemaVersion: '1.0', projectId: safeProjectId(project.project.id), sceneId: safeProjectId(scene.id),
     width: canvas.width, height: canvas.height, fpsNumerator: fps.numerator, fpsDenominator: fps.denominator,
     durationFrames: scene.durationFrames, alpha: Boolean(outputContract?.alpha),
     quality: { name: qualityName, samples: BLENDER_QUALITY_PROFILES[qualityName] },
     ...(outputContract?.renderer ? { renderer: outputContract.renderer } : {}),
+    ...(cycles ? { cycles } : {}),
     camera: validateCamera(scene.camera, scene.durationFrames),
     ...(lighting ? { lighting } : {}),
     objects, outputDirectory: path.resolve(outputDirectory), metadataPath: path.resolve(metadataPath)
@@ -745,7 +809,8 @@ export async function renderBlenderScene(project, scene, { projectRoot, signal, 
   const metadata = JSON.parse(await readFile(metadataPath, 'utf8'));
   const firstFramePath = evidence[0].file;
   const probe = await new Promise((resolve, reject) => {
-    const child = spawn('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,codec_name,pix_fmt', '-of', 'json', firstFramePath], { cwd: engineRoot, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
+    const ffprobeBin = resolveMediaExecutable('ffprobe').executable || 'ffprobe';
+    const child = spawn(ffprobeBin, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,codec_name,pix_fmt', '-of', 'json', firstFramePath], { cwd: engineRoot, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout += chunk; }); child.stderr.on('data', chunk => { stderr += chunk; });

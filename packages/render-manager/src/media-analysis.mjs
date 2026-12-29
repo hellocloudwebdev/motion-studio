@@ -1,8 +1,12 @@
 import { spawn } from "node:child_process";
+import { resolveMediaExecutable } from "../../ffmpeg/src/resolve.mjs";
 
 function run(command, args, options = {}) {
+  const actual = (command === "ffmpeg" || command === "ffprobe")
+    ? (resolveMediaExecutable(command).executable || command)
+    : command;
   return new Promise(resolve => {
-    const child = spawn(command, args, { shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], signal: options.signal });
+    const child = spawn(actual, args, { shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], signal: options.signal });
     const stdout = [], stderr = [];
     let settled = false;
     child.stdout.on("data", chunk => stdout.push(chunk));

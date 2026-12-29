@@ -4,8 +4,11 @@
 // Saves via PUT /api/projects/:id with expectedRevision compare-and-swap.
 
 import {
+  CLONER_MODES,
   EFFECT_PRESETS,
+  FINISHING_PRESET_IDS,
   NAMED_EASINGS,
+  TEXT_SPLIT_MODES,
   TRANSITION_TYPES,
   alignLayers,
   buildCanvasFilterFromEffects,
@@ -69,6 +72,7 @@ export function buildVisualEditor({ project: initialProject, projectId, api, toa
   let layerClipboard = [];
   let keyframeClipboard = [];
   let autosaveEnabled = false;
+  let inspectorOpen = true;
   let autosaveTimer = null;
   let saving = false;
   let artifactsCache = null;
@@ -707,6 +711,7 @@ export function buildVisualEditor({ project: initialProject, projectId, api, toa
         h('button', { type: 'button', class: 'btn small', text: 'Fit', onclick: fitCanvas }),
         h('button', { type: 'button', class: 'btn small', 'aria-pressed': String(snapGrid), text: 'Snap', onclick: () => { snapGrid = !snapGrid; drawCanvas(); renderToolbar(); } }),
         h('button', { type: 'button', class: 'btn small', 'aria-pressed': String(showSafeArea), text: 'Guides', onclick: () => { showSafeArea = !showSafeArea; drawCanvas(); renderToolbar(); } }),
+        h('button', { type: 'button', class: 'btn small', 'aria-pressed': String(inspectorOpen), title: 'Toggle properties inspector', text: 'Inspector', onclick: () => { inspectorOpen = !inspectorOpen; main.classList.toggle('inspector-collapsed', !inspectorOpen); drawCanvas(); renderToolbar(); } }),
         h('button', { type: 'button', class: 'btn small', disabled: histIdx <= 0, text: 'Undo', onclick: undo }),
         h('button', { type: 'button', class: 'btn small', disabled: histIdx >= history.length - 1, text: 'Redo', onclick: redo }),
         h('label', { class: 'me-toggle-label' }, [autoChk, 'Autosave']),
@@ -866,6 +871,30 @@ export function buildVisualEditor({ project: initialProject, projectId, api, toa
             })()
           ]),
           h('div', { class: 'me-prop-section' }, [
+            h('h3', { text: '3D Depth of Field' }),
+            h('div', { class: 'me-prop-grid' }, [
+              h('label', { class: 'me-toggle-label full' }, [
+                (() => {
+                  const c = h('input', { type: 'checkbox', ...(s.camera?.depthOfField?.enabled ? { checked: true } : {}) });
+                  c.addEventListener('change', () => {
+                    s.camera = { ...(s.camera || {}), depthOfField: { focusDistance: 6, aperture: 0.025, maxBlur: 0.012, ...(s.camera?.depthOfField || {}), enabled: c.checked } };
+                    commit('Toggle DoF');
+                  });
+                  return c;
+                })(),
+                'Enable DoF'
+              ]),
+              numField('Focus dist', s.camera?.depthOfField?.focusDistance ?? 6, v => {
+                s.camera = { ...(s.camera || {}), depthOfField: { enabled: true, aperture: 0.025, maxBlur: 0.012, ...(s.camera?.depthOfField || {}), focusDistance: Math.max(0.1, v) } };
+                commit('DoF focus');
+              }, { step: 0.5, min: 0.1 }),
+              numField('Aperture', s.camera?.depthOfField?.aperture ?? 0.025, v => {
+                s.camera = { ...(s.camera || {}), depthOfField: { enabled: true, focusDistance: 6, maxBlur: 0.012, ...(s.camera?.depthOfField || {}), aperture: Math.max(0, Math.min(1, v)) } };
+                commit('DoF aperture');
+              }, { step: 0.005, min: 0, max: 1 })
+            ])
+          ]),
+          h('div', { class: 'me-prop-section' }, [
             h('h3', { text: 'Transitions' }),
             h('div', { class: 'me-prop-grid' }, [
               h('div', { class: 'me-prop-field' }, [h('label', { text: 'In' }), trSel('in')]),
@@ -908,7 +937,43 @@ export function buildVisualEditor({ project: initialProject, projectId, api, toa
         h('div', { class: 'me-prop-field full' }, [h('label', { text: 'Text' }), ta]),
         textField('Font family', layer.typography.family || 'Segoe UI', v => { layer.typography.family = v; commit('Font family'); }),
         numField('Font size (px)', layer.typography.sizePx || 48, v => { layer.typography.sizePx = Math.max(10, v); commit('Font size'); }),
-        textField('Text color', layer.style.color || '#ffffff', v => { layer.style.color = v; commit('Text color'); })
+        textField('Text color', layer.style.color || '#ffffff', v => { layer.style.color = v; commit('Text color'); }),
+        (() => {
+          const sel = h('select', {}, TEXT_SPLIT_MODES.map(m => {
+            const o = h('option', { value: m, text: m }); if ((layer.typography.splitText?.mode || 'none') === m) o.selected = true; return o;
+          }));
+          sel.addEventListener('change', () => {
+            if (sel.value === 'none') delete layer.typography.splitText;
+            else layer.typography.splitText = { ...(layer.typography.splitText || {}), mode: sel.value, staggerFrames: Number(layer.typography.splitText?.staggerFrames ?? 2) };
+            commit('Text split mode');
+          });
+          return h('div', { class: 'me-prop-field' }, [h('label', { text: 'Split text' }), sel]);
+        })(),
+        numField('Split stagger (f)', layer.typography.splitText?.staggerFrames ?? 2, v => {
+          if (layer.typography.splitText) { layer.typography.splitText.staggerFrames = Math.max(0, Math.min(120, Math.round(v))); commit('Split stagger'); }
+        }, { min: 0, max: 120 }),
+        numField('Var wght', layer.typography.variationSettings?.wght ?? 700, v => {
+          layer.typography.variationSettings = { ...(layer.typography.variationSettings || {}), wght: Math.max(100, Math.min(900, Math.round(v))) };
+          commit('Variable font weight');
+        }, { step: 50, min: 100, max: 900 })
+      );
+    } else if (layer.kind === '3d') {
+      layer.content = layer.content && typeof layer.content === 'object' ? layer.content : {};
+      layer.content.material = layer.content.material && typeof layer.content.material === 'object' ? layer.content.material : {};
+      contentFields.push(
+        numField('Metalness', layer.content.material.metalness ?? 0.15, v => { layer.content.material.metalness = Math.max(0, Math.min(1, v)); commit('Metalness'); }, { step: 0.05, min: 0, max: 1 }),
+        numField('Roughness', layer.content.material.roughness ?? 0.55, v => { layer.content.material.roughness = Math.max(0, Math.min(1, v)); commit('Roughness'); }, { step: 0.05, min: 0, max: 1 }),
+        (() => {
+          const sel = h('select', {}, ['none', ...FINISHING_PRESET_IDS].map(m => {
+            const o = h('option', { value: m, text: m }); if ((layer.content.shaderPreset || 'none') === m) o.selected = true; return o;
+          }));
+          sel.addEventListener('change', () => {
+            if (sel.value === 'none') delete layer.content.shaderPreset;
+            else layer.content.shaderPreset = sel.value;
+            commit('Shader preset');
+          });
+          return h('div', { class: 'me-prop-field full' }, [h('label', { text: 'GLSL shader preset' }), sel]);
+        })()
       );
     } else if (layer.kind === 'shape') {
       contentFields.push(
@@ -952,6 +1017,25 @@ export function buildVisualEditor({ project: initialProject, projectId, api, toa
           numField('Start (f)', layer.startFrame ?? 0, v => { layer.startFrame = Math.max(0, Math.round(v)); commit('Set start'); }, { min: 0 }),
           numField('Duration (f)', layer.durationFrames ?? s.durationFrames, v => { layer.durationFrames = Math.max(1, Math.round(v)); commit('Set duration'); }, { min: 1 }),
           ...contentFields
+        ]),
+        h('div', { class: 'me-prop-section' }, [
+          h('h3', { text: 'Procedural Cloner' }),
+          h('div', { class: 'me-prop-grid' }, [
+            (() => {
+              const sel = h('select', {}, CLONER_MODES.map(m => {
+                const o = h('option', { value: m, text: m }); if ((layer.cloner?.mode || 'none') === m) o.selected = true; return o;
+              }));
+              sel.addEventListener('change', () => {
+                if (sel.value === 'none') delete layer.cloner;
+                else layer.cloner = { count: 4, spacingX: 60, spacingY: 0, ...(layer.cloner || {}), mode: sel.value };
+                commit('Cloner mode');
+              });
+              return h('div', { class: 'me-prop-field' }, [h('label', { text: 'Mode' }), sel]);
+            })(),
+            numField('Count', layer.cloner?.count ?? 4, v => {
+              if (layer.cloner) { layer.cloner.count = Math.max(1, Math.min(200, Math.round(v))); commit('Cloner count'); }
+            }, { min: 1, max: 200 })
+          ])
         ]),
         h('div', { class: 'me-prop-section' }, [
           h('h3', { text: `Effects (${effects.length})` }),

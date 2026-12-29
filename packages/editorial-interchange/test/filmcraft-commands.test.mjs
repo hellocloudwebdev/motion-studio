@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { importInterchangeIntoFilmCraft, applyFilmCraftTransition, resolveFilmcraftCommand } from '../src/filmcraft-commands.mjs';
 import { craftCommandCandidates } from '../../craft-mcp-client/src/index.mjs';
+import { resolveMediaExecutable } from '../../ffmpeg/src/resolve.mjs';
+const ffmpegBin = () => resolveMediaExecutable('ffmpeg').executable || 'ffmpeg';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(MODULE_DIR, '../../..');
@@ -31,7 +33,7 @@ test('live handoff imports a Motion Studio FCPXML into a real FilmCraft project'
   try {
     await mkdir(path.join(root, 'media'), { recursive: true });
     const clipPath = path.join(root, 'media', 'clip.mp4');
-    const fixture = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const fixture = spawnSync(ffmpegBin(), ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     if (fixture.status !== 0) throw new Error('ffmpeg fixture failed: ' + fixture.stderr);
     const sha = createHash('sha256').update(await readFile(clipPath)).digest('hex');
 
@@ -124,10 +126,10 @@ test('live handoff carries narration/music through FCPXML into the sequence audi
   try {
     await mkdir(path.join(root, 'media'), { recursive: true });
     const clipPath = path.join(root, 'media', 'clip.mp4');
-    const fixture = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const fixture = spawnSync(ffmpegBin(), ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     if (fixture.status !== 0) throw new Error('ffmpeg fixture failed: ' + fixture.stderr);
     const musicPath = path.join(root, 'media', 'music.wav');
-    const music = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-c:a', 'pcm_s16le', musicPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const music = spawnSync(ffmpegBin(), ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-c:a', 'pcm_s16le', musicPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     if (music.status !== 0) throw new Error('music fixture failed: ' + music.stderr);
     const sha = createHash('sha256').update(await readFile(clipPath)).digest('hex');
     const sha2 = createHash('sha256').update(await readFile(musicPath)).digest('hex');

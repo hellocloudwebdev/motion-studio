@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs';
 import { lstat, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { resolveMediaExecutable } from '../../ffmpeg/src/resolve.mjs';
 
 const MIME = {
   '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.m4v': 'video/x-m4v',
@@ -18,8 +19,11 @@ const within = (root, target) => {
 };
 
 function run(executable, args, { timeoutMs = 120000, maxOutputBytes = 2_000_000 } = {}) {
+  const actual = (executable === 'ffmpeg' || executable === 'ffprobe')
+    ? (resolveMediaExecutable(executable).executable || executable)
+    : executable;
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(actual, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '', settled = false;
     const finish = (error, value) => {
       if (settled) return;

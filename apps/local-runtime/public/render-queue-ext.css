@@ -1,0 +1,93 @@
+/* Phase 9: Export & Render Queue modal styles */
+.rq-dialog {
+  width: min(680px, 92vw);
+  max-height: 82vh;
+  background: var(--bg-elevated, #121723);
+  color: var(--text, #e6edf7);
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  border-radius: 12px;
+  padding: 0;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+.rq-dialog::backdrop {
+  background: rgba(2, 6, 23, 0.65);
+}
+.rq-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+}
+.rq-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.rq-body {
+  padding: 14px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  max-height: calc(82vh - 58px);
+}
+.rq-toolbar, .rq-cache-bar, .rq-job-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rq-cache-bar {
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted, #94a3b8);
+}
+.rq-select, .rq-btn {
+  font: inherit;
+  font-size: 12.5px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  background: var(--bg-panel, #1b2232);
+  color: var(--text, #e6edf7);
+}
+.rq-btn { cursor: pointer; }
+.rq-btn.primary { background: #0284c7; border-color: #38bdf8; color: #ffffff; }
+.rq-btn.danger { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
+.rq-status { font-size: 12px; color: #38bdf8; min-height: 16px; }
+.rq-empty { font-size: 12.5px; color: var(--muted, #94a3b8); margin: 10px 0; }
+.rq-list { display: flex; flex-direction: column; gap: 10px; }
+.rq-card {
+  background: var(--bg-panel, #182030);
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  border-radius: 9px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rq-card-top { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; }
+.rq-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.15);
+  color: #7dd3fc;
+}
+.rq-status-completed .rq-badge { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+.rq-status-failed .rq-badge, .rq-status-cancelled .rq-badge { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
+.rq-progress-track { height: 5px; background: rgba(255, 255, 255, 0.08); border-radius: 999px; overflow: hidden; }
+.rq-progress-fill { height: 100%; background: #38bdf8; transition: width 180ms ease; }
+.rq-meta { font-size: 11.5px; color: var(--muted, #94a3b8); }
+.rq-error { font-size: 11.5px; color: #fca5a5; }
+.rq-logs pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35);
+  font-size: 11px;
+  max-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+}

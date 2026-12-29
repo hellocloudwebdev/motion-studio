@@ -3,9 +3,26 @@ import { createHash } from 'node:crypto';
 import { access, copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateProject } from '../../core/src/index.mjs';
+import { validateProject, computeClonerInstances } from '../../core/src/index.mjs';
 import { inspectMedia, probeMedia } from '../../ffmpeg/src/index.mjs';
 import { resolveHyperFramesCli } from '../../render-manager/src/index.mjs';
+import {
+  FINISHING_PRESETS,
+  buildPostProcessShader,
+  getObjectShaderPreset,
+  validateDepthOfField,
+  validateFinishingChain,
+  validatePbrMaterial
+} from './finishing.mjs';
+export {
+  FINISHING_PRESETS,
+  buildPostProcessShader,
+  getObjectShaderPreset,
+  validateDepthOfField,
+  validateFinishingChain,
+  validatePbrMaterial,
+  computeClonerInstances
+};
 
 const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const PRIMITIVES = new Set(['box', 'sphere', 'icosahedron', 'cylinder', 'cone', 'torus', 'plane']);
@@ -61,7 +78,7 @@ function validateShader(shader, layerId) {
       else throw new Error('Layer ' + layerId + ' uniform "' + name + '" must be a finite number, a 2-4 number array, or a #RRGGBB color.');
     }
   }
-  return { vertex: shader.vertex, fragment: shader.fragment, uniforms };
+  return { vertex: shader.vertex, fragment: shader.fragment, uniforms, ...(shader.transparent === true ? { transparent: true } : {}) };
 }
 
 // M1.6: deterministic particle systems. The point cloud is generated from a
@@ -157,14 +174,19 @@ function sceneSpec(project, scene, sourceRoot) {
     }
     const primitive = content.primitive;
     if (!PRIMITIVES.has(primitive)) throw new Error('Layer ' + layer.id + ' needs a supported explicit Three.js primitive or a .glb/.gltf model asset.');
-    const color = content.material?.color || layer.style?.color || project.brand?.colors?.accent || '#ffffff';
-    if (!HEX.test(color)) throw new Error('Layer ' + layer.id + ' has an invalid material color.');
+    const fallbackColor = layer.style?.color || project.brand?.colors?.accent || '#ffffff';
+    const pbr = validatePbrMaterial(content.material, layer.id, fallbackColor);
+    const shaderInput = content.shader ?? (content.shaderPreset ? getObjectShaderPreset(content.shaderPreset, content.shaderParams) : undefined);
+    const clonerInput = content.cloner || layer.cloner;
+    const cloner = clonerInput ? { ...clonerInput, instances: computeClonerInstances(clonerInput, { maxCount: 500 }).instances } : undefined;
     objects.push({
       id: layer.id,
       primitive,
-      color,
-      ...(content.shader ? { shader: validateShader(content.shader, layer.id) } : {}),
+      color: pbr.color,
+      material: pbr,
+      ...(shaderInput ? { shader: validateShader(shaderInput, layer.id) } : {}),
       ...(content.particles ? { particles: validateParticles(content.particles, layer.id) } : {}),
+      ...(cloner ? { cloner } : {}),
       position: vector(content.position ?? layer.transform, { x: 0, y: 0, z: 0 }, 'layer.position'),
       rotation: vector(content.rotation, { x: 0, y: 0, z: 0 }, 'layer.rotation'),
       scale: vector(content.scale, { x: 1, y: 1, z: 1 }, 'layer.scale'),
@@ -176,6 +198,11 @@ function sceneSpec(project, scene, sourceRoot) {
   const lookAt = vector(camera.lookAt, { x: 0, y: 0, z: 0 }, 'camera.lookAt');
   const fov = Number(camera.fov ?? 45);
   if (!Number.isFinite(fov) || fov < 10 || fov > 120) throw new Error('Camera fov must be between 10 and 120 degrees.');
+  const depthOfField = validateDepthOfField(camera.depthOfField, null);
+  const finishing = validateFinishingChain(scene?.production?.finishing);
+  const postProcess = (finishing.some(f => f.enabled) || depthOfField?.enabled)
+    ? buildPostProcessShader(finishing, depthOfField)
+    : null;
   if (alpha && durationFrames > MAX_ALPHA_SEQUENCE_FRAMES) throw new Error('Alpha PNG-sequence output supports scenes up to ' + MAX_ALPHA_SEQUENCE_FRAMES + ' frames (scene ' + scene.id + ' declares ' + durationFrames + ').');
   return {
     projectId: project.project.id,
@@ -188,7 +215,9 @@ function sceneSpec(project, scene, sourceRoot) {
     durationFrames,
     alpha,
     background: project.brand?.colors?.background || '#101010',
-    camera: { position, lookAt, fov },
+    camera: { position, lookAt, fov, ...(depthOfField ? { depthOfField } : {}) },
+    finishing,
+    ...(postProcess ? { postProcess } : {}),
     objects
   };
 }
@@ -227,19 +256,50 @@ const keyLight=new THREE.DirectionalLight(0xffffff,2.2);keyLight.position.set(-3
 function geometry(primitive){switch(primitive){case'box':return new THREE.BoxGeometry(1,1,1);case'sphere':return new THREE.SphereGeometry(.5,32,24);case'icosahedron':return new THREE.IcosahedronGeometry(.62,1);case'cylinder':return new THREE.CylinderGeometry(.5,.5,1,32);case'cone':return new THREE.ConeGeometry(.55,1,32);case'torus':return new THREE.TorusGeometry(.48,.18,16,48);case'plane':return new THREE.PlaneGeometry(1,1);default:throw new Error('Unsupported primitive');}}
 function mulberry32(seed){let state=seed>>>0;return function(){state=state+0x6D2B79F5>>>0;let t=state;t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return((t^t>>>14)>>>0)/4294967296;};}
 function makeParticles(item){const p=item.particles;const rng=mulberry32(p.seed);const positions=new Float32Array(p.count*3);for(let i=0;i<p.count;i++){positions[i*3]=(rng()-0.5)*p.spread;positions[i*3+1]=(rng()-0.5)*p.spread;positions[i*3+2]=(rng()-0.5)*p.spread/2;}const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.BufferAttribute(positions,3));const m=new THREE.PointsMaterial({size:p.size,color:new THREE.Color(p.color)});return new THREE.Points(g,m);}
-function makeShaderMaterial(shader){const uniforms={};for(const name of Object.keys(shader.uniforms||{})){const v=shader.uniforms[name];uniforms[name]={value:Array.isArray(v)?(v.length===2?new THREE.Vector2(v[0],v[1]):v.length===3?new THREE.Vector3(v[0],v[1],v[2]):new THREE.Vector4(v[0],v[1],v[2],v[3])):(typeof v==='string'?new THREE.Color(v):v)};}return new THREE.ShaderMaterial({vertexShader:shader.vertex,fragmentShader:shader.fragment,uniforms});}
+function makeShaderMaterial(shader){const uniforms={};for(const name of Object.keys(shader.uniforms||{})){const v=shader.uniforms[name];uniforms[name]={value:Array.isArray(v)?(v.length===2?new THREE.Vector2(v[0],v[1]):v.length===3?new THREE.Vector3(v[0],v[1],v[2]):new THREE.Vector4(v[0],v[1],v[2],v[3])):(typeof v==='string'?new THREE.Color(v):v)};}return new THREE.ShaderMaterial({vertexShader:shader.vertex,fragmentShader:shader.fragment,uniforms,transparent:Boolean(shader.transparent)});}
+function makePbrMaterial(item){const m=item.material||{color:item.color,metalness:.15,roughness:.55};const needsPhysical=m.clearcoat!==undefined||m.transmission!==undefined||m.ior!==undefined||m.thickness!==undefined;const params={color:m.color,metalness:m.metalness,roughness:m.roughness,wireframe:Boolean(m.wireframe)};if(m.emissive){params.emissive=new THREE.Color(m.emissive);params.emissiveIntensity=m.emissiveIntensity??1;}if(m.opacity!==undefined&&m.opacity<1){params.opacity=m.opacity;params.transparent=true;}if(needsPhysical){if(m.clearcoat!==undefined)params.clearcoat=m.clearcoat;if(m.clearcoatRoughness!==undefined)params.clearcoatRoughness=m.clearcoatRoughness;if(m.transmission!==undefined)params.transmission=m.transmission;if(m.ior!==undefined)params.ior=m.ior;if(m.thickness!==undefined)params.thickness=m.thickness;return new THREE.MeshPhysicalMaterial(params);}return new THREE.MeshStandardMaterial(params);}
 const pfps=spec.frameRate.numerator/spec.frameRate.denominator;
 const instances=[];
+const timeUniforms=[];
 for(const item of spec.objects){
   let object;
   if(item.model){object=new THREE.Group();object.name=item.id;}
   else if(item.particles){object=makeParticles(item);object.name=item.id;}
-  else{const material=item.shader?makeShaderMaterial(item.shader):new THREE.MeshStandardMaterial({color:item.color,metalness:.15,roughness:.55});object=new THREE.Mesh(geometry(item.primitive),material);object.name=item.id;}
+  else{
+    const geo=geometry(item.primitive);
+    const material=item.shader?makeShaderMaterial(item.shader):makePbrMaterial(item);
+    if(material.uniforms&&material.uniforms.uTime)timeUniforms.push(material.uniforms.uTime);
+    if(item.cloner&&Array.isArray(item.cloner.instances)&&item.cloner.instances.length){
+      object=new THREE.Group();object.name=item.id;
+      for(const inst of item.cloner.instances){
+        const clone=new THREE.Mesh(geo,material);
+        clone.position.set(inst.x,inst.y,inst.z||0);
+        clone.rotation.z=inst.rotation*Math.PI/180;
+        clone.scale.setScalar(inst.scale);
+        object.add(clone);
+      }
+    } else {
+      object=new THREE.Mesh(geo,material);object.name=item.id;
+    }
+  }
   scene.add(object);instances.push({spec:item,object});
+}
+let postTarget=null,postScene=null,postCamera=null,postMaterial=null;
+if(spec.postProcess){
+  postTarget=new THREE.WebGLRenderTarget(spec.width,spec.height,{depthBuffer:true});
+  postTarget.depthTexture=new THREE.DepthTexture(spec.width,spec.height);
+  const ppUniforms={tDiffuse:{value:postTarget.texture},tDepth:{value:postTarget.depthTexture}};
+  for(const [k,v] of Object.entries(spec.postProcess.uniforms||{})){ppUniforms[k]={value:Array.isArray(v)?new THREE.Vector2(v[0],v[1]):v};}
+  ppUniforms.uResolution.value.set(spec.width,spec.height);
+  postMaterial=new THREE.ShaderMaterial({vertexShader:spec.postProcess.vertex,fragmentShader:spec.postProcess.fragment,uniforms:ppUniforms,transparent:${alpha}});
+  if(postMaterial.uniforms.uTime)timeUniforms.push(postMaterial.uniforms.uTime);
+  postScene=new THREE.Scene();
+  postCamera=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+  postScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2,2),postMaterial));
 }
 function mix(a,b,t){return{x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,z:a.z+(b.z-a.z)*t};}
 function transformAt(item,frame){const keys=item.frames;if(!keys.length)return{position:item.position,rotation:item.rotation,scale:item.scale};let left={frame:0,position:item.position,rotation:item.rotation,scale:item.scale},right=null;for(const key of keys){right={frame:key.frame,position:key.position||left.position,rotation:key.rotation||left.rotation,scale:key.scale||left.scale};if(frame<=right.frame)break;left=right;right=null;}if(!right)return{position:left.position,rotation:left.rotation,scale:left.scale};const t=right.frame===left.frame?0:Math.max(0,Math.min(1,(frame-left.frame)/(right.frame-left.frame)));return{position:mix(left.position,right.position,t),rotation:mix(left.rotation,right.rotation,t),scale:mix(left.scale,right.scale,t)};}
-function renderAtFrame(frame){for(const {spec:item,object} of instances){const t=transformAt(item,frame);object.position.set(t.position.x,t.position.y,t.position.z);object.rotation.set(t.rotation.x,t.rotation.y,t.rotation.z);object.scale.set(t.scale.x,t.scale.y,t.scale.z);if(item.particles&&item.particles.speed){object.position.y+=(frame/pfps)*item.particles.speed;}}renderer.render(scene,camera);}
+function renderAtFrame(frame){const tSec=frame/pfps;for(const u of timeUniforms)u.value=tSec;for(const {spec:item,object} of instances){const t=transformAt(item,frame);object.position.set(t.position.x,t.position.y,t.position.z);object.rotation.set(t.rotation.x,t.rotation.y,t.rotation.z);object.scale.set(t.scale.x,t.scale.y,t.scale.z);if(item.particles&&item.particles.speed){object.position.y+=tSec*item.particles.speed;}}if(postTarget){renderer.setRenderTarget(postTarget);renderer.render(scene,camera);renderer.setRenderTarget(null);renderer.render(postScene,postCamera);}else{renderer.render(scene,camera);}}
 const playhead={frame:0};const timeline=gsap.timeline({paused:true});timeline.fromTo(document.getElementById(compositionId),{scale:.99},{scale:1,duration:${duration},ease:'none'},0);timeline.to(playhead,{frame:spec.durationFrames,duration:${duration},ease:'none',onUpdate:()=>renderAtFrame(playhead.frame)},0);window.__timelines=window.__timelines||{};window.__timelines[compositionId]=timeline;window.renderAtFrame=renderAtFrame;
 ${hasModels ? `const loader=new GLTFLoader();
 const modelItems=spec.objects.filter(item=>item.model);

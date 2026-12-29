@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { resolveMediaExecutable } from '../../ffmpeg/src/resolve.mjs';
 
 // Reference-video intake analyzer (ROADMAP M1.1 §1–2). Treats all embedded
 // media metadata and stream tags as untrusted input; outputs bounded,
@@ -8,8 +9,9 @@ import path from 'node:path';
 
 function runMedia(executable, args, { signal } = {}) {
   if (!['ffmpeg', 'ffprobe'].includes(executable)) throw new Error('Only ffmpeg/ffprobe are allowed.');
+  const actual = resolveMediaExecutable(executable).executable || executable;
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
+    const child = spawn(actual, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout += chunk; });

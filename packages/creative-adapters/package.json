@@ -1,0 +1,12 @@
+{
+  "name": "@motion-studio/creative-adapters",
+  "version": "1.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "scripts": {
+    "test": "node --test src/*.test.mjs"
+  }
+}

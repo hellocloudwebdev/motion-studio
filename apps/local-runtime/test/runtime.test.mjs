@@ -60,6 +60,11 @@ test('local runtime binds to loopback (including ephemeral port 0) and authentic
     assert.equal((await accepted.json()).valid, false);
     const tooLarge = await fetch(origin + '/api/validate', { method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify({ project: 'x'.repeat(2 * 1024 * 1024 + 1) }) });
     assert.equal(tooLarge.status, 413);
+    // RC-02: legacy global MCP token reveal is disabled by default in favor of scoped mst_* tokens.
+    const revealBlocked = await fetch(origin + '/api/mcp/token/reveal', { method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(revealBlocked.status, 403);
+    const revealBlockedBody = await revealBlocked.json();
+    assert.equal(revealBlockedBody.migration?.preferredEndpoint, 'POST /api/mcp/tokens');
   } finally {
     child.kill();
     await once(child, 'exit').catch(() => {});
@@ -168,7 +173,8 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
       MOTION_STUDIO_MODELS_DIR: modelsDir,
       MOTION_STUDIO_SESSIONS_DIR: sessionsDir,
       MOTION_STUDIO_PROJECTS_DIR: projectsDir,
-      MOTION_STUDIO_SKILLS_DIR: skillsDir
+      MOTION_STUDIO_SKILLS_DIR: skillsDir,
+      MOTION_STUDIO_ALLOW_LEGACY_MCP_TOKEN_REVEAL: '1'
     },
     shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -737,6 +743,49 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     })).json();
     assert.equal(fetchDiffHost.ok, true);
     assert.equal(leakedHeader, null, 'Stored API key must never be sent to a different typed baseUrl');
+
+    // ---- Phase 1: Ed25519 human-signed approvals, SQLite op log, SSE stream, and Craft session controls ----
+    const pubKeyRes = await (await fetch(origin + '/api/approvals/public-key', { headers: auth })).json();
+    assert.equal(pubKeyRes.algorithm, 'ed25519');
+    assert.match(pubKeyRes.publicKeyPem, /BEGIN PUBLIC KEY/);
+    assert.equal(JSON.stringify(pubKeyRes).includes('PRIVATE KEY'), false, 'private key must never leave server.mjs');
+
+    const unauthIssue = await fetch(origin + '/api/approvals/issue', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ projectId: 'studio-demo', runId: 'r1', app: 'effectcraft', toolName: 'batch', args: {} })
+    });
+    assert.equal(unauthIssue.status, 401);
+
+    const issuedRes = await fetch(origin + '/api/approvals/issue', {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ projectId: 'studio-demo', runId: 'r1', app: 'effectcraft', toolName: 'batch', args: { atomic: true, label: 'Test', steps: [{ command: 'layer.newNull', params: {} }] }, approvedBy: 'producer' })
+    });
+    assert.equal(issuedRes.status, 201);
+    const issued = await issuedRes.json();
+    assert.equal(issued.approval.v, 2);
+    assert.equal(issued.approval.issuedBy, 'human-ui');
+    assert.match(issued.approval.signature, /^[a-f0-9]{128}$/);
+
+    // Pause / resume and verify SSE snapshot delivers session state
+    const pauseRes = await fetch(origin + '/api/craft/sessions/studio-demo/effectcraft/pause', { method: 'POST', headers: authJson, body: '{}' });
+    assert.equal(pauseRes.status, 200);
+    assert.equal((await pauseRes.json()).session.paused, true);
+
+    const sseCtrl = new AbortController();
+    const sseRes = await fetch(origin + '/api/op-log/stream?projectId=studio-demo', {
+      headers: { ...auth, accept: 'text/event-stream' },
+      signal: sseCtrl.signal
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const firstChunk = new TextDecoder().decode((await reader.read()).value || new Uint8Array());
+    sseCtrl.abort();
+    assert.match(firstChunk, /event: snapshot/);
+    assert.match(firstChunk, /"paused":true/);
+
+    const resumeRes = await fetch(origin + '/api/craft/sessions/studio-demo/effectcraft/resume', { method: 'POST', headers: authJson, body: '{}' });
+    assert.equal(resumeRes.status, 200);
+    assert.equal((await resumeRes.json()).session.paused, false);
   } finally {
     child.kill();
     await once(child, 'exit').catch(() => {});

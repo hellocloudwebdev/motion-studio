@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CLONER_MODES,
+  EFFECT_PRESETS,
+  FINISHING_PRESET_IDS,
+  TEXT_SPLIT_MODES,
   alignLayers,
   applyEasing,
   buildCanvasFilterFromEffects,
@@ -89,6 +93,10 @@ test('editor-model moves keyframes, builds CSS effect filters, and duplicates/de
   assert.equal(layer.motion.keyframes.length, 1);
 
   assert.equal(buildCanvasFilterFromEffects([{ id: 'blur', enabled: true, params: { radiusPx: 4 } }, { id: 'grayscale', enabled: false }]), 'blur(4px)');
+  assert.ok(EFFECT_PRESETS.filter(p => p.stage === 'glsl-finishing').length === 5);
+  assert.deepEqual([...FINISHING_PRESET_IDS], ['glass', 'liquid', 'bloom', 'grain', 'chromatic-aberration']);
+  assert.ok(TEXT_SPLIT_MODES.includes('chars') && CLONER_MODES.includes('radial'));
+  assert.match(buildCanvasFilterFromEffects([{ id: 'glass', enabled: true, params: { intensity: 1 } }]), /blur\(4px\)/);
 
   const doc = { project: { totalDurationFrames: 120 }, scenes: [makeScene()] };
   const idx = duplicateScene(doc, 0);

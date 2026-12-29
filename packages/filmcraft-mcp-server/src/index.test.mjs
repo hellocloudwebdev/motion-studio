@@ -10,7 +10,12 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildFilmcraftServer, createFilmcraftApproval } from './index.mjs';
-import { craftCommandCandidates } from '../../craft-mcp-client/src/index.mjs';
+import { craftCommandCandidates, generateApprovalKeyPair } from '../../craft-mcp-client/src/index.mjs';
+
+const TEST_APPROVAL_KEYS = generateApprovalKeyPair();
+function signTestApproval(opts) {
+  return createFilmcraftApproval({ ...opts, privateKey: TEST_APPROVAL_KEYS.privateKeyPem });
+}
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ENTRY = path.join(MODULE_DIR, 'index.mjs');
@@ -60,7 +65,10 @@ const MUTATING_TOOLS = [
   'filmcraft.download_tts_voices',
   'filmcraft.add_markers',
   'filmcraft.detect_scene_cuts',
-  'filmcraft.speed_clip'
+  'filmcraft.speed_clip',
+  'filmcraft.export_master',
+  'filmcraft.export_captions',
+  'filmcraft.export_frame'
 ];
 
 const READ_ONLY_TOOLS = [
@@ -74,8 +82,6 @@ const READ_ONLY_TOOLS = [
   'filmcraft.plan_editorial_assembly',
   'filmcraft.inspect_mixer',
   'filmcraft.list_tts_voices',
-  'filmcraft.export_captions',
-  'filmcraft.export_frame',
   'filmcraft.list_export_presets'
 ];
 
@@ -84,7 +90,7 @@ const READ_ONLY_TOOLS = [
 const FIXED_PAST_NOW = 1_700_000_000_000;
 
 async function withClient(run) {
-  const server = buildFilmcraftServer();
+  const server = buildFilmcraftServer({ approvalPublicKey: TEST_APPROVAL_KEYS.publicKeyPem });
   const client = new Client({ name: 'motion-studio-test', version: '0.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -147,25 +153,26 @@ test('registers exactly the twenty-eight filmcraft tools under one server name',
 });
 
 test('createFilmcraftApproval wraps the craft approval with app filmcraft and a stable digest', () => {
-  const approval = createFilmcraftApproval({ projectId: 'p1', runId: 'r1', toolName: 'filmcraft.run_command', args: { commandId: 'file.newBin' }, approvedBy: 'Producer', now: FIXED_PAST_NOW });
+  const approval = signTestApproval({ projectId: 'p1', runId: 'r1', toolName: 'filmcraft.run_command', args: { commandId: 'file.newBin' }, approvedBy: 'Producer', now: FIXED_PAST_NOW });
   assert.equal(approval.app, 'filmcraft');
   assert.equal(approval.projectId, 'p1');
   assert.equal(approval.runId, 'r1');
   assert.equal(approval.toolName, 'filmcraft.run_command');
   assert.match(approval.argumentsSha256, /^[a-f0-9]{64}$/);
+  assert.match(approval.signature, /^[a-f0-9]{128}$/);
   assert.equal(approval.approvedAt, new Date(FIXED_PAST_NOW).toISOString());
-  const again = createFilmcraftApproval({ projectId: 'p1', runId: 'r1', toolName: 'filmcraft.run_command', args: { commandId: 'file.newBin' }, approvedBy: 'Producer', now: FIXED_PAST_NOW, expiresInMs: 1000 });
+  const again = signTestApproval({ projectId: 'p1', runId: 'r1', toolName: 'filmcraft.run_command', args: { commandId: 'file.newBin' }, approvedBy: 'Producer', now: FIXED_PAST_NOW, expiresInMs: 1000 });
   assert.equal(again.argumentsSha256, approval.argumentsSha256, 'the digest is a pure function of the args');
   assert.notEqual(again.approvalId, approval.approvalId);
 });
 
-test('mutating tools refuse a missing approval with governance guidance', async () => {
+test('mutating tools refuse a missing or unsigned approval without self-issuance guidance', async () => {
   await withClient(async client => {
     const result = await callToolJson(client, 'filmcraft.run_command', { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'B' }, save: false });
     assert.equal(result.isError, true, 'no approval means no mutation');
     assert.match(result.text, /governanceGate/);
-    assert.match(result.text, /Producer approval is required/);
-    assert.match(result.text, /createCraftOperationApproval|createFilmcraftApproval/);
+    assert.match(result.text, /Human-signed approval is required/);
+    assert.doesNotMatch(result.text, /createCraftOperationApproval|createFilmcraftApproval/);
   });
 });
 
@@ -190,7 +197,7 @@ test('add_captions validates cue timing before any engine process', async () => 
   await withClient(async client => {
     const cues = [{ text: 'A', seconds: 0, durationSeconds: 2 }, { text: 'B', seconds: 1, durationSeconds: 1 }];
     const projectPath = path.join(os.tmpdir(), 'never-overlap.fcproj');
-    const approval = createFilmcraftApproval({
+    const approval = signTestApproval({
       projectId: 'p-cues', runId: 'r-cues', toolName: 'filmcraft.add_captions',
       args: { projectId: 'p-cues', runId: 'r-cues', projectPath, sequenceId: undefined, trackFormat: 'Subtitle', trackName: undefined, language: undefined, cues, style: undefined, timeoutMs: undefined },
       approvedBy: 'Producer'
@@ -201,7 +208,7 @@ test('add_captions validates cue timing before any engine process', async () => 
     assert.ok(!existsSync(projectPath), 'no project file was touched');
     // Equal-second cues are not automatically overlapping when the first ends in time.
     const tight = [{ text: 'A', seconds: 0, durationSeconds: 1 }, { text: 'B', seconds: 1, durationSeconds: 0.5 }];
-    const tightApproval = createFilmcraftApproval({
+    const tightApproval = signTestApproval({
       projectId: 'p-cues', runId: 'r-tight', toolName: 'filmcraft.add_captions',
       args: { projectId: 'p-cues', runId: 'r-tight', projectPath, sequenceId: undefined, trackFormat: 'Subtitle', trackName: undefined, language: undefined, cues: tight, style: undefined, timeoutMs: undefined },
       approvedBy: 'Producer'
@@ -215,7 +222,7 @@ test('add_captions validates cue timing before any engine process', async () => 
 
 test('mutating tools reject a stale approval created with a fixed past timestamp', async () => {
   await withClient(async client => {
-    const approval = createFilmcraftApproval({ projectId: 'p1', runId: 'r1', toolName: 'filmcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'B' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now: FIXED_PAST_NOW, expiresInMs: 600000 });
+    const approval = signTestApproval({ projectId: 'p1', runId: 'r1', toolName: 'filmcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'B' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now: FIXED_PAST_NOW, expiresInMs: 600000 });
     const result = await callToolJson(client, 'filmcraft.run_command', { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'B' }, save: false, approval });
     assert.equal(result.isError, true);
     assert.match(result.text, /expired or is not yet valid/);
@@ -225,17 +232,17 @@ test('mutating tools reject a stale approval created with a fixed past timestamp
 test('mutating tools reject approvals whose args digest does not match the call', async () => {
   await withClient(async client => {
     const now = Date.now();
-    const approval = createFilmcraftApproval({ projectId: 'p1', runId: 'r1', toolName: 'filmcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'Approved Bin' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
+    const approval = signTestApproval({ projectId: 'p1', runId: 'r1', toolName: 'filmcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'Approved Bin' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
     const mismatched = await callToolJson(client, 'filmcraft.run_command', { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'Different Bin' }, save: false, approval });
     assert.equal(mismatched.isError, true);
     assert.match(mismatched.text, /Tool arguments differ from the approved operation/);
     // A digest-matching approval scoped to another tool is still refused.
-    const wrongTool = createFilmcraftApproval({ projectId: 'p1', runId: 'r1', toolName: 'filmcraft.run_batch', args: { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'Approved Bin' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
+    const wrongTool = signTestApproval({ projectId: 'p1', runId: 'r1', toolName: 'filmcraft.run_batch', args: { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'Approved Bin' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
     const scoped = await callToolJson(client, 'filmcraft.run_command', { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'Approved Bin' }, save: false, approval: wrongTool });
     assert.equal(scoped.isError, true);
     assert.match(scoped.text, /Approval scope does not match/);
     // Wrong project/run scope fails too.
-    const wrongRun = createFilmcraftApproval({ projectId: 'p1', runId: 'OTHER', toolName: 'filmcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'Approved Bin' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
+    const wrongRun = signTestApproval({ projectId: 'p1', runId: 'OTHER', toolName: 'filmcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'Approved Bin' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
     const runScoped = await callToolJson(client, 'filmcraft.run_command', { projectId: 'p1', runId: 'r1', commandId: 'file.newBin', params: { name: 'Approved Bin' }, save: false, approval: wrongRun });
     assert.equal(runScoped.isError, true);
     assert.match(runScoped.text, /Approval scope does not match/);
@@ -405,7 +412,7 @@ test('live run_command mutates a real project through the approval gate', { skip
         { id: 'file.saveAs', params: { path: projectPath } }
       ];
       const now = Date.now();
-      const buildApproval = createFilmcraftApproval({ projectId: 'p-live', runId: 'r-build', toolName: 'filmcraft.run_batch', args: { projectId: 'p-live', runId: 'r-build', commands: buildCommands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
+      const buildApproval = signTestApproval({ projectId: 'p-live', runId: 'r-build', toolName: 'filmcraft.run_batch', args: { projectId: 'p-live', runId: 'r-build', commands: buildCommands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
       const built = await callToolJson(client, 'filmcraft.run_batch', { projectId: 'p-live', runId: 'r-build', commands: buildCommands, saveAs: projectPath, approval: buildApproval });
       assert.equal(built.isError, false, built.text);
       assert.equal(built.parsed.ok, true, built.text);
@@ -413,7 +420,7 @@ test('live run_command mutates a real project through the approval gate', { skip
 
       // Session 2: one approved command against the saved project, saved back.
       const now2 = Date.now();
-      const approval = createFilmcraftApproval({ projectId: 'p-live', runId: 'r-command', toolName: 'filmcraft.run_command', args: { projectId: 'p-live', runId: 'r-command', commandId: 'file.newBin', params: { name: 'Selects' }, projectPath, save: true, timeoutMs: undefined }, approvedBy: 'Producer', now: now2 });
+      const approval = signTestApproval({ projectId: 'p-live', runId: 'r-command', toolName: 'filmcraft.run_command', args: { projectId: 'p-live', runId: 'r-command', commandId: 'file.newBin', params: { name: 'Selects' }, projectPath, save: true, timeoutMs: undefined }, approvedBy: 'Producer', now: now2 });
       const result = await callToolJson(client, 'filmcraft.run_command', { projectId: 'p-live', runId: 'r-command', commandId: 'file.newBin', params: { name: 'Selects' }, projectPath, save: true, approval });
       assert.equal(result.isError, false, result.text);
       assert.equal(result.parsed.ok, true, result.text);
@@ -428,7 +435,7 @@ test('live run_command mutates a real project through the approval gate', { skip
 test('live run_batch refuses a tampered digest before touching the engine', { skip: CLI_AVAILABLE ? false : 'filmcraft-cli is required on the host.' }, async () => {
   await withClient(async client => {
     const commands = [{ id: 'file.newProject', params: { name: 'Should Never Run' } }];
-    const approval = createFilmcraftApproval({ projectId: 'p-live', runId: 'r-tamper', toolName: 'filmcraft.run_batch', args: { projectId: 'p-live', runId: 'r-tamper', commands: [{ id: 'file.newProject', params: { name: 'Different' } }], projectPath: undefined, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer' });
+    const approval = signTestApproval({ projectId: 'p-live', runId: 'r-tamper', toolName: 'filmcraft.run_batch', args: { projectId: 'p-live', runId: 'r-tamper', commands: [{ id: 'file.newProject', params: { name: 'Different' } }], projectPath: undefined, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer' });
     const result = await callToolJson(client, 'filmcraft.run_batch', { projectId: 'p-live', runId: 'r-tamper', commands, approval });
     assert.equal(result.isError, true);
     assert.match(result.text, /Tool arguments differ from the approved operation/);
@@ -452,7 +459,7 @@ test('live export_master exports a demo sequence and passes independent FFprobe 
         { id: 'file.saveAs', params: { path: projectPath } }
       ];
       const now = Date.now();
-      const buildApproval = createFilmcraftApproval({ projectId: 'p-export', runId: 'r-build', toolName: 'filmcraft.run_batch', args: { projectId: 'p-export', runId: 'r-build', commands: buildCommands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
+      const buildApproval = signTestApproval({ projectId: 'p-export', runId: 'r-build', toolName: 'filmcraft.run_batch', args: { projectId: 'p-export', runId: 'r-build', commands: buildCommands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
       const built = await callToolJson(client, 'filmcraft.run_batch', { projectId: 'p-export', runId: 'r-build', commands: buildCommands, saveAs: projectPath, approval: buildApproval });
       assert.equal(built.parsed.ok, true, built.text);
       const sequenceId = built.parsed.results.find(entry => entry.id === 'file.newSequence')?.result?.sequence;
@@ -466,11 +473,12 @@ test('live export_master exports a demo sequence and passes independent FFprobe 
         { id: 'file.saveAs', params: { path: projectPath } }
       ];
       const now2 = Date.now();
-      const placeApproval = createFilmcraftApproval({ projectId: 'p-export', runId: 'r-place', toolName: 'filmcraft.run_batch', args: { projectId: 'p-export', runId: 'r-place', commands: placeCommands, projectPath, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer', now: now2 });
+      const placeApproval = signTestApproval({ projectId: 'p-export', runId: 'r-place', toolName: 'filmcraft.run_batch', args: { projectId: 'p-export', runId: 'r-place', commands: placeCommands, projectPath, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer', now: now2 });
       const placed = await callToolJson(client, 'filmcraft.run_batch', { projectId: 'p-export', runId: 'r-place', commands: placeCommands, projectPath, approval: placeApproval });
       assert.equal(placed.parsed.ok, true, placed.text);
 
-      const exported = await callToolJson(client, 'filmcraft.export_master', { projectPath, outputPath, format: 'h264', start: 0, end: 2 });
+      const exArgs = { projectId: 'p-export', runId: 'r-exp1', projectPath, outputPath, format: 'h264', preset: undefined, quality: undefined, start: 0, end: 2, noAudio: false, timeoutMs: undefined };
+      const exported = await callToolJson(client, 'filmcraft.export_master', { ...exArgs, approval: signTestApproval({ projectId: exArgs.projectId, runId: exArgs.runId, toolName: 'filmcraft.export_master', args: exArgs, approvedBy: 'Producer' }) });
       assert.equal(exported.isError, false, exported.text);
       assert.equal(exported.parsed.verified, true, exported.text);
       assert.equal(exported.parsed.verification.passed, true);
@@ -480,7 +488,8 @@ test('live export_master exports a demo sequence and passes independent FFprobe 
       assert.equal(exported.parsed.artifact.sha256, createHash('sha256').update(await readFile(outputPath)).digest('hex'), 'the receipt sha256 matches the on-disk master');
       assert.deepEqual(exported.parsed.export.offlineMedia, [], 'demo footage is never offline');
       // A second export to the same path is refused (no silent overwrite).
-      const overwrite = await callToolJson(client, 'filmcraft.export_master', { projectPath, outputPath, format: 'h264', start: 0, end: 2 });
+      const exOwArgs = { ...exArgs, runId: 'r-exp2' };
+      const overwrite = await callToolJson(client, 'filmcraft.export_master', { ...exOwArgs, approval: signTestApproval({ projectId: exOwArgs.projectId, runId: exOwArgs.runId, toolName: 'filmcraft.export_master', args: exOwArgs, approvedBy: 'Producer' }) });
       assert.equal(overwrite.isError, true);
       assert.match(overwrite.text, /refusing to overwrite/);
     });
@@ -501,7 +510,7 @@ test('live export_master fails closed with the offline media list and never cert
         { id: 'file.saveAs', params: { path: projectPath } }
       ];
       const now = Date.now();
-      const buildApproval = createFilmcraftApproval({ projectId: 'p-off', runId: 'r-build', toolName: 'filmcraft.run_batch', args: { projectId: 'p-off', runId: 'r-build', commands: buildCommands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
+      const buildApproval = signTestApproval({ projectId: 'p-off', runId: 'r-build', toolName: 'filmcraft.run_batch', args: { projectId: 'p-off', runId: 'r-build', commands: buildCommands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
       const built = await callToolJson(client, 'filmcraft.run_batch', { projectId: 'p-off', runId: 'r-build', commands: buildCommands, saveAs: projectPath, approval: buildApproval });
       assert.equal(built.parsed.ok, true, built.text);
       const sequenceId = built.parsed.results.find(entry => entry.id === 'file.newSequence')?.result?.sequence;
@@ -513,11 +522,12 @@ test('live export_master fails closed with the offline media list and never cert
         { id: 'file.saveAs', params: { path: projectPath } }
       ];
       const now2 = Date.now();
-      const placeApproval = createFilmcraftApproval({ projectId: 'p-off', runId: 'r-place', toolName: 'filmcraft.run_batch', args: { projectId: 'p-off', runId: 'r-place', commands: placeCommands, projectPath, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer', now: now2 });
+      const placeApproval = signTestApproval({ projectId: 'p-off', runId: 'r-place', toolName: 'filmcraft.run_batch', args: { projectId: 'p-off', runId: 'r-place', commands: placeCommands, projectPath, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer', now: now2 });
       const placed = await callToolJson(client, 'filmcraft.run_batch', { projectId: 'p-off', runId: 'r-place', commands: placeCommands, projectPath, approval: placeApproval });
       assert.equal(placed.parsed.ok, true, placed.text);
 
-      const exported = await callToolJson(client, 'filmcraft.export_master', { projectPath, outputPath, format: 'h264', start: 0, end: 1 });
+      const offArgs = { projectId: 'p-off', runId: 'r-exp-off', projectPath, outputPath, format: 'h264', preset: undefined, quality: undefined, start: 0, end: 1, noAudio: false, timeoutMs: undefined };
+      const exported = await callToolJson(client, 'filmcraft.export_master', { ...offArgs, approval: signTestApproval({ projectId: offArgs.projectId, runId: offArgs.runId, toolName: 'filmcraft.export_master', args: offArgs, approvedBy: 'Producer' }) });
       assert.equal(exported.isError, true, 'offline media must fail closed');
       assert.equal(exported.parsed.refused, true);
       assert.ok(exported.parsed.offlineMedia.length >= 1, 'the offline list is reported');
@@ -538,7 +548,7 @@ test('live inspect_sequence reads tracks/clips with frame timing and never modif
         { id: 'file.saveAs', params: { path: projectPath } }
       ];
       const now = Date.now();
-      const buildApproval = createFilmcraftApproval({ projectId: 'p-inspect', runId: 'r-build', toolName: 'filmcraft.run_batch', args: { projectId: 'p-inspect', runId: 'r-build', commands: buildCommands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
+      const buildApproval = signTestApproval({ projectId: 'p-inspect', runId: 'r-build', toolName: 'filmcraft.run_batch', args: { projectId: 'p-inspect', runId: 'r-build', commands: buildCommands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
       const built = await callToolJson(client, 'filmcraft.run_batch', { projectId: 'p-inspect', runId: 'r-build', commands: buildCommands, saveAs: projectPath, approval: buildApproval });
       assert.equal(built.parsed.ok, true, built.text);
       const sequenceId = built.parsed.results.find(entry => entry.id === 'file.newSequence')?.result?.sequence;
@@ -549,7 +559,7 @@ test('live inspect_sequence reads tracks/clips with frame timing and never modif
         { id: 'file.saveAs', params: { path: projectPath } }
       ];
       const now2 = Date.now();
-      const placeApproval = createFilmcraftApproval({ projectId: 'p-inspect', runId: 'r-place', toolName: 'filmcraft.run_batch', args: { projectId: 'p-inspect', runId: 'r-place', commands: placeCommands, projectPath, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer', now: now2 });
+      const placeApproval = signTestApproval({ projectId: 'p-inspect', runId: 'r-place', toolName: 'filmcraft.run_batch', args: { projectId: 'p-inspect', runId: 'r-place', commands: placeCommands, projectPath, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer', now: now2 });
       await callToolJson(client, 'filmcraft.run_batch', { projectId: 'p-inspect', runId: 'r-place', commands: placeCommands, projectPath, approval: placeApproval });
 
       const inspected = await callToolJson(client, 'filmcraft.inspect_sequence', { projectPath, sequenceId });
@@ -577,7 +587,7 @@ async function buildDemoProject(client, root, name, sceneCount = 1) {
     { id: 'file.saveAs', params: { path: projectPath } }
   ];
   const now = Date.now();
-  const buildApproval = createFilmcraftApproval({ projectId: 'p-' + name, runId: 'r-build', toolName: 'filmcraft.run_batch', args: { projectId: 'p-' + name, runId: 'r-build', commands: buildCommands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
+  const buildApproval = signTestApproval({ projectId: 'p-' + name, runId: 'r-build', toolName: 'filmcraft.run_batch', args: { projectId: 'p-' + name, runId: 'r-build', commands: buildCommands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
   const built = await callToolJson(client, 'filmcraft.run_batch', { projectId: 'p-' + name, runId: 'r-build', commands: buildCommands, saveAs: projectPath, approval: buildApproval });
   assert.equal(built.parsed.ok, true, built.text);
   const sequenceId = built.parsed.results.find(entry => entry.id === 'file.newSequence')?.result?.sequence;
@@ -589,7 +599,7 @@ async function buildDemoProject(client, root, name, sceneCount = 1) {
     { id: 'file.saveAs', params: { path: projectPath } }
   ];
   const now2 = Date.now();
-  const placeApproval = createFilmcraftApproval({ projectId: 'p-' + name, runId: 'r-place', toolName: 'filmcraft.run_batch', args: { projectId: 'p-' + name, runId: 'r-place', commands: placeCommands, projectPath, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer', now: now2 });
+  const placeApproval = signTestApproval({ projectId: 'p-' + name, runId: 'r-place', toolName: 'filmcraft.run_batch', args: { projectId: 'p-' + name, runId: 'r-place', commands: placeCommands, projectPath, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer', now: now2 });
   const placed = await callToolJson(client, 'filmcraft.run_batch', { projectId: 'p-' + name, runId: 'r-place', commands: placeCommands, projectPath, approval: placeApproval });
   assert.equal(placed.parsed.ok, true, placed.text);
   return { projectPath, sequenceId, itemIds };
@@ -652,7 +662,7 @@ test('live apply_transition mutates through the gate with schema-resolved defaul
       // clipOrdinal=1, effect='cross_dissolve', frames=24), but the call omits
       // them — proving defaults land inside the digest identically.
       const opArgs = { projectId: 'p-Transition', runId: 'r-apply', projectPath, track: 'V1', clipOrdinal: 1, effect: 'cross_dissolve', frames: 12, timeoutMs: undefined };
-      const approval = createFilmcraftApproval({ projectId: 'p-Transition', runId: 'r-apply', toolName: 'filmcraft.apply_transition', args: opArgs, approvedBy: 'Producer' });
+      const approval = signTestApproval({ projectId: 'p-Transition', runId: 'r-apply', toolName: 'filmcraft.apply_transition', args: opArgs, approvedBy: 'Producer' });
       const applied = await callToolJson(client, 'filmcraft.apply_transition', { projectId: 'p-Transition', runId: 'r-apply', projectPath, frames: 12, approval });
       assert.equal(applied.isError, false, applied.text);
       assert.equal(applied.parsed.ok, true, applied.text);
@@ -675,7 +685,7 @@ test('live add_captions creates a track, adds timed cues and lists them back', {
         { text: 'Second cue', seconds: 1.2, durationSeconds: 0.8 }
       ];
       const opArgs = { projectId: 'p-Captions', runId: 'r-add', projectPath, sequenceId, trackFormat: 'Subtitle', trackName: 'Test Cues', language: 'en', cues, style: { size: 42, color: '#ffcc00' }, timeoutMs: undefined };
-      const approval = createFilmcraftApproval({ projectId: 'p-Captions', runId: 'r-add', toolName: 'filmcraft.add_captions', args: opArgs, approvedBy: 'Producer' });
+      const approval = signTestApproval({ projectId: 'p-Captions', runId: 'r-add', toolName: 'filmcraft.add_captions', args: opArgs, approvedBy: 'Producer' });
       const added = await callToolJson(client, 'filmcraft.add_captions', { projectId: 'p-Captions', runId: 'r-add', projectPath, sequenceId, trackName: 'Test Cues', language: 'en', cues, style: { size: 42, color: '#ffcc00' }, approval });
       assert.equal(added.isError, false, added.text);
       assert.equal(added.parsed.ok, true, added.text);
@@ -686,7 +696,7 @@ test('live add_captions creates a track, adds timed cues and lists them back', {
       assert.equal(added.parsed.cues[0].start, 0, 'cue times are reported in ticks');
       assert.equal(added.parsed.cues[1].start, Math.round(1.2 * 254016000000));
       // Round-trip: the saved project lists the track from a separate session.
-      const listApproval = createFilmcraftApproval({ projectId: 'p-Captions', runId: 'r-list', toolName: 'filmcraft.run_command', args: { projectId: 'p-Captions', runId: 'r-list', commandId: 'captions.list', params: {}, projectPath, save: false, timeoutMs: undefined }, approvedBy: 'Producer' });
+      const listApproval = signTestApproval({ projectId: 'p-Captions', runId: 'r-list', toolName: 'filmcraft.run_command', args: { projectId: 'p-Captions', runId: 'r-list', commandId: 'captions.list', params: {}, projectPath, save: false, timeoutMs: undefined }, approvedBy: 'Producer' });
       const listed = await callToolJson(client, 'filmcraft.run_command', { projectId: 'p-Captions', runId: 'r-list', commandId: 'captions.list', params: {}, projectPath, save: false, approval: listApproval });
       assert.equal(listed.isError, false, listed.text);
       const tracks = listed.parsed.results.find(entry => entry.id === 'captions.list')?.result?.tracks ?? [];
@@ -707,7 +717,7 @@ test('live import_captions and export_captions round-trip a verified srt/vtt art
     await withClient(async client => {
       const { projectPath } = await buildDemoProject(client, root, 'CapImport', 1);
       const opArgs = { projectId: 'p-CapImport', runId: 'r-import', projectPath, path: srtPath, name: 'Reimported', language: 'en', timeoutMs: undefined };
-      const approval = createFilmcraftApproval({ projectId: 'p-CapImport', runId: 'r-import', toolName: 'filmcraft.import_captions', args: opArgs, approvedBy: 'Producer' });
+      const approval = signTestApproval({ projectId: 'p-CapImport', runId: 'r-import', toolName: 'filmcraft.import_captions', args: opArgs, approvedBy: 'Producer' });
       const imported = await callToolJson(client, 'filmcraft.import_captions', { projectId: 'p-CapImport', runId: 'r-import', projectPath, path: srtPath, name: 'Reimported', language: 'en', approval });
       assert.equal(imported.isError, false, imported.text);
       assert.ok(Number.isInteger(imported.parsed.trackId), 'the imported track id is reported');
@@ -716,25 +726,29 @@ test('live import_captions and export_captions round-trip a verified srt/vtt art
 
       // Export back to srt and verify the artifact bytes + sha256 receipt.
       const outPath = path.join(root, 'roundtrip.srt');
-      const exported = await callToolJson(client, 'filmcraft.export_captions', { projectPath, outputPath: outPath, format: 'srt' });
+      const srtExArgs = { projectId: 'p-CapImport', runId: 'r-exp-srt', projectPath, outputPath: outPath, format: 'srt', track: undefined, timeoutMs: undefined };
+      const exported = await callToolJson(client, 'filmcraft.export_captions', { ...srtExArgs, approval: signTestApproval({ projectId: srtExArgs.projectId, runId: srtExArgs.runId, toolName: 'filmcraft.export_captions', args: srtExArgs, approvedBy: 'Producer' }) });
       assert.equal(exported.isError, false, exported.text);
       assert.ok(exported.parsed.artifact.byteSize > 0, 'the srt artifact is non-empty');
       const onDisk = await readFile(outPath, 'utf8');
       assert.match(onDisk, /Imported cue one/, 'the exported srt contains the imported cues');
       assert.equal(exported.parsed.artifact.sha256, createHash('sha256').update(await readFile(outPath)).digest('hex'));
-      const overwrite = await callToolJson(client, 'filmcraft.export_captions', { projectPath, outputPath: outPath, format: 'srt' });
+      const srtOwArgs = { ...srtExArgs, runId: 'r-exp-srt-ow' };
+      const overwrite = await callToolJson(client, 'filmcraft.export_captions', { ...srtOwArgs, approval: signTestApproval({ projectId: srtOwArgs.projectId, runId: srtOwArgs.runId, toolName: 'filmcraft.export_captions', args: srtOwArgs, approvedBy: 'Producer' }) });
       assert.equal(overwrite.isError, true);
       assert.match(overwrite.text, /refusing to overwrite/);
 
       // vtt export gets the WEBVTT header verified.
       const vttPath = path.join(root, 'roundtrip.vtt');
-      const vtt = await callToolJson(client, 'filmcraft.export_captions', { projectPath, outputPath: vttPath, format: 'vtt' });
+      const vttArgs = { projectId: 'p-CapImport', runId: 'r-exp-vtt', projectPath, outputPath: vttPath, format: 'vtt', track: undefined, timeoutMs: undefined };
+      const vtt = await callToolJson(client, 'filmcraft.export_captions', { ...vttArgs, approval: signTestApproval({ projectId: vttArgs.projectId, runId: vttArgs.runId, toolName: 'filmcraft.export_captions', args: vttArgs, approvedBy: 'Producer' }) });
       assert.equal(vtt.isError, false, vtt.text);
       assert.match(await readFile(vttPath, 'utf8'), /^WEBVTT/, 'the vtt artifact starts with its header');
       // Exporting a project without captions fails closed with the engine error.
       const emptyRoot = await mkdtemp(path.join(os.tmpdir(), 'motion-fcmcp-capempty-'));
       try {
-        const empty = await callToolJson(client, 'filmcraft.export_captions', { projectPath: path.join(emptyRoot, 'nope.fcproj'), outputPath: path.join(emptyRoot, 'nope.srt') });
+        const emptyArgs = { projectId: 'p-CapImport', runId: 'r-exp-empty', projectPath: path.join(emptyRoot, 'nope.fcproj'), outputPath: path.join(emptyRoot, 'nope.srt'), format: 'srt', track: undefined, timeoutMs: undefined };
+        const empty = await callToolJson(client, 'filmcraft.export_captions', { ...emptyArgs, approval: signTestApproval({ projectId: emptyArgs.projectId, runId: emptyArgs.runId, toolName: 'filmcraft.export_captions', args: emptyArgs, approvedBy: 'Producer' }) });
         assert.equal(empty.isError, true);
         assert.match(empty.text, /does not exist/);
       } finally { await rm(emptyRoot, { recursive: true, force: true }); }
@@ -748,7 +762,7 @@ test('live set_clip_audio_gain sets gain by ordinal and the saved project report
     await withClient(async client => {
       const { projectPath } = await buildDemoProject(client, root, 'Gain', 1);
       const opArgs = { projectId: 'p-Gain', runId: 'r-gain', projectPath, clipOrdinal: 1, clipId: undefined, mode: 'set', db: -6, timeoutMs: undefined };
-      const approval = createFilmcraftApproval({ projectId: 'p-Gain', runId: 'r-gain', toolName: 'filmcraft.set_clip_audio_gain', args: opArgs, approvedBy: 'Producer' });
+      const approval = signTestApproval({ projectId: 'p-Gain', runId: 'r-gain', toolName: 'filmcraft.set_clip_audio_gain', args: opArgs, approvedBy: 'Producer' });
       const gained = await callToolJson(client, 'filmcraft.set_clip_audio_gain', { projectId: 'p-Gain', runId: 'r-gain', projectPath, clipOrdinal: 1, db: -6, approval });
       assert.equal(gained.isError, false, gained.text);
       assert.ok(Number.isInteger(gained.parsed.clipId) && gained.parsed.clipId >= 1);
@@ -761,7 +775,7 @@ test('live set_clip_audio_gain sets gain by ordinal and the saved project report
       assert.ok(item, 'the addressed audio clip exists in the saved sequence');
       assert.equal(item.gainDb, -6, 'the gain survives save/reopen');
       // An ordinal beyond the clip count fails with the known count.
-      const badApproval = createFilmcraftApproval({ projectId: 'p-Gain', runId: 'r-bad', toolName: 'filmcraft.set_clip_audio_gain', args: { projectId: 'p-Gain', runId: 'r-bad', projectPath, clipOrdinal: 5, clipId: undefined, mode: 'set', db: -6, timeoutMs: undefined }, approvedBy: 'Producer' });
+      const badApproval = signTestApproval({ projectId: 'p-Gain', runId: 'r-bad', toolName: 'filmcraft.set_clip_audio_gain', args: { projectId: 'p-Gain', runId: 'r-bad', projectPath, clipOrdinal: 5, clipId: undefined, mode: 'set', db: -6, timeoutMs: undefined }, approvedBy: 'Producer' });
       const bad = await callToolJson(client, 'filmcraft.set_clip_audio_gain', { projectId: 'p-Gain', runId: 'r-bad', projectPath, clipOrdinal: 5, db: -6, approval: badApproval });
       assert.equal(bad.isError, true);
       assert.match(bad.text, /ordinal 5 does not exist/);
@@ -776,7 +790,7 @@ test('live auto_match_loudness returns a measured per-clip receipt', { skip: CLI
     await withClient(async client => {
       const { projectPath } = await buildDemoProject(client, root, 'Loudness', 1);
       const opArgs = { projectId: 'p-Loudness', runId: 'r-match', projectPath, clipOrdinal: 1, targetLufs: -16, timeoutMs: undefined };
-      const approval = createFilmcraftApproval({ projectId: 'p-Loudness', runId: 'r-match', toolName: 'filmcraft.auto_match_loudness', args: opArgs, approvedBy: 'Producer' });
+      const approval = signTestApproval({ projectId: 'p-Loudness', runId: 'r-match', toolName: 'filmcraft.auto_match_loudness', args: opArgs, approvedBy: 'Producer' });
       const matched = await callToolJson(client, 'filmcraft.auto_match_loudness', { projectId: 'p-Loudness', runId: 'r-match', projectPath, clipOrdinal: 1, approval });
       assert.equal(matched.isError, false, matched.text);
       assert.equal(matched.parsed.ok, true, matched.text);
@@ -797,12 +811,14 @@ test('live export_frame writes a verified png with sha256 and refuses overwrite'
     await withClient(async client => {
       const { projectPath } = await buildDemoProject(client, root, 'Frame', 1);
       const framePath = path.join(root, 'frame.png');
-      const exported = await callToolJson(client, 'filmcraft.export_frame', { projectPath, outputPath: framePath, format: 'png', seconds: 0.5 });
+      const fArgs = { projectId: 'p-Frame', runId: 'r-ef1', projectPath, outputPath: framePath, format: 'png', seconds: 0.5, timeoutMs: undefined };
+      const exported = await callToolJson(client, 'filmcraft.export_frame', { ...fArgs, approval: signTestApproval({ projectId: fArgs.projectId, runId: fArgs.runId, toolName: 'filmcraft.export_frame', args: fArgs, approvedBy: 'Producer' }) });
       assert.equal(exported.isError, false, exported.text);
       assert.ok(exported.parsed.artifact.byteSize > 0, 'the frame is non-empty');
       assert.equal(exported.parsed.artifact.sha256, createHash('sha256').update(await readFile(framePath)).digest('hex'), 'the sha256 matches the on-disk frame');
       assert.equal(exported.parsed.frame.width, 320, 'the frame receipt echoes the engine result');
-      const overwrite = await callToolJson(client, 'filmcraft.export_frame', { projectPath, outputPath: framePath, format: 'png', seconds: 0.5 });
+      const fOwArgs = { ...fArgs, runId: 'r-ef2' };
+      const overwrite = await callToolJson(client, 'filmcraft.export_frame', { ...fOwArgs, approval: signTestApproval({ projectId: fOwArgs.projectId, runId: fOwArgs.runId, toolName: 'filmcraft.export_frame', args: fOwArgs, approvedBy: 'Producer' }) });
       assert.equal(overwrite.isError, true);
       assert.match(overwrite.text, /refusing to overwrite/);
     });
@@ -819,7 +835,7 @@ test('live add_markers adds comments and chapters and inspect reports the count'
         { seconds: 1.5, name: 'Chapter One', chapter: true }
       ];
       const opArgs = { projectId: 'p-Markers', runId: 'r-add', projectPath, sequenceId, markers, timeoutMs: undefined };
-      const approval = createFilmcraftApproval({ projectId: 'p-Markers', runId: 'r-add', toolName: 'filmcraft.add_markers', args: opArgs, approvedBy: 'Producer' });
+      const approval = signTestApproval({ projectId: 'p-Markers', runId: 'r-add', toolName: 'filmcraft.add_markers', args: opArgs, approvedBy: 'Producer' });
       const added = await callToolJson(client, 'filmcraft.add_markers', { projectId: 'p-Markers', runId: 'r-add', projectPath, sequenceId, markers, approval });
       assert.equal(added.isError, false, added.text);
       assert.equal(added.parsed.markerCount, 2, added.text);
@@ -849,7 +865,7 @@ test('live tts voices list and create_tts_narration fails closed without the voi
       // create_tts_narration must refuse BEFORE opening the project or mutating it.
       const projectPath = path.join(os.tmpdir(), 'motion-fcmcp-tts-' + Math.random().toString(36).slice(2) + '.fcproj');
       const opArgs = { projectId: 'p-Tts', runId: 'r-tts', projectPath, text: 'Narration line', voice: undefined, pitch: undefined, pace: undefined, track: 'A1', atSeconds: undefined, timeoutMs: undefined };
-      const approval = createFilmcraftApproval({ projectId: 'p-Tts', runId: 'r-tts', toolName: 'filmcraft.create_tts_narration', args: opArgs, approvedBy: 'Producer' });
+      const approval = signTestApproval({ projectId: 'p-Tts', runId: 'r-tts', toolName: 'filmcraft.create_tts_narration', args: opArgs, approvedBy: 'Producer' });
       const refused = await callToolJson(client, 'filmcraft.create_tts_narration', { projectId: 'p-Tts', runId: 'r-tts', projectPath, text: 'Narration line', approval });
       assert.equal(refused.isError, true, 'narration is refused without the voice package');
       assert.equal(refused.parsed.refused, true);
@@ -866,7 +882,7 @@ test('live speed_clip changes speed with persisted verification and detect_scene
     await withClient(async client => {
       const { projectPath } = await buildDemoProject(client, root, 'Speed', 1);
       const opArgs = { projectId: 'p-Speed', runId: 'r-speed', projectPath, clipOrdinal: 1, speedPercent: 150, reverse: false, maintainPitch: undefined, interpolation: undefined, timeoutMs: undefined };
-      const approval = createFilmcraftApproval({ projectId: 'p-Speed', runId: 'r-speed', toolName: 'filmcraft.speed_clip', args: opArgs, approvedBy: 'Producer' });
+      const approval = signTestApproval({ projectId: 'p-Speed', runId: 'r-speed', toolName: 'filmcraft.speed_clip', args: opArgs, approvedBy: 'Producer' });
       const sped = await callToolJson(client, 'filmcraft.speed_clip', { projectId: 'p-Speed', runId: 'r-speed', projectPath, clipOrdinal: 1, speedPercent: 150, approval });
       assert.equal(sped.isError, false, sped.text);
       assert.equal(sped.parsed.verified, true, 'the persisted speed was verified: ' + sped.text);
@@ -875,7 +891,7 @@ test('live speed_clip changes speed with persisted verification and detect_scene
       // Scene edit detection on the same clip: the demo footage has no cuts,
       // but the receipt must report the analyzed clip and frame count.
       const detectOpArgs = { projectId: 'p-Speed', runId: 'r-detect', projectPath, clipOrdinal: 1, sensitivity: 50, minShotFrames: 6, generateMarkers: false, timeoutMs: undefined };
-      const detectApproval = createFilmcraftApproval({ projectId: 'p-Speed', runId: 'r-detect', toolName: 'filmcraft.detect_scene_cuts', args: detectOpArgs, approvedBy: 'Producer' });
+      const detectApproval = signTestApproval({ projectId: 'p-Speed', runId: 'r-detect', toolName: 'filmcraft.detect_scene_cuts', args: detectOpArgs, approvedBy: 'Producer' });
       const detected = await callToolJson(client, 'filmcraft.detect_scene_cuts', { projectId: 'p-Speed', runId: 'r-detect', projectPath, clipOrdinal: 1, approval: detectApproval });
       assert.equal(detected.isError, false, detected.text);
       assert.equal(detected.parsed.clipId, sped.parsed.clipId, 'the clip id is stable across sessions');

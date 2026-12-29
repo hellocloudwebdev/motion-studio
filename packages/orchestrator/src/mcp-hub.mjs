@@ -7,6 +7,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { validateProviderUrl } from './provider-config.mjs';
 import { createSecretStore } from './secret-store.mjs';
+import { authorizeMcpToolCall } from '../../craft-mcp-client/src/index.mjs';
 
 // Unified MCP Hub for Motion Studio.
 // Stores non-secret external MCP server definitions in mcp-servers.json
@@ -211,12 +212,16 @@ export async function deleteMcpServer(id, { configDir = DEFAULT_CONFIG_DIR(), re
   return { ok: true, id: safeId, deleted: true };
 }
 
-async function withMcpClient(server, { configDir, env = process.env, secretStore, timeoutMs = 15_000, projectsRoot }, fn) {
+async function withMcpClient(server, { configDir, env = process.env, secretStore, timeoutMs = 15_000, projectsRoot, approvalPublicKey }, fn) {
   const store = secretStore || createSecretStore({ vaultDir: configDir, env });
   let transport;
   if (server.transport === 'stdio') {
     const childEnv = { ...env };
     if (projectsRoot) childEnv.MOTION_STUDIO_PROJECTS_DIR = projectsRoot;
+    // Forward only the public verification key to child MCP servers, never any private signing key.
+    if (typeof approvalPublicKey === 'string' && approvalPublicKey.trim()) {
+      childEnv.MOTION_STUDIO_APPROVAL_PUBLIC_KEY = approvalPublicKey;
+    }
     transport = new StdioClientTransport({
       command: server.command,
       args: Array.isArray(server.args) ? server.args : [],
@@ -263,15 +268,52 @@ export async function probeMcpServer(id, opts = {}) {
   return result;
 }
 
+const DEFAULT_HUB_CONSUMED_APPROVALS = new Set();
+
 export async function callMcpServerTool(id, toolName, args = {}, opts = {}) {
   const safeId = assertValidMcpId(id);
   if (typeof toolName !== 'string' || !toolName.trim()) throw new Error('toolName is required.');
+  const cleanToolName = toolName.trim();
+  const cleanArgs = args && typeof args === 'object' ? args : {};
   const { servers } = await listMcpServers(opts);
   const server = servers.find(s => s.id === safeId);
   if (!server) throw new Error('Unknown MCP server: ' + safeId);
   if (!server.enabled) throw new Error('MCP server "' + safeId + '" is disabled. Enable it in Settings -> Skills & MCP.');
+
+  // Route every call (including raw effectcraft/filmcraft and custom servers)
+  // through the shared deny-by-default Ed25519 approval policy engine.
+  const decision = authorizeMcpToolCall({
+    serverId: safeId,
+    toolName: cleanToolName,
+    args: cleanArgs,
+    approval: opts.approval ?? null,
+    projectId: opts.projectId ?? null,
+    runId: opts.runId ?? null,
+    publicKey: opts.approvalPublicKey ?? null,
+    env: opts.env || process.env,
+    now: opts.now,
+    consumedApprovals: opts.consumedApprovals ?? DEFAULT_HUB_CONSUMED_APPROVALS,
+    consume: true
+  });
+  if (!decision.allowed) {
+    return {
+      isError: true,
+      governanceGate: 'mcp-hub',
+      serverId: safeId,
+      toolName: cleanToolName,
+      risk: decision.risk,
+      reason: decision.reason,
+      guidance: decision.guidance || null
+    };
+  }
+  // Forward the human-signed approval inside arguments when calling a Studio
+  // server mutation tool so downstream servers verify the same signature.
+  const shouldForward = opts.approval && (opts.forwardApproval === true || server.builtin === true || /^(effectcraft|filmcraft)\./.test(cleanToolName));
+  const forwardedArgs = shouldForward
+    ? { ...cleanArgs, approval: opts.approval }
+    : cleanArgs;
   return withMcpClient(server, opts, async client => {
-    return client.callTool({ name: toolName.trim(), arguments: args && typeof args === 'object' ? args : {} });
+    return client.callTool({ name: cleanToolName, arguments: forwardedArgs });
   });
 }
 

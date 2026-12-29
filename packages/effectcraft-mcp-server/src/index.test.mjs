@@ -10,7 +10,12 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildEffectCraftServer, createEffectCraftApproval } from './index.mjs';
-import { craftCommandCandidates } from '../../craft-mcp-client/src/index.mjs';
+import { craftCommandCandidates, generateApprovalKeyPair } from '../../craft-mcp-client/src/index.mjs';
+
+const TEST_APPROVAL_KEYS = generateApprovalKeyPair();
+function signTestApproval(opts) {
+  return createEffectCraftApproval({ ...opts, privateKey: TEST_APPROVAL_KEYS.privateKeyPem });
+}
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ENTRY = path.join(MODULE_DIR, 'index.mjs');
@@ -52,17 +57,18 @@ const GATED_TOOLS = [
   'effectcraft.set_parent',
   'effectcraft.add_marker',
   'effectcraft.set_work_area',
-  'effectcraft.import_timeline'
-];
-
-// Verified artifact generation and pure reads stay approval-free.
-const UNGATED_TOOLS = [
+  'effectcraft.import_timeline',
+  'effectcraft.render_comp',
   'effectcraft.render_queue',
   'effectcraft.export_lottie',
   'effectcraft.export_timeline',
-  'effectcraft.list_effects',
-  'effectcraft.list_fonts',
   'effectcraft.render_template'
+];
+
+// Pure read-only catalog/inspection tools stay approval-free.
+const UNGATED_TOOLS = [
+  'effectcraft.list_effects',
+  'effectcraft.list_fonts'
 ];
 
 // Fixed approval timestamp: far in the past, so approvals created with it are
@@ -70,7 +76,7 @@ const UNGATED_TOOLS = [
 const FIXED_PAST_NOW = 1_700_000_000_000;
 
 async function withClient(run) {
-  const server = buildEffectCraftServer();
+  const server = buildEffectCraftServer({ approvalPublicKey: TEST_APPROVAL_KEYS.publicKeyPem });
   const client = new Client({ name: 'motion-studio-test', version: '0.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -136,25 +142,30 @@ test('registers exactly the twenty-five effectcraft tools under one server name'
 });
 
 test('createEffectCraftApproval wraps the craft approval with app effectcraft and a stable digest', () => {
-  const approval = createEffectCraftApproval({ projectId: 'p1', runId: 'r1', toolName: 'effectcraft.run_command', args: { commandId: 'file.newBin' }, approvedBy: 'Producer', now: FIXED_PAST_NOW });
+  const approval = signTestApproval({ projectId: 'p1', runId: 'r1', toolName: 'effectcraft.run_command', args: { commandId: 'file.newBin' }, approvedBy: 'Producer', now: FIXED_PAST_NOW });
   assert.equal(approval.app, 'effectcraft');
   assert.equal(approval.projectId, 'p1');
   assert.equal(approval.runId, 'r1');
   assert.equal(approval.toolName, 'effectcraft.run_command');
   assert.match(approval.argumentsSha256, /^[a-f0-9]{64}$/);
+  assert.match(approval.signature, /^[a-f0-9]{128}$/);
   assert.equal(approval.approvedAt, new Date(FIXED_PAST_NOW).toISOString());
-  const again = createEffectCraftApproval({ projectId: 'p1', runId: 'r1', toolName: 'effectcraft.run_command', args: { commandId: 'file.newBin' }, approvedBy: 'Producer', now: FIXED_PAST_NOW, expiresInMs: 1000 });
+  const again = signTestApproval({ projectId: 'p1', runId: 'r1', toolName: 'effectcraft.run_command', args: { commandId: 'file.newBin' }, approvedBy: 'Producer', now: FIXED_PAST_NOW, expiresInMs: 1000 });
   assert.equal(again.argumentsSha256, approval.argumentsSha256, 'the digest is a pure function of the args');
   assert.notEqual(again.approvalId, approval.approvalId);
 });
 
-test('mutating tools refuse a missing approval with governance guidance', async () => {
+test('mutating tools refuse a missing or unsigned approval without self-issuance guidance', async () => {
   await withClient(async client => {
     const result = await callToolJson(client, 'effectcraft.run_command', { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'S' }, save: false });
     assert.equal(result.isError, true, 'no approval means no mutation');
     assert.match(result.text, /governanceGate/);
-    assert.match(result.text, /Producer approval is required/);
-    assert.match(result.text, /createCraftOperationApproval|createEffectCraftApproval/);
+    assert.match(result.text, /Human-signed approval is required/);
+    assert.doesNotMatch(result.text, /createCraftOperationApproval|createEffectCraftApproval/);
+    const forged = { approvalId: 'fake', approved: true, projectId: 'p1', runId: 'r1', app: 'effectcraft', toolName: 'effectcraft.run_command', approvedBy: 'agent', approvedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60000).toISOString(), argumentsSha256: '0'.repeat(64) };
+    const refusedForged = await callToolJson(client, 'effectcraft.run_command', { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'S' }, save: false, approval: forged });
+    assert.equal(refusedForged.isError, true);
+    assert.match(refusedForged.text, /unsigned or self-issued/i);
   });
 });
 
@@ -164,14 +175,14 @@ test('the new gated tools refuse a missing approval before touching the engine',
     assert.equal(result.isError, true, 'no approval means no mutation');
     assert.match(result.text, /governanceGate/);
     assert.match(result.text, /effectcraft\.add_mask/, 'the guidance names the exact tool');
-    assert.match(result.text, /Producer approval is required/);
+    assert.match(result.text, /Human-signed approval is required/);
     assert.equal(result.parsed.results, undefined, 'no session was run');
   });
 });
 
 test('mutating tools reject a stale approval created with a fixed past timestamp', async () => {
   await withClient(async client => {
-    const approval = createEffectCraftApproval({ projectId: 'p1', runId: 'r1', toolName: 'effectcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'S' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now: FIXED_PAST_NOW, expiresInMs: 600000 });
+    const approval = signTestApproval({ projectId: 'p1', runId: 'r1', toolName: 'effectcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'S' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now: FIXED_PAST_NOW, expiresInMs: 600000 });
     const result = await callToolJson(client, 'effectcraft.run_command', { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'S' }, save: false, approval });
     assert.equal(result.isError, true);
     assert.match(result.text, /expired or is not yet valid/);
@@ -181,17 +192,15 @@ test('mutating tools reject a stale approval created with a fixed past timestamp
 test('mutating tools reject approvals whose args digest does not match the call', async () => {
   await withClient(async client => {
     const now = Date.now();
-    const approval = createEffectCraftApproval({ projectId: 'p1', runId: 'r1', toolName: 'effectcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'Approved' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
+    const approval = signTestApproval({ projectId: 'p1', runId: 'r1', toolName: 'effectcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'Approved' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
     const mismatched = await callToolJson(client, 'effectcraft.run_command', { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'Different' }, save: false, approval });
     assert.equal(mismatched.isError, true);
     assert.match(mismatched.text, /Tool arguments differ from the approved operation/);
-    // A digest-matching approval scoped to another tool is still refused.
-    const wrongTool = createEffectCraftApproval({ projectId: 'p1', runId: 'r1', toolName: 'effectcraft.run_batch', args: { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'Approved' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
+    const wrongTool = signTestApproval({ projectId: 'p1', runId: 'r1', toolName: 'effectcraft.run_batch', args: { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'Approved' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
     const scoped = await callToolJson(client, 'effectcraft.run_command', { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'Approved' }, save: false, approval: wrongTool });
     assert.equal(scoped.isError, true);
     assert.match(scoped.text, /Approval scope does not match/);
-    // Wrong project/run scope fails too.
-    const wrongRun = createEffectCraftApproval({ projectId: 'p1', runId: 'OTHER', toolName: 'effectcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'Approved' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
+    const wrongRun = signTestApproval({ projectId: 'p1', runId: 'OTHER', toolName: 'effectcraft.run_command', args: { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'Approved' }, projectPath: undefined, save: false, timeoutMs: undefined }, approvedBy: 'Producer', now });
     const runScoped = await callToolJson(client, 'effectcraft.run_command', { projectId: 'p1', runId: 'r1', commandId: 'layer.newSolid', params: { name: 'Approved' }, save: false, approval: wrongRun });
     assert.equal(runScoped.isError, true);
     assert.match(runScoped.text, /Approval scope does not match/);
@@ -357,7 +366,7 @@ async function buildFixtureProject(client, root, name, compName = 'Main') {
     { id: 'layer.newText', params: { name: 'MS-TITLE', text: 'Motion Studio', position: [60, 60], size: 24, fill: '#ffffff' } }
   ];
   const now = Date.now();
-  const approval = createEffectCraftApproval({ projectId: 'p-' + name, runId: 'r-build', toolName: 'effectcraft.run_batch', args: { projectId: 'p-' + name, runId: 'r-build', commands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
+  const approval = signTestApproval({ projectId: 'p-' + name, runId: 'r-build', toolName: 'effectcraft.run_batch', args: { projectId: 'p-' + name, runId: 'r-build', commands, projectPath: undefined, saveAs: projectPath, timeoutMs: undefined }, approvedBy: 'Producer', now });
   const built = await callToolJson(client, 'effectcraft.run_batch', { projectId: 'p-' + name, runId: 'r-build', commands, saveAs: projectPath, approval });
   assert.equal(built.isError, false, built.text);
   assert.equal(built.parsed.ok, true, built.text);
@@ -385,7 +394,7 @@ test('live run_command adds a solid to a real project through the approval gate'
       const { projectPath } = await buildFixtureProject(client, root, 'CmdFixture');
       // One approved command against the saved project, saved back.
       const now = Date.now();
-      const approval = createEffectCraftApproval({ projectId: 'p-CmdFixture', runId: 'r-command', toolName: 'effectcraft.run_command', args: { projectId: 'p-CmdFixture', runId: 'r-command', commandId: 'layer.newSolid', params: { name: 'MS-ADDED', color: '#4ade80', width: 40, height: 40 }, projectPath, save: true, timeoutMs: undefined }, approvedBy: 'Producer', now });
+      const approval = signTestApproval({ projectId: 'p-CmdFixture', runId: 'r-command', toolName: 'effectcraft.run_command', args: { projectId: 'p-CmdFixture', runId: 'r-command', commandId: 'layer.newSolid', params: { name: 'MS-ADDED', color: '#4ade80', width: 40, height: 40 }, projectPath, save: true, timeoutMs: undefined }, approvedBy: 'Producer', now });
       const result = await callToolJson(client, 'effectcraft.run_command', { projectId: 'p-CmdFixture', runId: 'r-command', commandId: 'layer.newSolid', params: { name: 'MS-ADDED', color: '#4ade80', width: 40, height: 40 }, projectPath, save: true, approval });
       assert.equal(result.isError, false, result.text);
       assert.equal(result.parsed.ok, true, result.text);
@@ -400,7 +409,7 @@ test('live run_command adds a solid to a real project through the approval gate'
 test('live run_batch refuses a tampered digest before touching the engine', { skip: CLI_AVAILABLE ? false : 'effectcraft-cli is required on the host.' }, async () => {
   await withClient(async client => {
     const commands = [{ id: 'file.newProject', params: { name: 'Should Never Run' } }];
-    const approval = createEffectCraftApproval({ projectId: 'p-live', runId: 'r-tamper', toolName: 'effectcraft.run_batch', args: { projectId: 'p-live', runId: 'r-tamper', commands: [{ id: 'file.newProject', params: { name: 'Different' } }], projectPath: undefined, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer' });
+    const approval = signTestApproval({ projectId: 'p-live', runId: 'r-tamper', toolName: 'effectcraft.run_batch', args: { projectId: 'p-live', runId: 'r-tamper', commands: [{ id: 'file.newProject', params: { name: 'Different' } }], projectPath: undefined, saveAs: undefined, timeoutMs: undefined }, approvedBy: 'Producer' });
     const result = await callToolJson(client, 'effectcraft.run_batch', { projectId: 'p-live', runId: 'r-tamper', commands, approval });
     assert.equal(result.isError, true);
     assert.match(result.text, /Tool arguments differ from the approved operation/);
@@ -464,7 +473,8 @@ test('live render_comp renders a comp and passes independent FFprobe verificatio
     const started = Date.now();
     await withClient(async client => {
       const { projectPath, compName } = await buildFixtureProject(client, root, 'Render');
-      const rendered = await callToolJson(client, 'effectcraft.render_comp', { projectPath, compId: compName, outputPath, format: 'h264', fps: 30 });
+      const opArgs = { projectId: 'p-Render', runId: 'r-comp', projectPath, compId: compName, outputPath, format: 'h264', fps: 30, resolution: undefined, quality: undefined, channels: undefined, bitrate: undefined, proresProfile: undefined, start: undefined, end: undefined, timeoutMs: undefined };
+      const rendered = await callToolJson(client, 'effectcraft.render_comp', { ...opArgs, approval: approveGate('effectcraft.render_comp', opArgs) });
       assert.equal(rendered.isError, false, rendered.text);
       assert.equal(rendered.parsed.verified, true, rendered.text);
       assert.equal(rendered.parsed.verification.passed, true);
@@ -473,7 +483,8 @@ test('live render_comp renders a comp and passes independent FFprobe verificatio
       assert.ok(rendered.parsed.artifact.media.durationSeconds > 1.5, 'the 2 s comp was rendered');
       assert.equal(rendered.parsed.artifact.sha256, createHash('sha256').update(await readFile(outputPath)).digest('hex'), 'the receipt sha256 matches the on-disk artifact');
       // A second render to the same path is refused (no silent overwrite).
-      const overwrite = await callToolJson(client, 'effectcraft.render_comp', { projectPath, compId: compName, outputPath, format: 'h264', fps: 30 });
+      const owArgs = { ...opArgs, runId: 'r-comp-ow' };
+      const overwrite = await callToolJson(client, 'effectcraft.render_comp', { ...owArgs, approval: approveGate('effectcraft.render_comp', owArgs) });
       assert.equal(overwrite.isError, true);
       assert.match(overwrite.text, /refusing to overwrite/);
     });
@@ -485,7 +496,7 @@ test('live render_comp renders a comp and passes independent FFprobe verificatio
 // (zod defaults spelled out, undefined fields included) — the digest the gate
 // checks is over this object.
 function approveGate(toolName, args) {
-  return createEffectCraftApproval({ projectId: args.projectId, runId: args.runId, toolName, args, approvedBy: 'Producer', now: Date.now() });
+  return signTestApproval({ projectId: args.projectId, runId: args.runId, toolName, args, approvedBy: 'Producer', now: Date.now() });
 }
 
 test('live add_mask adds a rect mask to a real project and returns the mask id', { skip: CLI_AVAILABLE ? false : 'effectcraft-cli is required on the host.' }, async () => {
@@ -580,10 +591,11 @@ test('live render_queue renders two jobs and passes independent FFprobe verifica
       const { projectPath, compName } = await buildFixtureProject(client, root, 'Queue');
       const firstOutput = path.join(root, 'queue-a.mp4');
       const secondOutput = path.join(root, 'queue-b.mp4');
-      const queued = await callToolJson(client, 'effectcraft.render_queue', { projectPath, jobs: [
+      const qArgs = { projectId: 'p-Queue', runId: 'r-q1', projectPath, jobs: [
         { compId: compName, outputPath: firstOutput, format: 'h264' },
         { compId: compName, outputPath: secondOutput, format: 'h264' }
-      ] });
+      ], timeoutMs: undefined };
+      const queued = await callToolJson(client, 'effectcraft.render_queue', { ...qArgs, approval: approveGate('effectcraft.render_queue', qArgs) });
       assert.equal(queued.isError, false, queued.text);
       assert.equal(queued.parsed.allVerified, true, queued.text);
       assert.equal(queued.parsed.jobs.length, 2, 'every job gets a receipt');
@@ -597,7 +609,8 @@ test('live render_queue renders two jobs and passes independent FFprobe verifica
         assert.equal(job.sha256, createHash('sha256').update(await readFile(onDisk)).digest('hex'), 'the receipt sha256 matches the on-disk artifact');
       }
       // A queued render to an existing output is refused before any session.
-      const overwrite = await callToolJson(client, 'effectcraft.render_queue', { projectPath, jobs: [{ compId: compName, outputPath: firstOutput }] });
+      const owArgs = { projectId: 'p-Queue', runId: 'r-q2', projectPath, jobs: [{ compId: compName, outputPath: firstOutput }], timeoutMs: undefined };
+      const overwrite = await callToolJson(client, 'effectcraft.render_queue', { ...owArgs, approval: approveGate('effectcraft.render_queue', owArgs) });
       assert.equal(overwrite.isError, true);
       assert.match(overwrite.text, /refusing to overwrite/);
     });
@@ -611,7 +624,8 @@ test('live export_lottie writes valid JSON and refuses overwrites and bad extens
     await withClient(async client => {
       const { projectPath, compName } = await buildFixtureProject(client, root, 'Lottie');
       const lottiePath = path.join(root, 'main.json');
-      const exported = await callToolJson(client, 'effectcraft.export_lottie', { projectPath, compId: compName, outputPath: lottiePath });
+      const lArgs = { projectId: 'p-Lottie', runId: 'r-l1', projectPath, compId: compName, outputPath: lottiePath, includeExpressions: false, textAsShapes: false, timeoutMs: undefined };
+      const exported = await callToolJson(client, 'effectcraft.export_lottie', { ...lArgs, approval: approveGate('effectcraft.export_lottie', lArgs) });
       assert.equal(exported.isError, false, exported.text);
       assert.equal(exported.parsed.ok, true, exported.text);
       assert.equal(exported.parsed.frames, 60, 'the 2 s / 30 fps comp exports 60 frames: ' + exported.text);
@@ -622,10 +636,12 @@ test('live export_lottie writes valid JSON and refuses overwrites and bad extens
       assert.equal(exported.parsed.artifact.sha256, createHash('sha256').update(await readFile(lottiePath)).digest('hex'));
       const onDisk = JSON.parse(await readFile(lottiePath, 'utf8'));
       assert.equal(onDisk.nm, compName, 'the artifact parses as JSON and names the comp');
-      const overwrite = await callToolJson(client, 'effectcraft.export_lottie', { projectPath, compId: compName, outputPath: lottiePath });
+      const lOwArgs = { ...lArgs, runId: 'r-l2' };
+      const overwrite = await callToolJson(client, 'effectcraft.export_lottie', { ...lOwArgs, approval: approveGate('effectcraft.export_lottie', lOwArgs) });
       assert.equal(overwrite.isError, true);
       assert.match(overwrite.text, /refusing to overwrite/);
-      const badExtension = await callToolJson(client, 'effectcraft.export_lottie', { projectPath, compId: compName, outputPath: path.join(root, 'main.txt') });
+      const badArgs = { ...lArgs, runId: 'r-l3', outputPath: path.join(root, 'main.txt') };
+      const badExtension = await callToolJson(client, 'effectcraft.export_lottie', { ...badArgs, approval: approveGate('effectcraft.export_lottie', badArgs) });
       assert.equal(badExtension.isError, true);
       assert.match(badExtension.text, /\.json or \.lottie/);
     });
@@ -638,7 +654,8 @@ test('live export_timeline writes an FCPXML that starts with the XML declaration
     await withClient(async client => {
       const { projectPath, compName } = await buildFixtureProject(client, root, 'Timeline');
       const timelinePath = path.join(root, 'timeline.fcpxml');
-      const exported = await callToolJson(client, 'effectcraft.export_timeline', { projectPath, compId: compName, outputPath: timelinePath, format: 'fcpxml' });
+      const tArgs = { projectId: 'p-Timeline', runId: 'r-t1', projectPath, compId: compName, outputPath: timelinePath, format: 'fcpxml', timeoutMs: undefined };
+      const exported = await callToolJson(client, 'effectcraft.export_timeline', { ...tArgs, approval: approveGate('effectcraft.export_timeline', tArgs) });
       assert.equal(exported.isError, false, exported.text);
       assert.equal(exported.parsed.ok, true, exported.text);
       const content = await readFile(timelinePath, 'utf8');
@@ -646,7 +663,8 @@ test('live export_timeline writes an FCPXML that starts with the XML declaration
       assert.ok(exported.parsed.artifact.byteSize > 0);
       assert.equal(exported.parsed.export.format, 'fcpxml');
       assert.ok(exported.parsed.export.sequences >= 1, 'the export reports its sequence count');
-      const overwrite = await callToolJson(client, 'effectcraft.export_timeline', { projectPath, compId: compName, outputPath: timelinePath, format: 'fcpxml' });
+      const tOwArgs = { ...tArgs, runId: 'r-t2' };
+      const overwrite = await callToolJson(client, 'effectcraft.export_timeline', { ...tOwArgs, approval: approveGate('effectcraft.export_timeline', tOwArgs) });
       assert.equal(overwrite.isError, true);
       assert.match(overwrite.text, /refusing to overwrite/);
     });
@@ -660,7 +678,8 @@ test('live import_timeline round-trips an exported FCPXML into a second project'
       const source = await buildFixtureProject(client, root, 'RoundTripSource');
       const target = await buildFixtureProject(client, root, 'RoundTripTarget', 'Other');
       const timelinePath = path.join(root, 'roundtrip.fcpxml');
-      const exported = await callToolJson(client, 'effectcraft.export_timeline', { projectPath: source.projectPath, compId: source.compName, outputPath: timelinePath, format: 'fcpxml' });
+      const tArgs = { projectId: 'p-RoundTripSource', runId: 'r-exp', projectPath: source.projectPath, compId: source.compName, outputPath: timelinePath, format: 'fcpxml', timeoutMs: undefined };
+      const exported = await callToolJson(client, 'effectcraft.export_timeline', { ...tArgs, approval: approveGate('effectcraft.export_timeline', tArgs) });
       assert.equal(exported.isError, false, exported.text);
       const importArgs = { projectId: 'p-RoundTripTarget', runId: 'r-import', projectPath: target.projectPath, timelinePath, format: 'auto', timeoutMs: undefined };
       const imported = await callToolJson(client, 'effectcraft.import_timeline', { ...importArgs, approval: approveGate('effectcraft.import_timeline', importArgs) });
@@ -701,17 +720,23 @@ test('live list_effects queries the live EffectCraft effect catalog', { skip: CL
 
 test('render_template rejects missing templates and wrong extensions before launching EffectCraft', async () => {
   await withClient(async client => {
-    const missing = await callToolJson(client, 'effectcraft.render_template', {
+    const missingArgs = {
+      projectId: 'p-tmpl', runId: 'r-t1',
       templatePath: path.join(os.tmpdir(), 'does-not-exist-ms.ectemplate'),
-      outputPath: path.join(os.tmpdir(), 'out-ms-template.mp4')
-    });
+      outputPath: path.join(os.tmpdir(), 'out-ms-template.mp4'),
+      values: undefined, format: 'h264', allowMissingEffects: false, timeoutMs: undefined
+    };
+    const missing = await callToolJson(client, 'effectcraft.render_template', { ...missingArgs, approval: approveGate('effectcraft.render_template', missingArgs) });
     assert.equal(missing.isError, true);
     assert.match(missing.text, /does not exist/);
 
-    const wrongExt = await callToolJson(client, 'effectcraft.render_template', {
+    const wrongArgs = {
+      projectId: 'p-tmpl', runId: 'r-t2',
       templatePath: path.join(MODULE_DIR, 'index.mjs'),
-      outputPath: path.join(os.tmpdir(), 'out-ms-template-2.mp4')
-    });
+      outputPath: path.join(os.tmpdir(), 'out-ms-template-2.mp4'),
+      values: undefined, format: 'h264', allowMissingEffects: false, timeoutMs: undefined
+    };
+    const wrongExt = await callToolJson(client, 'effectcraft.render_template', { ...wrongArgs, approval: approveGate('effectcraft.render_template', wrongArgs) });
     assert.equal(wrongExt.isError, true);
     assert.match(wrongExt.text, /\.ectemplate/);
   });

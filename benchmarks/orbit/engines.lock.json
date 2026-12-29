@@ -1,0 +1,65 @@
+{
+  "pinnedAt": "2026-12-29",
+  "repoCommit": "d4e3f214",
+  "platform": "win32-x64",
+  "engines": {
+    "effectcraft": {
+      "version": "0.27.0",
+      "cliPath": "C:\\Users\\Hellocloud\\EffectCraft\\effectcraft-cli.exe",
+      "appPath": "C:\\Users\\Hellocloud\\EffectCraft\\effectcraft.exe",
+      "mcpToolCount": 28,
+      "mcpTools": [
+        "list_commands", "describe_command", "execute_command", "run_script",
+        "get_project", "get_comp", "get_layer", "get_property",
+        "set_property", "add_keyframe", "add_effect", "list_effects",
+        "list_fonts", "get_state", "render_frame", "open_project",
+        "save_project", "undo", "redo", "history",
+        "script_ui", "batch", "command_list", "command_run",
+        "render_preview", "command_batch", "doc_inspect", "agent_folders"
+      ],
+      "capabilities": {
+        "headless": true,
+        "whenClosed": true,
+        "bridge": true,
+        "autosave": true,
+        "automationReadRoot": true,
+        "automationWriteRoot": true,
+        "templateRender": true,
+        "allowMissing": true,
+        "allowMissingEffects": true,
+        "contactSheet": true
+      },
+      "liveModeNote": "Upgraded to 0.27.0: native live mode uses `effectcraft-cli mcp --when-closed error` (no --headless; --bridge is now deprecated). Headless CI mode passes `--headless`.",
+      "missingFeaturesOnInstalledVersion": []
+    },
+    "filmcraft": {
+      "version": "0.21.1",
+      "cliPath": "C:\\Users\\Hellocloud\\FilmCraft\\filmcraft-cli.exe",
+      "appPath": "C:\\Users\\Hellocloud\\FilmCraft\\filmcraft.exe",
+      "mcpToolCount": 17,
+      "mcpTools": [
+        "command_batch", "command_list", "command_run", "doc_inspect",
+        "media_import", "project_inspect", "render_frame", "render_preview",
+        "sequence_inspect", "ui_click", "ui_control", "ui_drag",
+        "ui_elements", "ui_inspect", "ui_key", "ui_screenshot",
+        "ui_type"
+      ],
+      "capabilities": {
+        "headless": false,
+        "whenClosed": false,
+        "bridge": true,
+        "autosave": false,
+        "automationReadRoot": false,
+        "automationWriteRoot": false,
+        "listPresets": true
+      },
+      "liveModeNote": "Latest release 0.21.1 still does not expose --when-closed or --headless in its CLI help; live mode continues to use `filmcraft.exe --control <port>` with `FILMCRAFT_BRIDGE=127.0.0.1:<port>` (`filmcraft-cli mcp --bridge 127.0.0.1:<port>`).",
+      "missingFeaturesOnInstalledVersion": [
+        "--when-closed error|launch|headless flag (not present in 0.21.1)",
+        "--headless explicit flag (not present in 0.21.1)",
+        "--automation-read-root / --automation-write-root file confinement flags",
+        "dedicated undo/history MCP tools (must use command_run edit.undo)"
+      ]
+    }
+  }
+}

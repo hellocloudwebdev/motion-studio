@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { buildTranscodePlan, buildProbePlan, buildFinalizationPlan, parseProbeOutput, renderCaptions, runMediaCommand, finalizeMedia, buildSceneAssemblyPlan, normalizeAssemblyAudioInputs, assembleScenes, countVideoFrames, buildSolidBasePlan, renderSolidBase, buildLayerCompositePlan, compositeEngineLayers, PLATFORM_EXPORT_PRESETS, resolvePlatformPreset, formatSubtitleForceStyle, validateSubtitleLanguage, buildColorGradeFilter, buildAudioStemPlan, exportAudioStems } from './index.mjs';
+import { buildTranscodePlan, buildProbePlan, buildFinalizationPlan, parseProbeOutput, renderCaptions, runMediaCommand, finalizeMedia, buildSceneAssemblyPlan, normalizeAssemblyAudioInputs, assembleScenes, countVideoFrames, buildSolidBasePlan, renderSolidBase, buildLayerCompositePlan, compositeEngineLayers, PLATFORM_EXPORT_PRESETS, resolvePlatformPreset, formatSubtitleForceStyle, validateSubtitleLanguage, buildColorGradeFilter, buildAudioStemPlan, exportAudioStems, resolveMediaExecutable } from './index.mjs';
+const ffmpegBin = () => resolveMediaExecutable('ffmpeg').executable || 'ffmpeg';
 
 test('transcode plan uses an argument array and explicit paths', () => {
   const plan = buildTranscodePlan({ input: 'source.mp4', output: 'final.mp4', width: 1920, height: 1080, fps: 30 });
@@ -273,7 +274,7 @@ test('overlay plans validate boxes, positions, opacity and timing windows before
 // of a yuv420p frame collapses the subsampled chroma plane to zero size.
 function rawPixel(file, x, y, atSeconds = 1) {
   return new Promise((resolve, reject) => {
-    const child = spawn('ffmpeg', ['-v', 'error', '-ss', String(atSeconds), '-i', file, '-vf', 'crop=2:2:' + x + ':' + y, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(ffmpegBin(), ['-v', 'error', '-ss', String(atSeconds), '-i', file, '-vf', 'crop=2:2:' + x + ':' + y, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks = [];
     child.stdout.on('data', chunk => chunks.push(chunk));
     child.once('error', reject);
@@ -423,7 +424,7 @@ test('M1.3 styled subtitle force_style rejects injection and validates language 
     assert.equal(burned.verified, true);
     assert.match(burned.subtitleStyle, /PrimaryColour=&H0000FFFF/);
     const countYellowPixels = file => new Promise((resolve, reject) => {
-      const child = spawn('ffmpeg', ['-v', 'error', '-ss', '0.5', '-i', file, '-vf', 'crop=320:80:0:100', '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(ffmpegBin(), ['-v', 'error', '-ss', '0.5', '-i', file, '-vf', 'crop=320:80:0:100', '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
       const chunks = [];
       child.stdout.on('data', chunk => chunks.push(chunk));
       child.once('error', reject);

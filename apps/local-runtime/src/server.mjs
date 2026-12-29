@@ -40,7 +40,17 @@ import {
   saveSession,
   updateSkill
 } from '../../../packages/agent-harness/src/index.mjs';
-import { resolveCraftCommand } from '../../../packages/craft-mcp-client/src/index.mjs';
+import {
+  createSignedToolApproval,
+  generateApprovalKeyPair,
+  resolveCraftCommand
+} from '../../../packages/craft-mcp-client/src/index.mjs';
+import { createPlatformRoutes } from './platform-routes.mjs';
+import { createPhase7Routes } from './phase7-routes.mjs';
+import { createRenderJobsRoutes } from './render-jobs-routes.mjs';
+import { createMcpEcosystemRoutes } from './mcp-ecosystem-routes.mjs';
+import { createOpLog } from '../../../packages/op-log/src/index.mjs';
+import { createCraftSessionBroker } from '../../../packages/craft-session/src/index.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../..');
@@ -55,7 +65,15 @@ const requestedPort = rawPort === undefined || rawPort === '' ? 47831 : Number(r
 const configDir = process.env.MOTION_STUDIO_CONFIG_DIR || undefined;
 const modelsDir = process.env.MOTION_STUDIO_MODELS_DIR || undefined;
 const sessionsDir = process.env.MOTION_STUDIO_SESSIONS_DIR || undefined;
+const opLogPath = process.env.MOTION_STUDIO_OPLOG_DB || path.join(configDir || path.join(os.homedir(), '.motion-studio-secrets'), 'op-log.sqlite');
 const secretStore = createSecretStore(configDir ? { vaultDir: configDir } : undefined);
+// Server-only Ed25519 keypair: the private key NEVER leaves server.mjs memory
+// (never written to disk, never exposed to MCP child processes, never returned
+// over HTTP). Only the public key is shared with verifiers.
+const approvalKeys = generateApprovalKeyPair();
+const opLog = createOpLog({ dbPath: opLogPath });
+const platformRoutes = createPlatformRoutes({ configDir, skillsRoot: SKILLS_ROOT, send, readJson });
+const craftBroker = createCraftSessionBroker({ opLog, approvalPublicKey: approvalKeys.publicKeyPem });
 const token = process.env.MOTION_STUDIO_TOKEN || await secretStore.getSecret('MOTION_STUDIO_TOKEN');
 const MCP_TOKEN_SECRET = 'MCP_ACCESS_TOKEN';
 let mcpAccessToken = await secretStore.getSecret(MCP_TOKEN_SECRET).catch(() => null);
@@ -70,6 +88,9 @@ const maxBody = 2 * 1024 * 1024;
 const PROJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{3,79}$/;
 const activeTurnControllers = new Map();
+const phase7Routes = createPhase7Routes({ configDir, projectsRoot: PROJECTS_ROOT, sessOpts: sessionsDir ? { sessionsDir } : {}, activeTurnControllers, send, readJson });
+const renderJobsRoutes = createRenderJobsRoutes({ projectsRoot: PROJECTS_ROOT, configDir, send, readJson });
+const mcpEcosystemRoutes = createMcpEcosystemRoutes({ configDir, projectsRoot: PROJECTS_ROOT, runtimeBaseUrl: `http://${host}:${Number.isInteger(requestedPort) && requestedPort > 0 ? requestedPort : 47831}`, send, readJson });
 let cachedConfiguredSlots = null;
 const cacheConfiguredSlots = summary => {
   cachedConfiguredSlots = {
@@ -612,7 +633,7 @@ const server = createServer(async (req, res) => {
     const html = template.replace('__INITIAL_VIEW__', VIEW_ROUTES[pathname]);
     return sendHtml(res, 200, html);
   }
-  if (req.method === 'GET' && (pathname === '/app.js' || pathname === '/styles.css' || pathname === '/favicon.svg')) {
+  if (req.method === 'GET' && (pathname === '/app.js' || pathname === '/styles.css' || pathname === '/favicon.svg' || pathname === '/settings-extensions.js' || pathname === '/editor.js' || pathname === '/editor-model.js' || pathname === '/editor.css' || pathname === '/ai-workspace-ext.js' || pathname === '/ai-workspace-ext.css' || pathname === '/render-queue-ext.js' || pathname === '/render-queue-ext.css' || pathname === '/mcp-governance-ext.js' || pathname === '/mcp-governance-ext.css')) {
     const fileName = pathname.slice(1);
     const full = path.join(PUBLIC_DIR, fileName);
     const data = await readFile(full).catch(() => null);
@@ -635,9 +656,28 @@ const server = createServer(async (req, res) => {
     catch (err) { return send(res, 400, { error: err.message }); }
   }
 
-  // ---- Stateless Streamable HTTP MCP Endpoint (accepts scoped MCP_ACCESS_TOKEN or admin token) ----
+function inferMcpOperation(body) {
+  const method = String(body?.method || 'unknown');
+  if (method === 'tools/call') {
+    const toolName = String(body?.params?.name || 'tools/call');
+    const args = body?.params?.arguments && typeof body.params.arguments === 'object' ? body.params.arguments : {};
+    const projectId = typeof args.projectId === 'string' ? args.projectId : (typeof args.project?.project?.id === 'string' ? args.project.project.id : null);
+    const bare = toolName.replace(/^video\./, '');
+    let scope = 'write';
+    if (/(^|_)(delete|remove|revoke)(_|$)/.test(bare)) scope = 'delete';
+    else if (/(render|deliver|export)/.test(bare)) scope = 'render';
+    else if (/(^|_)(list|get|read|validate|route|analyze|compare|check|doctor|inspect)(_|$)/.test(bare)) scope = 'read';
+    return { toolName, scope, projectId };
+  }
+  return { toolName: method, scope: 'read', projectId: null };
+}
+
+  // ---- Stateless Streamable HTTP MCP Endpoint (scoped mst_* tokens, MCP_ACCESS_TOKEN, or admin token) ----
   if (pathname === '/mcp') {
-    if (!mcpAuthorized(req.headers.authorization)) return send(res, 401, { error: 'Unauthorized' });
+    const authHeader = req.headers.authorization;
+    const presented = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+    const isScopedToken = presented.startsWith('mst_');
+    if (!isScopedToken && !mcpAuthorized(authHeader)) return send(res, 401, { error: 'Unauthorized' });
     if (req.method !== 'POST') {
       return send(res, 405, {
         jsonrpc: '2.0',
@@ -647,11 +687,38 @@ const server = createServer(async (req, res) => {
     }
     try {
       const body = await readJson(req);
+      const op = inferMcpOperation(body);
+      if (isScopedToken) {
+        const decision = await mcpEcosystemRoutes.governance.authorizeOperation({
+          plaintextToken: presented,
+          scope: op.scope,
+          projectId: op.projectId,
+          toolName: op.toolName
+        });
+        if (!decision.allowed) {
+          return send(res, decision.status, {
+            jsonrpc: '2.0',
+            error: { code: -32001, message: `Forbidden: ${decision.reason}` },
+            id: body?.id ?? null
+          });
+        }
+      } else {
+        await mcpEcosystemRoutes.governance.recordAudit({
+          clientName: safeEqualStr(presented, token) ? 'local-admin' : 'global-mcp-token',
+          toolName: op.toolName,
+          scope: op.scope,
+          projectId: op.projectId,
+          allowed: true,
+          reason: 'ok'
+        });
+      }
       const mcpServer = createMotionStudioMcpServer({
         projectsRoot: PROJECTS_ROOT,
         skillsRoot: SKILLS_ROOT,
         configDir,
-        repoRoot: REPO_ROOT
+        repoRoot: REPO_ROOT,
+        approvalPublicKey: approvalKeys.publicKeyPem,
+        consumedApprovals: craftBroker.consumedApprovals
       });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       const cleanup = () => {
@@ -1049,6 +1116,166 @@ const server = createServer(async (req, res) => {
       }
     }
 
+    if (req.method === 'GET' && pathname === '/api/approvals/public-key') {
+      return send(res, 200, { algorithm: 'ed25519', publicKeyPem: approvalKeys.publicKeyPem });
+    }
+    if (req.method === 'POST' && pathname === '/api/approvals/issue') {
+      // Strictly gated by desktop/UI MOTION_STUDIO_TOKEN (never MCP_ACCESS_TOKEN)
+      // and never exposed as an agent tool. Only human UI clicks call this route.
+      const body = await readJson(req);
+      const approval = createSignedToolApproval({
+        projectId: String(body.projectId || '').trim(),
+        runId: String(body.runId || '').trim(),
+        app: String(body.app || body.serverId || '').trim().toLowerCase(),
+        toolName: String(body.toolName || '').trim(),
+        args: body.args && typeof body.args === 'object' && !Array.isArray(body.args) ? body.args : {},
+        approvedBy: String(body.approvedBy || 'producer').trim(),
+        issuedBy: 'human-ui',
+        privateKey: approvalKeys.privateKeyPem,
+        singleUse: body.singleUse !== false,
+        expiresInMs: body.expiresInMs !== undefined ? Number(body.expiresInMs) : 600000
+      });
+      return send(res, 201, { approval });
+    }
+
+    // ---- Live Craft Sessions & SQLite Op Log (Phase 1) ----
+    if (req.method === 'GET' && pathname === '/api/op-log') {
+      const projectId = parsedUrl.searchParams.get('projectId') || null;
+      const app = parsedUrl.searchParams.get('app') || null;
+      const status = parsedUrl.searchParams.get('status') || null;
+      const afterSeq = Number(parsedUrl.searchParams.get('afterSeq') || 0);
+      const limit = Number(parsedUrl.searchParams.get('limit') || 200);
+      return send(res, 200, {
+        ops: opLog.listOps({ projectId, app, status, afterSeq, limit }),
+        sessions: craftBroker.listSessions()
+      });
+    }
+    if (req.method === 'GET' && pathname === '/api/op-log/stream') {
+      const filterProjectId = parsedUrl.searchParams.get('projectId') || null;
+      const filterApp = parsedUrl.searchParams.get('app') || null;
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'x-accel-buffering': 'no',
+        'connection': 'keep-alive'
+      });
+      res.flushHeaders?.();
+      const sendSse = (event, data) => {
+        if (res.writableEnded || res.destroyed) return;
+        res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
+      };
+      sendSse('snapshot', {
+        ops: opLog.listOps({ projectId: filterProjectId, app: filterApp, limit: 100 }),
+        sessions: craftBroker.listSessions().filter(s => (!filterProjectId || s.projectId === filterProjectId) && (!filterApp || s.app === filterApp))
+      });
+      const unsubscribe = opLog.subscribe(evt => {
+        if (evt.type === 'op') {
+          if (filterProjectId && evt.op.projectId !== filterProjectId) return;
+          if (filterApp && evt.op.app !== filterApp) return;
+          sendSse('op', evt);
+        } else if (evt.type === 'session_state') {
+          if (filterProjectId && evt.state.projectId !== filterProjectId) return;
+          if (filterApp && evt.state.app !== filterApp) return;
+          sendSse('session_state', evt.state);
+        }
+      });
+      const keepAlive = setInterval(() => {
+        if (!res.writableEnded && !res.destroyed) res.write(': ping\n\n');
+      }, 15_000);
+      keepAlive.unref?.();
+      res.once('close', () => {
+        clearInterval(keepAlive);
+        unsubscribe();
+      });
+      return;
+    }
+    if (req.method === 'GET' && pathname === '/api/craft/sessions') {
+      return send(res, 200, { sessions: craftBroker.listSessions() });
+    }
+    const craftSessMatch = /^\/api\/craft\/sessions\/([a-zA-Z0-9_-]{1,80})\/(effectcraft|filmcraft)\/(connect|disconnect|pause|resume|reconcile|undo|frame|execute|status)$/.exec(pathname);
+    if (craftSessMatch) {
+      const [, projectId, app, action] = craftSessMatch;
+      const session = craftBroker.getSession(projectId, app);
+      if (action === 'status' && req.method === 'GET') {
+        return send(res, 200, { session: session.status() });
+      }
+      if (action === 'connect' && req.method === 'POST') {
+        const body = await readJson(req).catch(() => ({}));
+        const mode = body.mode === 'headless' ? 'headless' : 'live';
+        await session.ensureConnected({
+          connectMode: mode,
+          connectBridge: body.bridge ?? null,
+          projectPath: typeof body.projectPath === 'string' && body.projectPath.trim() ? body.projectPath.trim() : null
+        });
+        return send(res, 200, { ok: true, session: session.status() });
+      }
+      if (action === 'disconnect' && req.method === 'POST') {
+        return send(res, 200, { ok: true, session: await session.disconnect() });
+      }
+      if (action === 'pause' && req.method === 'POST') {
+        const state = session.pause();
+        return send(res, 200, { ok: true, state, session: session.status() });
+      }
+      if (action === 'resume' && req.method === 'POST') {
+        const state = session.resume();
+        return send(res, 200, { ok: true, state, session: session.status() });
+      }
+      if (action === 'reconcile' && req.method === 'POST') {
+        return send(res, 200, await session.reconcileAfterUnknownOutcome());
+      }
+      if (action === 'frame' && req.method === 'GET') {
+        const timeParam = parsedUrl.searchParams.get('time');
+        const maxSide = Number(parsedUrl.searchParams.get('maxSide') || 960);
+        const frame = await session.renderPreviewFrame({
+          ...(timeParam !== null && timeParam !== '' ? { time: Number(timeParam), seconds: Number(timeParam) } : {}),
+          maxSide: Number.isFinite(maxSide) && maxSide >= 64 && maxSide <= 4096 ? Math.round(maxSide) : 960
+        });
+        return send(res, 200, frame);
+      }
+      if (action === 'undo' && req.method === 'POST') {
+        const body = await readJson(req).catch(() => ({}));
+        const runId = typeof body.runId === 'string' && body.runId.trim() ? body.runId.trim() : randomBytes(8).toString('hex');
+        const target = opLog.getLatestUndoableOp({ projectId, app });
+        if (!target) return send(res, 404, { ok: false, reason: 'No undoable AI step recorded.' });
+        // Human click on "Undo AI step" signs the single-use undo approval server-side.
+        const undoTool = app === 'effectcraft' ? 'history' : 'command_run';
+        const undoArgs = app === 'effectcraft'
+          ? { goto: /^\d+$/.test(String(target.historyStateBefore)) ? Number(target.historyStateBefore) : target.historyStateBefore }
+          : { id: 'edit.undo', params: {} };
+        const approval = body.approval || createSignedToolApproval({
+          projectId,
+          runId,
+          app,
+          toolName: undoTool,
+          args: undoArgs,
+          approvedBy: String(body.approvedBy || 'producer').trim(),
+          issuedBy: 'human-ui',
+          privateKey: approvalKeys.privateKeyPem,
+          singleUse: true
+        });
+        const undone = await session.undoLastAiStep({
+          expectStateId: body.expectStateId ?? null,
+          approval,
+          runId
+        });
+        return send(res, undone.ok ? 200 : (undone.conflict ? 409 : 400), undone);
+      }
+      if (action === 'execute' && req.method === 'POST') {
+        const body = await readJson(req);
+        const runId = typeof body.runId === 'string' && body.runId.trim() ? body.runId.trim() : randomBytes(8).toString('hex');
+        const outcome = await session.runIntentBatch({
+          label: body.label || 'AI batch',
+          steps: body.steps,
+          approval: body.approval ?? null,
+          runId,
+          verifyFrame: body.verifyFrame === true,
+          frameOptions: body.frameOptions && typeof body.frameOptions === 'object' ? body.frameOptions : {}
+        });
+        return send(res, outcome.ok ? 200 : 400, outcome);
+      }
+    }
+
     if (req.method === 'GET' && pathname === '/api/models') {
       return send(res, 200, await listModels(modelOpts));
     }
@@ -1099,6 +1326,11 @@ const server = createServer(async (req, res) => {
       });
     }
 
+    if (await platformRoutes.handle(req, res, pathname, parsedUrl)) return;
+    if (await phase7Routes.handle(req, res, pathname, parsedUrl)) return;
+    if (await renderJobsRoutes.handle(req, res, pathname, parsedUrl)) return;
+    if (await mcpEcosystemRoutes.handle(req, res, pathname, parsedUrl)) return;
+
     // ---- Skills CRUD (skills/<id>/SKILL.md) ----
     if (req.method === 'GET' && pathname === '/api/skills') {
       return send(res, 200, { skills: await listSkills({ skillsRoot: SKILLS_ROOT }) });
@@ -1128,7 +1360,34 @@ const server = createServer(async (req, res) => {
       return send(res, 200, buildClientMcpConfigs({ baseUrl: runtimeBaseUrl, authEnvVar: 'MOTION_STUDIO_MCP_TOKEN' }));
     }
     if (req.method === 'POST' && pathname === '/api/mcp/token/reveal') {
-      // Strictly requires desktop/admin MOTION_STUDIO_TOKEN (never accessible via MCP_ACCESS_TOKEN).
+      // Strictly requires desktop/admin MOTION_STUDIO_TOKEN and explicit legacy opt-in.
+      // Scoped mst_* tokens (POST /api/mcp/tokens) are shown once at creation and stored hashed.
+      const allowLegacyReveal = process.env.MOTION_STUDIO_ALLOW_LEGACY_MCP_TOKEN_REVEAL === '1';
+      if (!allowLegacyReveal) {
+        await mcpEcosystemRoutes.governance.recordAudit({
+          clientName: 'local-admin',
+          toolName: 'mcp.token.reveal',
+          scope: 'admin',
+          projectId: null,
+          allowed: false,
+          reason: 'legacy-reveal-disabled'
+        });
+        return send(res, 403, {
+          error: 'Global MCP token reveal is disabled by default. Create a scoped mst_* token via MCP Access (POST /api/mcp/tokens) instead.',
+          migration: {
+            preferredEndpoint: 'POST /api/mcp/tokens',
+            legacyOptInEnv: 'MOTION_STUDIO_ALLOW_LEGACY_MCP_TOKEN_REVEAL=1'
+          }
+        });
+      }
+      await mcpEcosystemRoutes.governance.recordAudit({
+        clientName: 'local-admin',
+        toolName: 'mcp.token.reveal',
+        scope: 'admin',
+        projectId: null,
+        allowed: true,
+        reason: 'legacy-opt-in'
+      });
       return send(res, 200, { token: mcpAccessToken, envVar: 'MOTION_STUDIO_MCP_TOKEN', persisted: mcpTokenPersisted, secretBackend: secretStore.backend || 'file' });
     }
     if (req.method === 'POST' && pathname === '/api/mcp/token/rotate') {
@@ -1348,7 +1607,10 @@ const server = createServer(async (req, res) => {
           modelsDir,
           env: process.env,
           secretStore,
-          doctorRunner: runDoctorCheck
+          approvalPublicKey: approvalKeys.publicKeyPem,
+          consumedApprovals: craftBroker.consumedApprovals,
+          doctorRunner: runDoctorCheck,
+          externalTools: phase7Routes.externalTools
         });
         const skillNames = await listSkillNames();
 
@@ -1366,9 +1628,22 @@ const server = createServer(async (req, res) => {
           stream: wantsStream
         };
 
+        const approvalSigner = action === 'approve' && body.decision === 'allow'
+          ? ({ projectId: apProjectId, runId: apRunId, app: apApp, toolName: apToolName, args: apArgs }) => createSignedToolApproval({
+            projectId: apProjectId || session.projectId || session.id,
+            runId: apRunId || session.id,
+            app: apApp,
+            toolName: apToolName,
+            args: apArgs,
+            approvedBy: 'producer',
+            issuedBy: 'human-ui',
+            privateKey: approvalKeys.privateKeyPem,
+            singleUse: true
+          })
+          : null;
         const turnArgs = {
           session,
-          ...(action === 'approve' ? { approvalDecision: body } : { userMessage: body.message }),
+          ...(action === 'approve' ? { approvalDecision: body, approvalSigner } : { userMessage: body.message }),
           llmConfig,
           tools,
           configuredSlots,
@@ -1453,6 +1728,11 @@ server.on('error', err => {
   }
   console.error(err?.message || err);
   process.exit(1);
+});
+
+server.once('close', () => {
+  craftBroker.closeAll().catch(() => {});
+  try { opLog.close(); } catch {}
 });
 
 server.listen(requestedPort, host, () => {

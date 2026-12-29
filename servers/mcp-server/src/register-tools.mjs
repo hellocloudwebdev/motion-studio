@@ -11,6 +11,7 @@ import { evaluateHostReadiness, authorizeProductionStage } from '../../../packag
 import { createSecretStore } from '../../../packages/orchestrator/src/secret-store.mjs';
 import { runProductionPipeline } from '../../../packages/orchestrator/src/produce.mjs';
 import { callMcpServerTool, listMcpServers, probeMcpServer } from '../../../packages/orchestrator/src/mcp-hub.mjs';
+import { resolveApprovalPublicKey, validateSignedToolApproval } from '../../../packages/craft-mcp-client/src/index.mjs';
 import { createSkill, deleteSkill, getSkill, listSkills, updateSkill } from '../../../packages/agent-harness/src/skills-manager.mjs';
 import { generateProjectNarration } from '../../../packages/speech-adapter/src/narration.mjs';
 import { renderHyperFramesProject } from '../../../packages/render-manager/src/index.mjs';
@@ -57,6 +58,8 @@ export function createMotionStudioMcpServer(options = {}) {
   const projectsRoot = path.resolve(options.projectsRoot || process.env.MOTION_STUDIO_PROJECTS_DIR || path.join(repoRoot, 'projects'));
   const skillsRoot = path.resolve(options.skillsRoot || process.env.MOTION_STUDIO_SKILLS_DIR || path.join(repoRoot, 'skills'));
   const configDir = options.configDir || process.env.MOTION_STUDIO_CONFIG_DIR || undefined;
+  const approvalPublicKey = resolveApprovalPublicKey(options.approvalPublicKey ?? null);
+  const consumedApprovals = options.consumedApprovals ?? new Set();
   const server = new McpServer({ name: 'motion-studio', version: '1.0.0-alpha.1' });
 
   function projectPaths(id) {
@@ -424,16 +427,35 @@ export function createMotionStudioMcpServer(options = {}) {
     await writeFileAtomic(paths.source, JSON.stringify(proj, null, 2) + '\n');
     return { content: [{ type: 'text', text: JSON.stringify({ saved: true, projectId, name: proj.project.name, revision: proj.project.revision }, null, 2) }] };
   });
-  server.tool('video.delete_project', 'Delete a stored project folder inside the configured projects root.', {
-    projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
-  }, async ({ projectId }) => {
+  server.tool('video.delete_project', 'Delete a stored project folder inside the configured projects root. Requires a human-signed approval.', {
+    projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
+    runId: z.string().min(1).optional(),
+    approval: projectSchema.optional()
+  }, async ({ projectId, runId, approval }) => {
+    const check = validateSignedToolApproval({
+      approval,
+      projectId,
+      runId: runId ?? null,
+      app: 'motion-studio',
+      toolName: 'video.delete_project',
+      args: { projectId, ...(runId !== undefined ? { runId } : {}) },
+      publicKey: approvalPublicKey,
+      consumedApprovals,
+      consume: true
+    });
+    if (!check.valid) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, governanceGate: 'motion-studio', toolName: 'video.delete_project', reason: check.reason, guidance: 'Human-signed approval is required in the Motion Studio UI.' }, null, 2) }]
+      };
+    }
     const paths = projectPaths(projectId);
     const realRoot = await realpath(projectsRoot);
     const realTarget = await realpath(paths.root);
     const rel = path.relative(realRoot, realTarget);
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('Resolved project path escaped projects root.');
     await rm(realTarget, { recursive: true, force: true });
-    return { content: [{ type: 'text', text: JSON.stringify({ ok: true, projectId, deleted: true }, null, 2) }] };
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true, projectId, deleted: true, approvedBy: check.approvedBy }, null, 2) }] };
   });
   server.tool('video.list_project_artifacts', 'List renders and deliverables inside one stored project.', {
     projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
@@ -495,10 +517,25 @@ export function createMotionStudioMcpServer(options = {}) {
   }, async ({ serverId }) => ({
     content: [{ type: 'text', text: JSON.stringify(await probeMcpServer(serverId, { configDir, repoRoot, projectsRoot }), null, 2) }]
   }));
-  server.tool('video.call_mcp_tool', 'Invoke a tool on any enabled MCP server registered in Motion Studio (EffectCraft, FilmCraft, or external software).', {
-    serverId: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,39}$/), toolName: z.string().min(1).max(160), arguments: z.record(z.string(), z.unknown()).default({})
-  }, async ({ serverId, toolName, arguments: toolArgs }) => {
-    const result = await callMcpServerTool(serverId, toolName, toolArgs, { configDir, repoRoot, projectsRoot });
+  server.tool('video.call_mcp_tool', 'Invoke a tool on any enabled MCP server registered in Motion Studio (EffectCraft, FilmCraft, or external software). Routed through the deny-by-default approval policy engine.', {
+    serverId: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,39}$/),
+    toolName: z.string().min(1).max(160),
+    arguments: z.record(z.string(), z.unknown()).default({}),
+    projectId: z.string().min(1).optional(),
+    runId: z.string().min(1).optional(),
+    approval: projectSchema.optional()
+  }, async ({ serverId, toolName, arguments: toolArgs, projectId, runId, approval }) => {
+    const result = await callMcpServerTool(serverId, toolName, toolArgs, {
+      configDir,
+      repoRoot,
+      projectsRoot,
+      projectId: projectId ?? null,
+      runId: runId ?? null,
+      approval: approval ?? null,
+      approvalPublicKey,
+      consumedApprovals,
+      forwardApproval: true
+    });
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: Boolean(result?.isError) };
   });
 

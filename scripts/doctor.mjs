@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectCraftApplications, resolveBlenderCommand } from './software-detect.mjs';
+import { probeMediaExecutableVersion } from '../packages/ffmpeg/src/resolve.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nodeMajor = Number(process.versions.node.split('.')[0]);
@@ -41,8 +42,17 @@ function detectNpmCheck() {
 }
 commandVersion('Node.js', process.execPath, ['--version']);
 checks.push(detectNpmCheck());
-commandVersion('FFmpeg', 'ffmpeg', ['-version']);
-commandVersion('FFprobe', 'ffprobe', ['-version']);
+for (const [label, bin] of [['FFmpeg', 'ffmpeg'], ['FFprobe', 'ffprobe']]) {
+  const probed = probeMediaExecutableVersion(bin);
+  checks.push({
+    name: label,
+    available: probed.available,
+    version: probed.version,
+    path: probed.executable,
+    source: probed.source,
+    ...(probed.hint ? { hint: probed.hint } : {})
+  });
+}
 {
   const onPath = spawnSync('blender', ['--version'], { encoding: 'utf8', stdio: 'pipe', shell: false });
   if (onPath.status === 0) {

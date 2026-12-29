@@ -5,7 +5,31 @@ import { fileURLToPath } from 'node:url';
 import { validateProject, estimateTextFit, checkFontAvailability, projectIrSha256 } from '../../core/src/index.mjs';
 import { downsampleEnvelope, envelopeToChartData, validateAudioEnvelope } from '../../ffmpeg/src/audio-reactive.mjs';
 import { renderChartSvg } from './charts.mjs';
+import {
+  MAX_CLONER_2D_COUNT,
+  buildFontVariationCss,
+  buildMotionPathData,
+  computeClonerInstances,
+  pathSpecToPolyline,
+  renderSplitTextMarkup,
+  renderSvgTextMarkup,
+  sampleMotionPath,
+  sanitizeSvgPathD,
+  splitTextIntoUnits
+} from './advanced-motion.mjs';
 export { buildDesignComponent, buildTitleCardComponent, buildLowerThirdComponent, buildCtaBannerComponent, buildStatCalloutComponent, buildQuoteCardComponent, COMPONENT_LIBRARY } from './components.mjs';
+export {
+  MAX_CLONER_2D_COUNT,
+  buildFontVariationCss,
+  buildMotionPathData,
+  computeClonerInstances,
+  pathSpecToPolyline,
+  renderSplitTextMarkup,
+  renderSvgTextMarkup,
+  sampleMotionPath,
+  sanitizeSvgPathD,
+  splitTextIntoUnits
+};
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_GSAP = path.resolve(__dirname, '../../../node_modules/gsap/dist/gsap.min.js');
@@ -145,6 +169,8 @@ function cssFor(layer, fontFamily) {
     styles.push('letter-spacing:' + Number(typo.tracking || 0) + 'px');
     styles.push('text-align:' + (typo.alignment || 'left'));
     styles.push('white-space:pre-wrap', 'overflow-wrap:anywhere');
+    const variationCss = buildFontVariationCss(typo.variationSettings);
+    if (variationCss) styles.push('font-variation-settings:' + variationCss);
   }
   if (['image', 'video'].includes(layer.kind)) styles.push('object-fit:' + (style.objectFit || 'cover'));
   return styles.join(';');
@@ -171,58 +197,104 @@ function cameraPresetFor(camera) {
   return movement;
 }
 
-function layerMarkup(layer, scene, index, localStartFrame, globalStartFrame, frameRate, assetUri, placeholder, fontFamily, extraDelayFrames = 0, childrenMarkup = null) {
+function layerMarkup(layer, scene, index, localStartFrame, globalStartFrame, frameRate, assetUri, placeholder, fontFamily, extraDelayFrames = 0, childrenMarkup = null, warnings = null) {
   const layerId = safeId(scene.id + '-' + layer.id);
   const durationFrames = Number(layer.durationFrames ?? Math.max(1, scene.durationFrames - localStartFrame));
   const motion = layer.motion?.preset || (layer.kind === 'composite' ? 'none' : 'fade');
   const motionExit = ['fade', 'fade-down', 'slide-left', 'slide-right', 'zoom'].includes(layer.motion?.exit) ? layer.motion.exit : '';
   const keyframes = sanitizeKeyframes(layer.motion?.keyframes, frameRate, durationFrames);
-  const buildAttrs = startFrame => ' id="' + layerId + '" class="clip ms-layer ms-' + esc(layer.kind) + (layer.role ? ' ms-role-' + esc(safeId(layer.role)) : '') + '"' +
+  const motionPath = layer.motion?.path ? buildMotionPathData(layer.motion.path, { samples: 24 }) : null;
+  const splitSpec = layer.kind === 'text' && !layer.content?.textPath && layer.typography?.splitText?.mode ? layer.typography.splitText : null;
+  const splitMode = splitSpec ? splitSpec.mode : '';
+  const splitPreset = splitSpec && ['fade', 'fade-up', 'slide-left', 'slide-right', 'zoom', 'rotate'].includes(splitSpec.preset) ? splitSpec.preset : (motion === 'none' ? 'fade-up' : motion);
+  const splitStagger = splitSpec ? seconds(Number(splitSpec.staggerFrames ?? 2), frameRate) : 0;
+  const splitDur = splitSpec ? seconds(Number(splitSpec.durationFrames ?? 14), frameRate) : 0;
+  const splitDelay = splitSpec ? seconds(Number(splitSpec.delayFrames ?? 0), frameRate) : 0;
+  const buildAttrs = (startFrame, idOverride = layerId, delayOverride = extraDelayFrames) => ' id="' + idOverride + '" class="clip ms-layer ms-' + esc(layer.kind) + (layer.role ? ' ms-role-' + esc(safeId(layer.role)) : '') + '"' +
     ' data-start="' + seconds(startFrame, frameRate) + '"' +
     ' data-duration="' + seconds(durationFrames, frameRate) + '"' +
     ' data-track-index="' + Number(layer.trackIndex ?? index) + '"' +
     ' data-motion="' + esc(motion) + '"' +
     (motionExit ? ' data-motion-exit="' + esc(motionExit) + '"' : '') +
     (keyframes ? ' data-keyframes="' + esc(JSON.stringify(keyframes)) + '"' : '') +
+    (motionPath ? ' data-motion-path="' + esc(JSON.stringify(motionPath)) + '"' + (layer.motion.path.autoRotate ? ' data-motion-path-autorotate="1"' : '') : '') +
+    (splitMode ? ' data-split-mode="' + esc(splitMode) + '" data-split-preset="' + esc(splitPreset) + '" data-split-stagger="' + splitStagger + '" data-split-duration="' + splitDur + '" data-split-delay="' + splitDelay + '"' : '') +
     ' data-motion-duration="' + seconds(Number(layer.motion?.durationFrames ?? 20), frameRate) + '"' +
-    ' data-motion-delay="' + seconds(Number(layer.motion?.delayFrames ?? 0) + extraDelayFrames, frameRate) + '"' +
+    ' data-motion-delay="' + seconds(Number(layer.motion?.delayFrames ?? 0) + delayOverride, frameRate) + '"' +
     ' data-motion-ease="' + esc(layer.motion?.easing || 'power3.out') + '"';
-  const style = ' style="' + esc(cssFor(layer, fontFamily)) + '"';
-  const content = layer.content?.text ?? layer.content ?? layer.text ?? '';
-  let local = '', global = '';
-  if (layer.kind === 'composite' && childrenMarkup) {
-    const groupStyle = ' style="' + esc(cssFor(layer, fontFamily) + ';display:block;overflow:hidden') + '"';
-    local = '<div' + buildAttrs(localStartFrame) + groupStyle + '>' + childrenMarkup.local.join('\n') + '</div>';
-    global = '<div' + buildAttrs(globalStartFrame + localStartFrame) + groupStyle + '>' + childrenMarkup.global.join('\n') + '</div>';
-  } else if (layer.kind === 'text') {
-    local = '<div' + buildAttrs(localStartFrame) + style + '>' + esc(content) + '</div>';
-    global = '<div' + buildAttrs(globalStartFrame + localStartFrame) + style + '>' + esc(content) + '</div>';
-  } else if (layer.kind === 'shape') {
-    local = '<div' + buildAttrs(localStartFrame) + style + ' aria-hidden="true"></div>';
-    global = '<div' + buildAttrs(globalStartFrame + localStartFrame) + style + ' aria-hidden="true"></div>';
-  } else if (layer.kind === 'image' && assetUri) {
-    local = '<img' + buildAttrs(localStartFrame) + ' alt="' + esc(layer.content?.alt || '') + '" src="' + esc(assetUri) + '"' + style + ' />';
-    global = '<img' + buildAttrs(globalStartFrame + localStartFrame) + ' alt="' + esc(layer.content?.alt || '') + '" src="' + esc(assetUri) + '"' + style + ' />';
-  } else if (layer.kind === 'video' && assetUri) {
-    local = '<video' + buildAttrs(localStartFrame) + ' src="' + esc(assetUri) + '" muted playsinline preload="auto" data-has-audio="false"' + style + '></video>';
-    global = '<video' + buildAttrs(globalStartFrame + localStartFrame) + ' src="' + esc(assetUri) + '" muted playsinline preload="auto" data-has-audio="false"' + style + '></video>';
-  } else if (layer.kind === 'audio' && assetUri) {
-    const volume = Number(layer.volume ?? 1);
-    local = '<audio' + buildAttrs(localStartFrame) + ' src="' + esc(assetUri) + '" preload="auto" data-volume="' + volume + '"></audio>';
-    global = '<audio' + buildAttrs(globalStartFrame + localStartFrame) + ' src="' + esc(assetUri) + '" preload="auto" data-volume="' + volume + '"></audio>';
-  } else if (layer.kind === 'chart') {
-    const svg = renderChartSvg(layer.content, { color: layer.style?.color || layer.style?.fill });
-    const chartStyle = ' style="' + esc(cssFor(layer, fontFamily) + ';display:block') + '"';
-    local = '<div' + buildAttrs(localStartFrame) + chartStyle + '>' + svg + '</div>';
-    global = '<div' + buildAttrs(globalStartFrame + localStartFrame) + chartStyle + '>' + svg + '</div>';
-  } else if (placeholder) {
-    const label = '[ASSET REQUIRED: ' + (layer.assetId || layer.kind) + ']';
-    const placeholderStyle = ' style="position:absolute;left:40px;top:40px;padding:24px;background:#7f1d1d;color:#fff;font:700 28px Arial;width:calc(100% - 128px)"';
-    const placeholderAttrs = startFrame => ' id="' + layerId + '" class="clip ms-layer ms-missing-asset" data-start="' + seconds(startFrame, frameRate) + '" data-duration="' + seconds(durationFrames, frameRate) + '" data-track-index="' + Number(layer.trackIndex ?? index) + '" data-motion="fade"';
-    local = '<div' + placeholderAttrs(localStartFrame) + placeholderStyle + '>' + esc(label) + '</div>';
-    global = '<div' + placeholderAttrs(globalStartFrame + localStartFrame) + placeholderStyle + '>' + esc(label) + '</div>';
+  const renderInner = (startFrame, idOverride, delayOverride, cssOverride = null) => {
+    const style = ' style="' + esc(cssOverride ?? cssFor(layer, fontFamily)) + '"';
+    const content = layer.content?.text ?? layer.content ?? layer.text ?? '';
+    if (layer.kind === 'composite' && childrenMarkup) {
+      const groupStyle = ' style="' + esc((cssOverride ?? cssFor(layer, fontFamily)) + ';display:block;overflow:hidden') + '"';
+      return '<div' + buildAttrs(startFrame, idOverride, delayOverride) + groupStyle + '>' + (startFrame === localStartFrame ? childrenMarkup.local.join('\n') : childrenMarkup.global.join('\n')) + '</div>';
+    }
+    if (layer.kind === 'text') {
+      if (layer.content?.textPath) {
+        return '<div' + buildAttrs(startFrame, idOverride, delayOverride) + style + '>' + renderSvgTextMarkup(layer, idOverride) + '</div>';
+      }
+      if (splitSpec) {
+        const splitRes = renderSplitTextMarkup(content, splitSpec);
+        if (warnings && splitRes.warnings.length && idOverride === layerId) {
+          warnings.push(...splitRes.warnings.map(w => ({ sceneId: scene.id, layerId: layer.id, ...w })));
+        }
+        return '<div' + buildAttrs(startFrame, idOverride, delayOverride) + style + '>' + splitRes.html + '</div>';
+      }
+      return '<div' + buildAttrs(startFrame, idOverride, delayOverride) + style + '>' + esc(content) + '</div>';
+    }
+    if (layer.kind === 'svg') {
+      const svgStyle = ' style="' + esc((cssOverride ?? cssFor(layer, fontFamily)) + ';display:block') + '"';
+      return '<div' + buildAttrs(startFrame, idOverride, delayOverride) + svgStyle + '>' + renderSvgTextMarkup(layer, idOverride) + '</div>';
+    }
+    if (layer.kind === 'shape') {
+      return '<div' + buildAttrs(startFrame, idOverride, delayOverride) + style + ' aria-hidden="true"></div>';
+    }
+    if (layer.kind === 'image' && assetUri) {
+      return '<img' + buildAttrs(startFrame, idOverride, delayOverride) + ' alt="' + esc(layer.content?.alt || '') + '" src="' + esc(assetUri) + '"' + style + ' />';
+    }
+    if (layer.kind === 'video' && assetUri) {
+      return '<video' + buildAttrs(startFrame, idOverride, delayOverride) + ' src="' + esc(assetUri) + '" muted playsinline preload="auto" data-has-audio="false"' + style + '></video>';
+    }
+    if (layer.kind === 'audio' && assetUri) {
+      const volume = Number(layer.volume ?? 1);
+      return '<audio' + buildAttrs(startFrame, idOverride, delayOverride) + ' src="' + esc(assetUri) + '" preload="auto" data-volume="' + volume + '"></audio>';
+    }
+    if (layer.kind === 'chart') {
+      const svg = renderChartSvg(layer.content, { color: layer.style?.color || layer.style?.fill });
+      const chartStyle = ' style="' + esc((cssOverride ?? cssFor(layer, fontFamily)) + ';display:block') + '"';
+      return '<div' + buildAttrs(startFrame, idOverride, delayOverride) + chartStyle + '>' + svg + '</div>';
+    }
+    if (placeholder) {
+      const label = '[ASSET REQUIRED: ' + (layer.assetId || layer.kind) + ']';
+      const placeholderStyle = ' style="position:absolute;left:40px;top:40px;padding:24px;background:#7f1d1d;color:#fff;font:700 28px Arial;width:calc(100% - 128px)"';
+      const placeholderAttrs = sf => ' id="' + idOverride + '" class="clip ms-layer ms-missing-asset" data-start="' + seconds(sf, frameRate) + '" data-duration="' + seconds(durationFrames, frameRate) + '" data-track-index="' + Number(layer.trackIndex ?? index) + '" data-motion="fade"';
+      return '<div' + placeholderAttrs(startFrame) + placeholderStyle + '>' + esc(label) + '</div>';
+    }
+    return '';
+  };
+
+  if (layer.cloner && typeof layer.cloner === 'object') {
+    const { instances, truncated } = computeClonerInstances(layer.cloner, { maxCount: MAX_CLONER_2D_COUNT });
+    if (truncated && warnings) {
+      warnings.push({ sceneId: scene.id, layerId: layer.id, code: 'CLONER_COUNT_CAPPED', requested: layer.cloner.count, maxCount: MAX_CLONER_2D_COUNT });
+    }
+    const baseCssZero = cssFor({ ...layer, transform: { ...(layer.transform || {}), x: 0, y: 0 }, layout: undefined }, fontFamily);
+    const baseX = Number(layer.transform?.x ?? layer.layout?.x ?? 0);
+    const baseY = Number(layer.transform?.y ?? layer.layout?.y ?? 0);
+    const wrapClones = startFrame => {
+      const slots = instances.map(inst => {
+        const inner = renderInner(startFrame, layerId + '-c' + inst.index, extraDelayFrames + inst.delayFrames, baseCssZero);
+        return '<div class="ms-clone-slot" data-clone-index="' + inst.index + '" style="position:absolute;left:' + inst.x + 'px;top:' + inst.y + 'px;transform:rotate(' + inst.rotation + 'deg) scale(' + inst.scale + ');opacity:' + inst.opacity + '">' + inner + '</div>';
+      }).join('\n');
+      return '<div id="' + layerId + '-cloner" class="ms-cloner-root" data-cloner-mode="' + esc(layer.cloner.mode || 'linear') + '" data-cloner-count="' + instances.length + '" style="position:absolute;left:' + baseX + 'px;top:' + baseY + 'px">' + slots + '</div>';
+    };
+    return { local: wrapClones(localStartFrame), global: wrapClones(globalStartFrame + localStartFrame) };
   }
-  return { local, global };
+
+  return {
+    local: renderInner(localStartFrame, layerId, extraDelayFrames),
+    global: renderInner(globalStartFrame + localStartFrame, layerId, extraDelayFrames)
+  };
 }
 
 function documentHtml({ compositionId, title, width, height, duration, elements, background = '#101010', assetPrefix = './assets', camera = null }) {
@@ -240,7 +312,19 @@ function documentHtml({ compositionId, title, width, height, duration, elements,
     '   const mDuration=Math.max(0.001,Number(el.dataset.motionDuration||0.667));\n' +
     '   const requested=el.dataset.motionEase||"power3.out";\n' +
     '   const ease=allowed.includes(requested)?requested:"power3.out";\n' +
-    '   if(el.dataset.keyframes){\n' +
+    '   if(el.dataset.splitMode){\n' +
+    '     const units=el.querySelectorAll(".ms-split-unit");\n' +
+    '     const spPreset=el.dataset.splitPreset||"fade-up";\n' +
+    '     const spStagger=Math.max(0,Number(el.dataset.splitStagger||0.06));\n' +
+    '     const spDur=Math.max(0.05,Number(el.dataset.splitDuration||0.467));\n' +
+    '     const spStart=start+Number(el.dataset.splitDelay||0);\n' +
+    '     tl.set(el,{opacity:1},spStart);\n' +
+    '     if(units.length){\n' +
+    '       const fromVars=spPreset==="fade-up"||spPreset==="slide-up"?{opacity:0,y:28}:spPreset==="slide-left"?{opacity:0,x:32}:spPreset==="slide-right"?{opacity:0,x:-32}:spPreset==="zoom"?{opacity:0,scale:0.75}:spPreset==="rotate"?{opacity:0,rotation:-12}:{opacity:0};\n' +
+    '       const toVars={opacity:1,x:0,y:0,scale:1,rotation:0,duration:spDur,ease:ease,stagger:spStagger};\n' +
+    '       tl.fromTo(units,fromVars,toVars,spStart);\n' +
+    '     }\n' +
+    '   } else if(el.dataset.keyframes){\n' +
     '     const kfs=JSON.parse(el.dataset.keyframes);\n' +
     '     if(kfs.length){\n' +
     '       const first=kfs[0],init={};\n' +
@@ -267,6 +351,23 @@ function documentHtml({ compositionId, title, width, height, duration, elements,
     '   else if(motion==="zoom"){tl.fromTo(el,{opacity:0,scale:0.85},{opacity:1,scale:1,duration:mDuration,ease},start);}\n' +
     '   else if(motion==="rotate"){tl.fromTo(el,{opacity:0,rotation:-8},{opacity:1,rotation:0,duration:mDuration,ease},start);}\n' +
     '   else {tl.fromTo(el,{opacity:0},{opacity:1,duration:mDuration,ease},start);}\n' +
+    '   if(el.dataset.motionPath){\n' +
+    '     const pts=JSON.parse(el.dataset.motionPath);\n' +
+    '     const autoRot=el.dataset.motionPathAutorotate==="1";\n' +
+    '     if(pts.length>1){\n' +
+    '       const p0=pts[0];\n' +
+    '       const initP={x:p0.x,y:p0.y};\n' +
+    '       if(autoRot&&p0.rotation!==undefined)initP.rotation=p0.rotation;\n' +
+    '       tl.set(el,initP,start);\n' +
+    '       for(let i=1;i<pts.length;i++){\n' +
+    '         const prev=pts[i-1],cur=pts[i];\n' +
+    '         const segDur=Math.max(0.001,(cur.t-prev.t)*clipDuration);\n' +
+    '         const pVars={x:cur.x,y:cur.y,duration:segDur,ease:"none"};\n' +
+    '         if(autoRot&&cur.rotation!==undefined)pVars.rotation=cur.rotation;\n' +
+    '         tl.to(el,pVars,start+prev.t*clipDuration);\n' +
+    '       }\n' +
+    '     }\n' +
+    '   }\n' +
     '   if(exit){\n' +
     '     const exitDur=Math.min(mDuration,Math.max(0.05,clipDuration/3));\n' +
     '     const exitStart=Math.max(start,Number(el.dataset.start||0)+clipDuration-exitDur);\n' +
@@ -369,9 +470,16 @@ export async function compileHyperFramesProject(project, options = {}) {
       warnings.push({ code: 'NON_HYPERFRAMES_LAYER', sceneId: scene.id, layerId: layer.id, engine: hintedEngine, message: 'Layer is routed to another engine and is excluded from this HTML renderer.' });
       return null;
     }
-    if (!['text', 'shape', 'image', 'video', 'audio', 'chart', 'composite'].includes(layer.kind)) {
+    if (!['text', 'shape', 'image', 'video', 'audio', 'chart', 'composite', 'svg'].includes(layer.kind)) {
       warnings.push({ code: 'UNSUPPORTED_LAYER_KIND', sceneId: scene.id, layerId: layer.id, kind: layer.kind, message: 'This layer kind is not yet emitted by the HyperFrames adapter.' });
       return null;
+    }
+    if (layer.kind === 'svg') {
+      const hasStructured = layer.content && typeof layer.content === 'object' && !Array.isArray(layer.content) && (layer.content.svgText || layer.content.text !== undefined);
+      if (!hasStructured) {
+        warnings.push({ code: 'SVG_RAW_MARKUP_BLOCKED', sceneId: scene.id, layerId: layer.id, message: 'SVG layers require a structured content.svgText or content.text specification; raw markup is blocked.' });
+        return null;
+      }
     }
     const localStartFrame = Number(layer.startFrame ?? 0);
     if (layer.kind === 'composite') {
@@ -384,7 +492,7 @@ export async function compileHyperFramesProject(project, options = {}) {
         const childOut = await compileLayer(children[ci], scene, ci, globalStartFrame, extraDelayFrames + ci * stagger, groupX, groupY);
         if (childOut) { childrenMarkup.local.push(childOut.local); childrenMarkup.global.push(childOut.global); }
       }
-      return layerMarkup(layer, scene, index, localStartFrame, globalStartFrame, frameRate, null, false, displayFont, extraDelayFrames, childrenMarkup);
+      return layerMarkup(layer, scene, index, localStartFrame, globalStartFrame, frameRate, null, false, displayFont, extraDelayFrames, childrenMarkup, warnings);
     }
     let effectiveLayer = layer;
     if (layer.kind === 'text') {
@@ -444,7 +552,7 @@ export async function compileHyperFramesProject(project, options = {}) {
     const assetUri = ['image', 'video', 'audio'].includes(effectiveLayer.kind) ? await resolveAsset(effectiveLayer.assetId) : null;
     const needsAsset = ['image', 'video', 'audio'].includes(effectiveLayer.kind) && !assetUri;
     if (needsAsset && options.allowMissingAssetsAsPlaceholders === false) throw new Error('Required media asset is unavailable for layer ' + effectiveLayer.id + ' in scene ' + scene.id + '.');
-    return layerMarkup(effectiveLayer, scene, index, localStartFrame, globalStartFrame, frameRate, assetUri, needsAsset, displayFont, extraDelayFrames);
+    return layerMarkup(effectiveLayer, scene, index, localStartFrame, globalStartFrame, frameRate, assetUri, needsAsset, displayFont, extraDelayFrames, null, warnings);
   }
 
   for (const scene of selectedScenes) {

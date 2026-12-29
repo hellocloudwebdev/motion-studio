@@ -22,13 +22,22 @@ export const NAMED_EASINGS = Object.freeze({
   step: t => (t >= 1 ? 1 : 0)
 });
 
+export const TEXT_SPLIT_MODES = Object.freeze(['none', 'chars', 'words', 'lines']);
+export const CLONER_MODES = Object.freeze(['none', 'linear', 'grid', 'radial']);
+export const FINISHING_PRESET_IDS = Object.freeze(['glass', 'liquid', 'bloom', 'grain', 'chromatic-aberration']);
+
 export const EFFECT_PRESETS = Object.freeze([
   Object.freeze({ id: 'blur', name: 'Soft Blur', defaultParams: { radiusPx: 6 }, cssFilter: params => `blur(${Math.max(0, Number(params?.radiusPx ?? 6))}px)` }),
   Object.freeze({ id: 'glow', name: 'Soft Glow', defaultParams: { intensity: 1.2 }, cssFilter: params => `brightness(${100 + Math.round(Number(params?.intensity ?? 1.2) * 20)}%)` }),
   Object.freeze({ id: 'brightness', name: 'Brightness', defaultParams: { percent: 115 }, cssFilter: params => `brightness(${Math.max(0, Number(params?.percent ?? 115))}%)` }),
   Object.freeze({ id: 'contrast', name: 'Contrast', defaultParams: { percent: 120 }, cssFilter: params => `contrast(${Math.max(0, Number(params?.percent ?? 120))}%)` }),
   Object.freeze({ id: 'saturate', name: 'Saturate', defaultParams: { percent: 135 }, cssFilter: params => `saturate(${Math.max(0, Number(params?.percent ?? 135))}%)` }),
-  Object.freeze({ id: 'grayscale', name: 'Grayscale', defaultParams: { percent: 100 }, cssFilter: params => `grayscale(${Math.max(0, Math.min(100, Number(params?.percent ?? 100)))}%)` })
+  Object.freeze({ id: 'grayscale', name: 'Grayscale', defaultParams: { percent: 100 }, cssFilter: params => `grayscale(${Math.max(0, Math.min(100, Number(params?.percent ?? 100)))}%)` }),
+  Object.freeze({ id: 'glass', name: 'Glass Frost (GLSL)', stage: 'glsl-finishing', defaultParams: { intensity: 0.7 }, cssFilter: params => `blur(${Math.max(0, Math.round(Number(params?.intensity ?? 0.7) * 4))}px) brightness(108%)` }),
+  Object.freeze({ id: 'liquid', name: 'Liquid Sheen (GLSL)', stage: 'glsl-finishing', defaultParams: { intensity: 0.6 }, cssFilter: () => 'contrast(112%) saturate(125%)' }),
+  Object.freeze({ id: 'bloom', name: 'Soft Bloom (GLSL)', stage: 'glsl-finishing', defaultParams: { intensity: 0.8 }, cssFilter: params => `brightness(${108 + Math.round(Number(params?.intensity ?? 0.8) * 18)}%) contrast(108%)` }),
+  Object.freeze({ id: 'grain', name: 'Film Grain (GLSL)', stage: 'glsl-finishing', defaultParams: { amount: 0.35 }, cssFilter: () => 'contrast(105%)' }),
+  Object.freeze({ id: 'chromatic-aberration', name: 'Chromatic Shift (GLSL)', stage: 'glsl-finishing', defaultParams: { offset: 0.004 }, cssFilter: () => 'saturate(118%)' })
 ]);
 
 export const TRANSITION_TYPES = Object.freeze(['none', 'fade', 'wipe', 'slide-left', 'slide-right', 'zoom', 'blur']);

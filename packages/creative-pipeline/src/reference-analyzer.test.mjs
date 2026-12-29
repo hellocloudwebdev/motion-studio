@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { analyzeReferenceVideo, classifyPacing } from './reference-analyzer.mjs';
 import { normalizeIntake } from './index.mjs';
+import { resolveMediaExecutable } from '../../ffmpeg/src/resolve.mjs';
+const ffmpegBin = () => resolveMediaExecutable('ffmpeg').executable || 'ffmpeg';
 
 test('analyzeReferenceVideo detects dimensions, pacing, cuts and brightness while enforcing sourceRoot', async () => {
   assert.equal(classifyPacing(1.2), 'fast');
@@ -16,7 +18,7 @@ test('analyzeReferenceVideo detects dimensions, pacing, cuts and brightness whil
   try {
     const ref = path.join(root, 'ref.mp4');
     await new Promise((resolve, reject) => {
-      const child = spawn('ffmpeg', [
+      const child = spawn(ffmpegBin(), [
         '-hide_banner', '-loglevel', 'error', '-y',
         '-f', 'lavfi', '-i', 'color=c=0x111111:s=320x180:r=10:d=1',
         '-f', 'lavfi', '-i', 'color=c=0xeeeeee:s=320x180:r=10:d=1',

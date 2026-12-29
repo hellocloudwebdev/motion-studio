@@ -10,6 +10,10 @@ const CAMERA_MOVEMENTS = new Set(['static', 'push-in', 'pull-out', 'pan-left', '
 const STEM_KINDS = new Set(['narration', 'music', 'sfx', 'ambience', 'music-and-sfx', 'mix']);
 const AUDIO_CODECS = new Set(['aac', 'libmp3lame', 'libopus', 'pcm_s16le']);
 const TRACK_KINDS = new Set(['video', 'audio', 'graphics', 'text', 'effect', 'camera', '3d']);
+const SPLIT_TEXT_MODES = new Set(['chars', 'words', 'lines']);
+const CLONER_MODES = new Set(['linear', 'grid', 'radial']);
+const SAFE_SVG_PATH_RE = /^[MLHVCSQTAZmlhvcsqtaz0-9.,+\-\s]+$/;
+const FONT_AXIS_TAG_RE = /^[a-zA-Z0-9 ]{4}$/;
 const HEX_COLOR = /^#[0-9a-f]{3,8}$/i;
 // project.id and scene.id name filesystem workspaces and render artifacts, so
 // they are held to the same charset the adapters' safeId sanitization keeps
@@ -72,7 +76,10 @@ export function validateProject(project) {
       if (Number.isInteger(scene.durationFrames)) implicitSceneStart = Math.max(implicitSceneStart, sceneStart + scene.durationFrames);
       if (scene.camera !== undefined) {
         if (!scene.camera || typeof scene.camera !== 'object' || Array.isArray(scene.camera)) issues.push(issue('INVALID_SCENE_CAMERA', `${sp}.camera`, 'scene.camera must be an object when provided.'));
-        else if (scene.camera.movement !== undefined && !CAMERA_MOVEMENTS.has(scene.camera.movement)) issues.push(issue('INVALID_CAMERA_MOVEMENT', `${sp}.camera.movement`, `Unsupported camera movement: ${String(scene.camera.movement)}.`));
+        else {
+          if (scene.camera.movement !== undefined && !CAMERA_MOVEMENTS.has(scene.camera.movement)) issues.push(issue('INVALID_CAMERA_MOVEMENT', `${sp}.camera.movement`, `Unsupported camera movement: ${String(scene.camera.movement)}.`));
+          if (scene.camera.depthOfField !== undefined) validateDepthOfField(scene.camera.depthOfField, `${sp}.camera.depthOfField`, issues);
+        }
       }
       if (scene.markers !== undefined) validateMarkers(scene.markers, `${sp}.markers`, scene.durationFrames, issues);
       if (scene.tracks !== undefined) validateTracks(scene.tracks, `${sp}.tracks`, issues);
@@ -148,6 +155,10 @@ function validateLayer(layer, lp, parentDurationFrames, layerIds, issues) {
   const layerStart = layer.startFrame ?? 0, layerDuration = layer.durationFrames ?? parentDurationFrames;
   if (Number.isInteger(layerStart) && layerStart >= 0 && Number.isInteger(layerDuration) && Number.isInteger(parentDurationFrames) && layerStart + layerDuration > parentDurationFrames) issues.push(issue('LAYER_EXCEEDS_SCENE_DURATION', lp, 'Layer end frame exceeds its containing duration.'));
   if (layer.kind === 'text' && (!layer.typography || typeof layer.typography.family !== 'string' || !layer.typography.family.trim() || !(Number(layer.typography.sizePx) > 0))) issues.push(issue('TEXT_TYPOGRAPHY_INCOMPLETE', `${lp}.typography`, 'Text layers need a font family and positive sizePx.', 'warning'));
+  if (layer.typography?.splitText !== undefined) validateSplitText(layer.typography.splitText, `${lp}.typography.splitText`, issues);
+  if (layer.typography?.variationSettings !== undefined) validateVariationSettings(layer.typography.variationSettings, `${lp}.typography.variationSettings`, issues);
+  if (layer.motion?.path !== undefined) validateMotionPath(layer.motion.path, `${lp}.motion.path`, issues);
+  if (layer.cloner !== undefined) validateCloner(layer.cloner, `${lp}.cloner`, issues);
   if (layer.motion?.keyframes !== undefined) {
     if (!Array.isArray(layer.motion.keyframes)) issues.push(issue('INVALID_MOTION_KEYFRAMES', `${lp}.motion.keyframes`, 'motion.keyframes must be an array.'));
     else layer.motion.keyframes.forEach((kf, ki) => {
@@ -239,6 +250,82 @@ function validateExtensionsMap(extensions, basePath, issues) {
       }
     }
   }
+}
+
+function validateSplitText(split, basePath, issues) {
+  if (!split || typeof split !== 'object' || Array.isArray(split)) {
+    issues.push(issue('INVALID_SPLIT_TEXT', basePath, 'typography.splitText must be an object.'));
+    return;
+  }
+  if (!SPLIT_TEXT_MODES.has(split.mode)) issues.push(issue('INVALID_SPLIT_TEXT_MODE', `${basePath}.mode`, `splitText.mode must be chars, words, or lines; received ${String(split.mode)}.`));
+  if (split.staggerFrames !== undefined && (!Number.isInteger(split.staggerFrames) || split.staggerFrames < 0 || split.staggerFrames > 120)) issues.push(issue('INVALID_SPLIT_STAGGER', `${basePath}.staggerFrames`, 'splitText.staggerFrames must be an integer between 0 and 120.'));
+  if (split.durationFrames !== undefined && (!Number.isInteger(split.durationFrames) || split.durationFrames <= 0)) issues.push(issue('INVALID_SPLIT_DURATION', `${basePath}.durationFrames`, 'splitText.durationFrames must be a positive integer.'));
+  if (split.delayFrames !== undefined && (!Number.isInteger(split.delayFrames) || split.delayFrames < 0)) issues.push(issue('INVALID_SPLIT_DELAY', `${basePath}.delayFrames`, 'splitText.delayFrames must be a non-negative integer.'));
+}
+
+function validateVariationSettings(settings, basePath, issues) {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+    issues.push(issue('INVALID_VARIATION_SETTINGS', basePath, 'typography.variationSettings must be a plain object mapping 4-character OpenType axis tags to numbers.'));
+    return;
+  }
+  for (const [axis, value] of Object.entries(settings)) {
+    if (!FONT_AXIS_TAG_RE.test(axis)) issues.push(issue('INVALID_FONT_AXIS_TAG', `${basePath}.${axis}`, `Font variation axis "${axis}" must be a 4-character OpenType tag.`));
+    if (typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value) > 10000) issues.push(issue('INVALID_FONT_AXIS_VALUE', `${basePath}.${axis}`, `Font variation axis "${axis}" value must be a finite number within [-10000, 10000].`));
+  }
+}
+
+function validateMotionPath(pathSpec, basePath, issues) {
+  if (!pathSpec || typeof pathSpec !== 'object' || Array.isArray(pathSpec)) {
+    issues.push(issue('INVALID_MOTION_PATH', basePath, 'motion.path must be an object with a safe SVG path string (d) or points array.'));
+    return;
+  }
+  const hasD = typeof pathSpec.d === 'string' && pathSpec.d.trim().length > 0;
+  const hasPoints = Array.isArray(pathSpec.points);
+  if (!hasD && !hasPoints) issues.push(issue('MOTION_PATH_EMPTY', basePath, 'motion.path requires either d or points.'));
+  if (hasD && (!SAFE_SVG_PATH_RE.test(pathSpec.d.trim()) || !/[Mm]/.test(pathSpec.d) || pathSpec.d.length > 8192)) {
+    issues.push(issue('INVALID_MOTION_PATH_D', `${basePath}.d`, 'motion.path.d must use safe SVG path commands starting with M/m and stay under 8192 chars.'));
+  }
+  if (hasPoints) {
+    if (pathSpec.points.length < 2 || pathSpec.points.length > 200) issues.push(issue('INVALID_MOTION_PATH_POINTS', `${basePath}.points`, 'motion.path.points must contain 2 to 200 { x, y } points.'));
+    else pathSpec.points.forEach((pt, idx) => {
+      if (!pt || typeof pt !== 'object' || !Number.isFinite(Number(pt.x)) || !Number.isFinite(Number(pt.y))) {
+        issues.push(issue('INVALID_MOTION_PATH_POINT', `${basePath}.points[${idx}]`, 'Each motion path point needs finite numeric x and y.'));
+      }
+    });
+  }
+  if (pathSpec.autoRotate !== undefined && typeof pathSpec.autoRotate !== 'boolean') issues.push(issue('INVALID_MOTION_PATH_AUTOROTATE', `${basePath}.autoRotate`, 'motion.path.autoRotate must be boolean.'));
+  for (const field of ['startOffset', 'endOffset']) {
+    if (pathSpec[field] !== undefined && (typeof pathSpec[field] !== 'number' || !Number.isFinite(pathSpec[field]) || pathSpec[field] < 0 || pathSpec[field] > 1)) {
+      issues.push(issue('INVALID_MOTION_PATH_OFFSET', `${basePath}.${field}`, `${field} must be a number between 0 and 1.`));
+    }
+  }
+}
+
+function validateCloner(cloner, basePath, issues) {
+  if (!cloner || typeof cloner !== 'object' || Array.isArray(cloner)) {
+    issues.push(issue('INVALID_CLONER', basePath, 'cloner must be an object.'));
+    return;
+  }
+  if (!CLONER_MODES.has(cloner.mode)) issues.push(issue('INVALID_CLONER_MODE', `${basePath}.mode`, `cloner.mode must be linear, grid, or radial; received ${String(cloner.mode)}.`));
+  if (!Number.isInteger(cloner.count) || cloner.count < 1 || cloner.count > 500) issues.push(issue('INVALID_CLONER_COUNT', `${basePath}.count`, 'cloner.count must be an integer between 1 and 500.'));
+  if (cloner.staggerFrames !== undefined && (!Number.isInteger(cloner.staggerFrames) || cloner.staggerFrames < 0 || cloner.staggerFrames > 120)) issues.push(issue('INVALID_CLONER_STAGGER', `${basePath}.staggerFrames`, 'cloner.staggerFrames must be an integer between 0 and 120.'));
+  for (const field of ['spacingX', 'spacingY', 'spacingZ', 'radius', 'startAngle', 'endAngle', 'scaleStep', 'rotationStep', 'opacityStep', 'jitter']) {
+    if (cloner[field] !== undefined && (typeof cloner[field] !== 'number' || !Number.isFinite(cloner[field]))) {
+      issues.push(issue('INVALID_CLONER_PARAM', `${basePath}.${field}`, `cloner.${field} must be a finite number.`));
+    }
+  }
+  if (cloner.cols !== undefined && (!Number.isInteger(cloner.cols) || cloner.cols < 1 || cloner.cols > 100)) issues.push(issue('INVALID_CLONER_COLS', `${basePath}.cols`, 'cloner.cols must be an integer between 1 and 100.'));
+}
+
+function validateDepthOfField(dof, basePath, issues) {
+  if (!dof || typeof dof !== 'object' || Array.isArray(dof)) {
+    issues.push(issue('INVALID_DOF', basePath, 'camera.depthOfField must be an object.'));
+    return;
+  }
+  if (dof.enabled !== undefined && typeof dof.enabled !== 'boolean') issues.push(issue('INVALID_DOF_ENABLED', `${basePath}.enabled`, 'depthOfField.enabled must be boolean.'));
+  if (dof.focusDistance !== undefined && (typeof dof.focusDistance !== 'number' || !Number.isFinite(dof.focusDistance) || dof.focusDistance <= 0)) issues.push(issue('INVALID_DOF_FOCUS', `${basePath}.focusDistance`, 'depthOfField.focusDistance must be a positive finite number.'));
+  if (dof.aperture !== undefined && (typeof dof.aperture !== 'number' || !Number.isFinite(dof.aperture) || dof.aperture < 0 || dof.aperture > 1)) issues.push(issue('INVALID_DOF_APERTURE', `${basePath}.aperture`, 'depthOfField.aperture must be between 0 and 1.'));
+  if (dof.maxBlur !== undefined && (typeof dof.maxBlur !== 'number' || !Number.isFinite(dof.maxBlur) || dof.maxBlur < 0 || dof.maxBlur > 0.2)) issues.push(issue('INVALID_DOF_MAX_BLUR', `${basePath}.maxBlur`, 'depthOfField.maxBlur must be between 0 and 0.2.'));
 }
 
 function validateAudioCue(cue, at, issues, durationFrames, assets) {

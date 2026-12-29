@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, realpath, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { resolveMediaExecutable } from '../../ffmpeg/src/resolve.mjs';
 
 export function inside(root, target) {
   const relative = path.relative(root, target);
@@ -25,8 +26,11 @@ export async function prepareWorkspaceOutput({ projectRoot, outputPath, label = 
 }
 
 export function run(executable, args, { cwd, signal, timeoutMs = 120_000 } = {}) {
+  const actual = (executable === 'ffmpeg' || executable === 'ffprobe')
+    ? (resolveMediaExecutable(executable).executable || executable)
+    : executable;
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
+    const child = spawn(actual, args, { cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
     const timeout = setTimeout(() => child.kill(), timeoutMs);
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');

@@ -1,0 +1,50 @@
+/* Phase 12: MCP Governance modal styles */
+.mg-dialog {
+  width: min(720px, 92vw);
+  max-height: 84vh;
+  background: var(--bg-elevated, #121723);
+  color: var(--text, #e6edf7);
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  border-radius: 12px;
+  padding: 0;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+.mg-dialog::backdrop { background: rgba(2, 6, 23, 0.65); }
+.mg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+}
+.mg-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.mg-body { padding: 14px 18px 18px; overflow-y: auto; max-height: calc(84vh - 58px); display: flex; flex-direction: column; gap: 10px; }
+.mg-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.mg-tab {
+  font: inherit; font-size: 12.5px; padding: 6px 12px; border-radius: 7px; cursor: pointer;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14)); background: var(--bg-panel, #1b2232); color: var(--text, #e6edf7);
+}
+.mg-tab.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
+.mg-form { display: flex; flex-direction: column; gap: 8px; padding: 10px; background: var(--bg-panel, #182030); border-radius: 9px; border: 1px solid var(--border, rgba(255, 255, 255, 0.1)); }
+.mg-input { font: inherit; font-size: 12.5px; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--border, rgba(255, 255, 255, 0.16)); background: #0f1522; color: #e6edf7; }
+.mg-checks { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; }
+.mg-check { display: inline-flex; align-items: center; gap: 5px; }
+.mg-btn {
+  font: inherit; font-size: 12px; padding: 6px 10px; border-radius: 7px; cursor: pointer; align-self: flex-start;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14)); background: var(--bg-panel, #1b2232); color: var(--text, #e6edf7);
+}
+.mg-btn.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+.mg-btn.danger { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
+.mg-secret-once { padding: 10px; border-radius: 8px; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.4); font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
+.mg-secret-once code { word-break: break-all; font-size: 12px; color: #a7f3d0; }
+.mg-list { display: flex; flex-direction: column; gap: 8px; }
+.mg-card { padding: 10px 12px; border-radius: 9px; background: var(--bg-panel, #182030); border: 1px solid var(--border, rgba(255, 255, 255, 0.1)); display: flex; flex-direction: column; gap: 5px; }
+.mg-card-top { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; }
+.mg-badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(56, 189, 248, 0.15); color: #7dd3fc; }
+.mg-badge.revoked { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
+.mg-meta { font-size: 11.5px; color: var(--muted, #94a3b8); }
+.mg-empty { font-size: 12.5px; color: var(--muted, #94a3b8); margin: 8px 0; }
+.mg-status { font-size: 12px; color: #38bdf8; min-height: 15px; }
+.mg-subhead { font-size: 12.5px; margin: 10px 0 4px; color: #cbd5e1; }
+.mg-pre { margin: 0; padding: 10px; border-radius: 8px; background: rgba(0, 0, 0, 0.35); font-size: 11.5px; overflow: auto; white-space: pre-wrap; }
+.mg-resource-btn { text-align: left; font: inherit; font-size: 12px; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--border, rgba(255, 255, 255, 0.12)); background: var(--bg-panel, #182030); color: #7dd3fc; cursor: pointer; }

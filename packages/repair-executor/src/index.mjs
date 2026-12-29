@@ -1,3 +1,4 @@
+import { resolveMediaExecutable } from '../../ffmpeg/src/resolve.mjs';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { copyFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
@@ -199,7 +200,8 @@ function decodeFrameAt(input, atSeconds, outputPath, signal) {
   return new Promise(resolve => {
     (async () => {
       await mkdir(path.dirname(outputPath), { recursive: true });
-      const child = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-ss', Number(atSeconds).toFixed(3), '-i', input, '-frames:v', '1', '-update', '1', outputPath], {
+      const ffmpegBin = resolveMediaExecutable('ffmpeg').executable || 'ffmpeg';
+      const child = spawn(ffmpegBin, ['-hide_banner', '-loglevel', 'error', '-y', '-ss', Number(atSeconds).toFixed(3), '-i', input, '-frames:v', '1', '-update', '1', outputPath], {
         shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal
       });
       let failed = false;

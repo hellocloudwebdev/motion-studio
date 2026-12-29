@@ -70,6 +70,8 @@ export function createMotionStudioTools({
   modelsDir,
   env = process.env,
   secretStore = null,
+  approvalPublicKey = null,
+  consumedApprovals = null,
   doctorRunner = null,
   externalTools = []
 } = {}) {
@@ -467,9 +469,24 @@ export function createMotionStudioTools({
     {
       name: 'call_mcp_tool',
       risk: 'mcp-write',
-      description: 'Call a tool on any enabled MCP server (EffectCraft, FilmCraft, or external software). Requires approval.',
+      description: 'Call a tool on any enabled MCP server (EffectCraft, FilmCraft, or external software). Routed through the deny-by-default Ed25519 approval policy engine.',
       parameters: { type: 'object', required: ['serverId', 'toolName'], properties: { serverId: { type: 'string' }, toolName: { type: 'string' }, arguments: { type: 'object' } } },
-      execute: async ({ serverId, toolName, arguments: toolArgs = {} }) => callMcpServerTool(serverId, toolName, toolArgs, { configDir, repoRoot, projectsRoot, env, secretStore: store })
+      execute: async ({ serverId, toolName, arguments: toolArgs = {} }, ctx = {}) => {
+        const projectId = ctx?.session?.projectId || (typeof toolArgs?.projectId === 'string' ? toolArgs.projectId : null);
+        const runId = ctx?.runId || ctx?.session?.id || (typeof toolArgs?.runId === 'string' ? toolArgs.runId : null);
+        const signedApproval = typeof ctx?.signToolApproval === 'function'
+          ? ctx.signToolApproval({ projectId, runId, app: serverId, toolName, args: toolArgs })
+          : (ctx?.approval ?? null);
+        return callMcpServerTool(serverId, toolName, toolArgs, {
+          configDir, repoRoot, projectsRoot, env, secretStore: store,
+          approval: signedApproval,
+          projectId,
+          runId,
+          approvalPublicKey,
+          consumedApprovals: consumedApprovals ?? undefined,
+          forwardApproval: true
+        });
+      }
     }
   ];
 

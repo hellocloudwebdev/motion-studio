@@ -4,7 +4,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildClientMcpConfigs, deleteMcpServer, listMcpServers, probeMcpServer, saveMcpServer } from './mcp-hub.mjs';
+import { buildClientMcpConfigs, callMcpServerTool, deleteMcpServer, listMcpServers, probeMcpServer, saveMcpServer } from './mcp-hub.mjs';
+import { generateApprovalKeyPair } from '../../craft-mcp-client/src/index.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -84,6 +85,15 @@ test('mcp-hub probes the real motion-studio stdio MCP server and discovers all e
     for (const reqTool of ['video.list_projects', 'video.save_project', 'video.rename_project', 'video.delete_project', 'video.produce', 'video.doctor', 'video.list_skills', 'video.save_skill', 'video.delete_skill', 'video.list_mcp_servers', 'video.list_mcp_tools', 'video.call_mcp_tool']) {
       assert.ok(names.has(reqTool), 'Missing MCP tool: ' + reqTool);
     }
+
+    // callMcpServerTool denies mutations and unknown tools by default without a human-signed approval
+    const keys = generateApprovalKeyPair();
+    const denied = await callMcpServerTool('effectcraft', 'execute_command', { command: 'layer.newSolid' }, {
+      configDir: cfg, repoRoot: REPO_ROOT, secretStore: store, approvalPublicKey: keys.publicKeyPem
+    });
+    assert.equal(denied.isError, true);
+    assert.equal(denied.governanceGate, 'mcp-hub');
+    assert.match(denied.reason, /Human-signed approval/i);
   } finally {
     await rm(cfg, { recursive: true, force: true });
   }

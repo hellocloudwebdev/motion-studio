@@ -1,67 +1,83 @@
 import { spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
 import { access } from 'node:fs/promises';
 import { readdirSync } from 'node:fs';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import {
+  argumentDigest,
+  canonicalApprovalPayload,
+  createCraftOperationApproval,
+  createSignedToolApproval,
+  generateApprovalKeyPair,
+  resolveApprovalPublicKey,
+  stableStringify,
+  validateCraftOperationApproval,
+  validateSignedToolApproval
+} from './approval.mjs';
+import {
+  authorizeMcpToolCall,
+  classifyMcpToolCall,
+  isReadOnlyMcpTool
+} from './policy.mjs';
 
-// FilmCraft + EffectCraft MCP client (architecture pivot 2026-11-14: the
-// Adobe AE/Premiere stack is replaced by the open-source Storytold tools).
-// Both tools expose headless MCP servers over stdio through their CLIs as
-// `<app>-cli mcp` — so the same hardened client pattern applies: explicit
-// producer approval for every mutation, fixed argv, no shell, no arbitrary
-// code execution surface.
-// Launch-args note (2026-11-19, upstream source + live check on FilmCraft
-// 0.20.1): FilmCraft's CLI parser treats everything after `--` as plain
-// positionals, so the previously used `filmcraft-cli -- mcp` only worked by
-// accident and would silently demote any future flags (e.g. `-- --project x`)
-// into file arguments. The bare `mcp` subcommand is the canonical form for
-// both apps.
+export {
+  argumentDigest,
+  authorizeMcpToolCall,
+  canonicalApprovalPayload,
+  classifyMcpToolCall,
+  createCraftOperationApproval,
+  createSignedToolApproval,
+  generateApprovalKeyPair,
+  isReadOnlyMcpTool,
+  resolveApprovalPublicKey,
+  stableStringify,
+  validateCraftOperationApproval,
+  validateSignedToolApproval
+};
+
+// FilmCraft + EffectCraft MCP client (Storytold open-source Craft stack).
+// Supports both:
+//   - mode: 'live'     → drives the open desktop window (no --headless;
+//                        uses `--when-closed error` on EffectCraft v0.27+ /
+//                        FilmCraft v0.21+, or loopback `--bridge` on 0.24.1 /
+//                        0.20.1 where plain `mcp` silently starts headless).
+//   - mode: 'headless' → in-process headless MCP session for CI and batch runs.
+//
+// Security invariant: callTool is DENY BY DEFAULT. Only explicitly allowlisted
+// read-only tools execute without approval. Every mutation, export, delete,
+// script, UI interaction, and unknown tool requires BOTH allowEdits: true AND
+// a valid Ed25519 human-signed approval verified against the server public key.
 
 const CRAFT_APPS = new Set(['effectcraft', 'filmcraft']);
+const CRAFT_MODES = new Set(['live', 'headless']);
+const BRIDGE_PORT_PATTERN = /^\d{1,5}$/;
+const BRIDGE_LOOPBACK_PATTERN = /^127\.0\.0\.1:(\d{1,5})$/;
 
-function stableStringify(value) {
-  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
-  if (value && typeof value === 'object') return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + stableStringify(value[key])).join(',') + '}';
-  return JSON.stringify(value);
-}
-function argumentDigest(args) {
-  return createHash('sha256').update(stableStringify(args ?? {})).digest('hex');
-}
-
-export function createCraftOperationApproval({ projectId, runId, app, toolName, args = {}, approvedBy, now = Date.now(), expiresInMs = 600000 } = {}) {
-  if (!projectId || !runId || !CRAFT_APPS.has(app) || !toolName || !approvedBy?.trim()) {
-    throw new Error('Project, run, craft app, tool name and approving actor are required.');
+export function normalizeBridgeEndpoint(app, bridge) {
+  if (bridge === null || bridge === undefined || bridge === '') return null;
+  if (!CRAFT_APPS.has(app)) throw new Error('app must be effectcraft or filmcraft.');
+  const raw = String(bridge).trim();
+  let port = null;
+  if (BRIDGE_PORT_PATTERN.test(raw)) {
+    port = Number(raw);
+  } else {
+    const m = BRIDGE_LOOPBACK_PATTERN.exec(raw);
+    if (m) port = Number(m[1]);
   }
-  if (!Number.isFinite(expiresInMs) || expiresInMs <= 0 || expiresInMs > 3600000) throw new Error('Approval expiry must be between 1 ms and 1 hour.');
-  return {
-    approvalId: randomUUID(), approved: true, projectId, runId, app, toolName,
-    argumentsSha256: argumentDigest(args), approvedBy: approvedBy.trim(),
-    approvedAt: new Date(now).toISOString(), expiresAt: new Date(now + expiresInMs).toISOString()
-  };
-}
-
-export function validateCraftOperationApproval({ approval, projectId, runId, app, toolName, args = {}, now = Date.now() } = {}) {
-  if (!approval || approval.approved !== true) return { valid: false, reason: 'Explicit producer approval is required for craft-tool mutations.' };
-  if (approval.projectId !== projectId || approval.runId !== runId || approval.app !== app || approval.toolName !== toolName) {
-    return { valid: false, reason: 'Approval scope does not match this project, run, craft app and tool.' };
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('bridge must be a loopback port (1-65535) or 127.0.0.1:<port>.');
   }
-  if (approval.argumentsSha256 !== argumentDigest(args)) return { valid: false, reason: 'Tool arguments differ from the approved operation.' };
-  const approvedAt = Date.parse(approval.approvedAt), expiresAt = Date.parse(approval.expiresAt);
-  if (!approval.approvalId || !approval.approvedBy?.trim() || !Number.isFinite(approvedAt) || !Number.isFinite(expiresAt) || expiresAt <= approvedAt) {
-    return { valid: false, reason: 'Approval record is incomplete or has invalid timestamps.' };
-  }
-  if (approvedAt > now || expiresAt <= now) return { valid: false, reason: 'Approval has expired or is not yet valid.' };
-  return { valid: true, approvalId: approval.approvalId, approvedBy: approval.approvedBy };
+  // Verified against installed CLI --help:
+  //   effectcraft-cli 0.24.1: `--bridge PORT`
+  //   filmcraft-cli   0.20.1: `--bridge <127.0.0.1:PORT>`
+  return app === 'filmcraft' ? '127.0.0.1:' + port : String(port);
 }
 
 // Command resolution: the craft CLIs are external Rust binaries, not npm
 // packages. ENV overrides win (FILMCRAFT_CLI / EFFECTCRAFT_CLI) so hosts can
 // point at portable installs; the bare PATH-resolvable name comes second;
-// known per-user install roots come last. `resolveCraftCommand` probes the
-// candidates with fs and returns the first that exists; with none on disk it
-// returns the bare name so spawn surfaces a clear PATH error.
+// known per-user install roots come last.
 export function craftCommandCandidates({ app, env = process.env, platform = process.platform, home = null, systemUsersRoot = platform === 'win32' ? 'C:\\Users' : null } = {}) {
   if (!CRAFT_APPS.has(app)) throw new Error('app must be effectcraft or filmcraft.');
   const join = platform === 'win32' ? path.win32.join : path.posix.join;
@@ -74,9 +90,6 @@ export function craftCommandCandidates({ app, env = process.env, platform = proc
     for (const root of [env.LOCALAPPDATA, homeDir ? join(homeDir, 'AppData', 'Local') : '', homeDir ? join(homeDir, 'AppData', 'Roaming') : ''].filter(Boolean)) {
       list.push(join(root, 'Programs', app, 'bin', app + '-cli.exe'));
     }
-    // The ArtCraft launcher's per-user MSI layout installs into the profile
-    // root of the user who ran it — which is not always the current user
-    // (shared machines). Enumerate every profile directory.
     if (systemUsersRoot) {
       try {
         for (const entry of readdirSync(systemUsersRoot, { withFileTypes: true })) {
@@ -103,18 +116,11 @@ export async function resolveCraftCommand({ app, env = process.env, platform = p
   const candidates = craftCommandCandidates({ app, env, platform, home });
   const exists = probe || (async candidate => { try { await access(candidate); return true; } catch { return false; } });
   for (const candidate of candidates) if (await exists(candidate)) return candidate;
-  // With nothing on disk, fall back to the bare PATH-resolvable name so the
-  // eventual spawn surfaces a clear, honest "command not found" error.
   return app + '-cli' + (platform === 'win32' ? '.exe' : '');
 }
 
 const CAPABILITY_CACHE = new Map();
 
-// Probe the installed CLI's --help text once per executable so newer upstream
-// binaries automatically get `--headless` (plain `mcp` on EffectCraft v0.27+
-// and FilmCraft v0.21+ auto-attaches to an open GUI window) and file
-// confinement flags (`--automation-read-root` / `--automation-write-root`)
-// without breaking older binaries that do not advertise them yet.
 export function parseCraftCliCapabilities(helpText = '') {
   const text = String(helpText);
   return {
@@ -126,7 +132,8 @@ export function parseCraftCliCapabilities(helpText = '') {
     allowMissingEffects: /--allow-missing-effects\b/.test(text),
     listPresets: /--list-presets\b/.test(text),
     templateRender: /--template\b/.test(text),
-    whenClosed: /--when-closed\b/.test(text)
+    whenClosed: /--when-closed\b/.test(text),
+    bridge: /--bridge\b/.test(text)
   };
 }
 
@@ -151,63 +158,166 @@ function validateConfinementRoots(roots, label) {
   });
 }
 
-export function craftMcpArgs(app, { headless = false, autosave = false, readRoots, writeRoots } = {}) {
+export function resolveCraftMode({ mode = null, headless = null, env = process.env } = {}) {
+  if (mode !== null && mode !== undefined && mode !== '') {
+    const normalized = String(mode).trim().toLowerCase();
+    if (!CRAFT_MODES.has(normalized)) throw new Error('Craft mode must be "live" or "headless" (got ' + JSON.stringify(mode) + ').');
+    return normalized;
+  }
+  if (typeof headless === 'boolean') return headless ? 'headless' : 'live';
+  const envMode = typeof env?.MOTION_CRAFT_MODE === 'string' ? env.MOTION_CRAFT_MODE.trim().toLowerCase() : '';
+  if (envMode) {
+    if (!CRAFT_MODES.has(envMode)) throw new Error('MOTION_CRAFT_MODE must be "live" or "headless" (got ' + JSON.stringify(envMode) + ').');
+    return envMode;
+  }
+  return 'headless';
+}
+
+export function craftMcpArgs(app, {
+  mode = null,
+  headless = false,
+  autosave = false,
+  whenClosed = 'error',
+  bridge = null,
+  readRoots,
+  writeRoots,
+  capabilities = null
+} = {}) {
   if (!CRAFT_APPS.has(app)) throw new Error('app must be effectcraft or filmcraft.');
+  const effectiveMode = mode !== null && mode !== undefined ? resolveCraftMode({ mode }) : (headless ? 'headless' : 'headless');
+  const normalizedBridge = normalizeBridgeEndpoint(app, bridge);
+  if (effectiveMode === 'live' && headless === true && mode === null) {
+    throw new Error('Cannot combine mode: "live" with headless: true.');
+  }
+  if (whenClosed && !['launch', 'headless', 'error'].includes(whenClosed)) {
+    throw new Error('whenClosed must be launch, headless, or error.');
+  }
   const args = ['mcp'];
-  if (headless) args.push('--headless');
-  if (autosave && app === 'effectcraft') args.push('--autosave');
+  if (effectiveMode === 'live') {
+    // Live mode NEVER passes --headless.
+    if (normalizedBridge) {
+      if (capabilities && !capabilities.bridge) {
+        throw new Error('Installed ' + app + '-cli does not advertise --bridge support.');
+      }
+      args.push('--bridge', normalizedBridge);
+    } else if (capabilities && capabilities.whenClosed) {
+      // Newer upstream binaries (EffectCraft v0.27+, FilmCraft v0.21+) auto-attach
+      // to an open GUI window when --headless is omitted and honor --when-closed error.
+      args.push('--when-closed', whenClosed || 'error');
+    } else if (capabilities && !capabilities.whenClosed) {
+      throw new Error(
+        'Cannot start ' + app + ' in live mode: installed ' + app + '-cli does not support --when-closed (plain `mcp` would start headless). ' +
+        'Start ' + app + ' with `--control <port>` and pass bridge/' + (app === 'filmcraft' ? 'FILMCRAFT_BRIDGE' : 'EFFECTCRAFT_BRIDGE') + ', ' +
+        'or upgrade to a release with `--when-closed` (EffectCraft v0.27+ / FilmCraft v0.21+).'
+      );
+    } else {
+      // No capabilities object supplied: emit canonical modern live argv.
+      args.push('--when-closed', whenClosed || 'error');
+    }
+  } else {
+    if (headless || mode === 'headless') {
+      if (!capabilities || capabilities.headless) args.push('--headless');
+    }
+    if (autosave && app === 'effectcraft') {
+      if (!capabilities || capabilities.autosave) args.push('--autosave');
+    }
+  }
   for (const dir of validateConfinementRoots(readRoots, 'readRoots')) args.push('--automation-read-root', dir);
   for (const dir of validateConfinementRoots(writeRoots, 'writeRoots')) args.push('--automation-write-root', dir);
   return args;
 }
 
-// The craft tools ship no documented read-only/eval env switches (unlike the
-// old Adobe MCPs); mutation safety is enforced by the approval gate below, so
-// the environment passes through untouched — nothing to strip, nothing to fake.
 export function createCraftMcpEnvironment({ baseEnv = process.env } = {}) {
   return { ...baseEnv };
 }
 
-export async function connectCraftMcp({ app, allowEdits = false, command, args, headless = true, autosave = false, readRoots, writeRoots, capabilities = null, env = process.env, clientName = 'motion-studio', version = '0.6.0-alpha.1' } = {}) {
+export async function connectCraftMcp({
+  app,
+  mode = null,
+  allowEdits = false,
+  command,
+  args,
+  headless = null,
+  autosave = false,
+  whenClosed = 'error',
+  bridge = null,
+  readRoots,
+  writeRoots,
+  capabilities = null,
+  approvalPublicKey = null,
+  consumedApprovals = null,
+  env = process.env,
+  clientName = 'motion-studio',
+  version = '1.0.0-alpha.1',
+  transportFactory = null
+} = {}) {
   if (!CRAFT_APPS.has(app)) throw new Error('app must be effectcraft or filmcraft.');
+  const effectiveMode = resolveCraftMode({ mode, headless: mode === null ? headless : null, env });
+  const envBridge = app === 'filmcraft' ? env.FILMCRAFT_BRIDGE : env.EFFECTCRAFT_BRIDGE;
+  const effectiveBridge = bridge ?? (effectiveMode === 'live' ? envBridge : null);
   const executable = command ?? await resolveCraftCommand({ app, env });
   const detectedCaps = capabilities ?? (args ? parseCraftCliCapabilities('') : detectCraftCliCapabilities(executable));
   const resolvedArgs = args ?? craftMcpArgs(app, {
-    headless: Boolean(headless && detectedCaps.headless),
+    mode: effectiveMode,
+    headless: effectiveMode === 'headless',
     autosave: Boolean(autosave && detectedCaps.autosave),
+    whenClosed,
+    bridge: effectiveBridge,
     readRoots: detectedCaps.automationReadRoot ? readRoots : undefined,
-    writeRoots: detectedCaps.automationWriteRoot ? writeRoots : undefined
+    writeRoots: detectedCaps.automationWriteRoot ? writeRoots : undefined,
+    capabilities: detectedCaps
   });
-  const transport = new StdioClientTransport({
-    command: executable,
-    args: resolvedArgs,
-    env: createCraftMcpEnvironment({ baseEnv: env }),
-    stderr: 'pipe'
-  });
+  const usedApprovals = consumedApprovals ?? new Set();
+  const transport = transportFactory
+    ? transportFactory({ executable, args: resolvedArgs, env: createCraftMcpEnvironment({ baseEnv: env }) })
+    : new StdioClientTransport({
+      command: executable,
+      args: resolvedArgs,
+      env: createCraftMcpEnvironment({ baseEnv: env }),
+      stderr: 'pipe'
+    });
   const client = new Client({ name: clientName + '-' + app, version }, { capabilities: {} });
   await client.connect(transport);
   return {
     app,
+    mode: effectiveMode,
+    bridge: effectiveBridge ? normalizeBridgeEndpoint(app, effectiveBridge) : null,
     client,
     transport,
     launchArgs: resolvedArgs,
     capabilities: detectedCaps,
     async listTools() { return client.listTools(); },
-    async callTool(name, args = {}, options = {}) {
-      if (allowEdits) {
-        const check = validateCraftOperationApproval({ ...options, app, toolName: name, args });
-        if (!check.valid) throw new Error(check.reason);
+    async callTool(name, toolArgs = {}, options = {}) {
+      // Deny by default: allowlisted read-only tools execute freely; every
+      // mutation/export/delete/script/UI/unknown tool requires BOTH
+      // allowEdits === true AND a valid human-signed Ed25519 approval.
+      const decision = authorizeMcpToolCall({
+        serverId: app,
+        toolName: name,
+        args: toolArgs,
+        approval: options.approval ?? null,
+        projectId: options.projectId ?? null,
+        runId: options.runId ?? null,
+        publicKey: options.publicKey ?? approvalPublicKey,
+        env,
+        now: options.now,
+        consumedApprovals: usedApprovals,
+        consume: true,
+        readOnly: allowEdits !== true
+      });
+      if (!decision.allowed) {
+        const error = new Error(decision.reason);
+        error.code = 'APPROVAL_DENIED';
+        error.risk = decision.risk;
+        error.guidance = decision.guidance || null;
+        throw error;
       }
-      return client.callTool({ name, arguments: args });
+      return client.callTool({ name, arguments: toolArgs });
     },
     async close() { await client.close(); }
   };
 }
 
-// Connection verification stays tool-name-agnostic on purpose: both craft
-// CLIs are alpha and their tool surface evolves, so verification asserts a
-// live server advertising at least one tool, plus records the surface and
-// detected upstream CLI capabilities (headless, confinement, presets, etc.).
 export async function verifyCraftConnection({ app, ...options } = {}) {
   const connection = await connectCraftMcp({ ...options, app, allowEdits: false });
   try {
@@ -217,6 +327,8 @@ export async function verifyCraftConnection({ app, ...options } = {}) {
     return {
       serverConnected: true,
       app,
+      mode: connection.mode,
+      bridge: connection.bridge,
       toolCount: names.length,
       tools: names,
       launchArgs: connection.launchArgs,

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { access, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveMediaExecutable } from '../../ffmpeg/src/resolve.mjs';
 
 const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const WINDOWS_SAPI_SCRIPT = path.join(MODULE_ROOT, 'scripts', 'windows-sapi-speech.ps1');
@@ -30,8 +31,11 @@ export function resolveSpeechCommand(platform = process.platform, env = process.
 }
 
 export function run(executable, args, { cwd, signal, timeoutMs = 120_000 } = {}) {
+  const actual = (executable === 'ffmpeg' || executable === 'ffprobe')
+    ? (resolveMediaExecutable(executable).executable || executable)
+    : executable;
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
+    const child = spawn(actual, args, { cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
     const timeout = setTimeout(() => child.kill(), timeoutMs);
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');

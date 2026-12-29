@@ -14,6 +14,11 @@ import { assertValidSkillId, getSkill, listSkills } from './skills-manager.mjs';
 const DEFAULT_CONFIG_DIR = () => path.join(os.homedir(), '.motion-studio-secrets');
 
 export const BUILTIN_SKILL_METADATA = Object.freeze({
+  blender: {
+    version: '1.0.0', adapterId: 'motion.blender',
+    triggers: ['blender', 'cycles', 'eevee', 'geometry nodes', '3d render', 'rigid body', 'particles', 'glb', 'gltf', 'obj'],
+    requiredCapabilities: ['3d'], defaultEnabled: true, deprecated: false
+  },
   effectcraft: {
     version: '1.0.0', adapterId: 'motion.effectcraft',
     triggers: ['effectcraft', 'vfx', 'compositing', 'mask', 'matte', 'expression', 'ectemplate', 'roto', 'tracking'],

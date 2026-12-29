@@ -3,6 +3,12 @@
 // dark + light calibrated themes, full-height project-grouped thread sidebar,
 // centered floating composer, and collapsible right Preview / Files / QA drawer.
 
+import { buildAgentProfilesPane, buildIntegrationsPane, buildSkillsRegistryPane } from './settings-extensions.js';
+import { buildVisualEditor } from './editor.js';
+import { buildAiWorkspaceBar } from './ai-workspace-ext.js';
+import { mountRenderQueueButton } from './render-queue-ext.js';
+import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
+
 (() => {
   const TOKEN_KEY = 'ms_runtime_token';
   const THEME_KEY = 'ms_theme';
@@ -130,7 +136,14 @@
     lastError: null,
     lastNotice: null,
     projectSeq: 0,
-    sessionSeq: 0
+    sessionSeq: 0,
+    opLogOps: [],
+    craftSessions: [],
+    opLogStreamAbort: null,
+    opLogStreamProject: null,
+    engineFrameUrl: null,
+    engineFrameApp: 'effectcraft',
+    craftBridgeInputs: { effectcraft: '', filmcraft: '' }
   };
 
   const shell = document.getElementById('app');
@@ -843,10 +856,80 @@
   function persistWidth(key, value) {
     try { localStorage.setItem(key, String(Math.round(value))); } catch {}
   }
+  function stopOpLogStream() {
+    if (state.opLogStreamAbort) {
+      try { state.opLogStreamAbort.abort(); } catch {}
+      state.opLogStreamAbort = null;
+      state.opLogStreamProject = null;
+    }
+  }
+  async function ensureOpLogStream(projectId) {
+    if (!projectId || !state.token) { stopOpLogStream(); return; }
+    if (state.opLogStreamAbort && state.opLogStreamProject === projectId) return;
+    stopOpLogStream();
+    const ctrl = new AbortController();
+    state.opLogStreamAbort = ctrl;
+    state.opLogStreamProject = projectId;
+    try {
+      const res = await fetch('/api/op-log/stream?projectId=' + encodeURIComponent(projectId), {
+        headers: { authorization: 'Bearer ' + state.token, accept: 'text/event-stream' },
+        signal: ctrl.signal
+      });
+      if (!res.ok || !res.body) return;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let sep;
+        while ((sep = buf.indexOf('\n\n')) >= 0) {
+          const frame = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          let eventName = 'message';
+          const dataLines = [];
+          for (const line of frame.split(/\r?\n/)) {
+            if (line.startsWith(':')) continue;
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+          }
+          if (!dataLines.length) continue;
+          let payload;
+          try { payload = JSON.parse(dataLines.join('\n')); } catch { continue; }
+          if (eventName === 'snapshot') {
+            state.opLogOps = Array.isArray(payload.ops) ? payload.ops : [];
+            state.craftSessions = Array.isArray(payload.sessions) ? payload.sessions : [];
+          } else if (eventName === 'op' && payload.op) {
+            const idx = state.opLogOps.findIndex(o => o.opId === payload.op.opId);
+            if (idx >= 0) state.opLogOps[idx] = payload.op;
+            else state.opLogOps.push(payload.op);
+          } else if (eventName === 'session_state' && payload.projectId) {
+            const idx = state.craftSessions.findIndex(s => s.projectId === payload.projectId && s.app === payload.app);
+            if (idx >= 0) state.craftSessions[idx] = { ...state.craftSessions[idx], ...payload };
+            else state.craftSessions.push({ ...payload, connected: false });
+          }
+          const host = document.getElementById('activity-feed-host');
+          if (host && state.drawerTab === 'activity') refreshActivityFeed(host);
+          const cards = document.getElementById('craft-status-host');
+          if (cards && state.drawerTab === 'activity' && !cards.contains(document.activeElement)) {
+            refreshCraftCards(cards, projectId);
+          }
+        }
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        state.opLogStreamAbort = null;
+        state.opLogStreamProject = null;
+      }
+    }
+  }
   function setDrawerTab(tab) {
     const next = tab || null;
     if (next !== 'preview') stopPlayback();
     state.drawerTab = next;
+    if (next === 'activity' && state.activeProjectId) ensureOpLogStream(state.activeProjectId);
+    else if (next !== 'activity') stopOpLogStream();
     syncChrome(); render();
   }
   function openDialog(dlg) {
@@ -934,11 +1017,16 @@
     return node.scrollHeight - node.scrollTop - node.clientHeight <= threshold;
   }
 
+  let rqControl = null;
+  let mgControl = null;
+
   function syncChrome() {
     shell.classList.toggle('sb-closed', !state.sidebarOpen);
     sbOpenBtn.hidden = state.sidebarOpen;
     applyLayoutVars();
     syncMobileChrome();
+    rqControl?.setUnlocked(Boolean(state.token));
+    mgControl?.setUnlocked(Boolean(state.token));
 
     for (const b of document.querySelectorAll('[data-nav]')) {
       b.setAttribute('aria-current', b.dataset.nav === state.view ? 'page' : 'false');
@@ -1895,6 +1983,19 @@
     const hasDrawer = Boolean(state.drawerTab);
     const split = el('div', { class: 'codex-split' + (hasDrawer ? ' has-drawer' : '') });
     const pane = el('section', { class: 'thread-pane', 'aria-label': 'Agent thread' });
+    pane.appendChild(buildAiWorkspaceBar({
+      api,
+      toast,
+      state,
+      ensureSession,
+      sendMessage,
+      loadSessionById: id => selectSession(id),
+      onProjectUpdated: proj => {
+        state.activeProject = proj;
+        state.workbenchText = JSON.stringify(proj, null, 2);
+        state.workbenchDirty = false;
+      }
+    }));
 
     const s = state.activeSession;
     const msgs = s?.messages || [];
@@ -2046,8 +2147,100 @@
     if (hasDrawer && state.drawerTab === 'preview' && state.activeProject) requestAnimationFrame(syncPlayUi);
   }
 
+  function refreshCraftCards(host, projectId) {
+    const apps = ['effectcraft', 'filmcraft'];
+    const cards = apps.map(app => {
+      const sess = state.craftSessions.find(s => s.projectId === projectId && s.app === app) || {
+        projectId, app, mode: 'live', connected: false, paused: false, queueDepth: 0, unknownOutcomeCount: 0, lastHistoryStateId: null
+      };
+      const dotCls = sess.unknownOutcomeCount > 0 ? 'err' : (sess.connected ? (sess.paused ? '' : 'ok') : 'idle');
+      const statusLabel = sess.unknownOutcomeCount > 0
+        ? `${sess.unknownOutcomeCount} unknown`
+        : (sess.connected ? (sess.paused ? 'paused' : sess.mode) : 'offline');
+      const bridgeInput = el('input', {
+        type: 'text',
+        class: 'craft-bridge-input mono',
+        placeholder: app === 'filmcraft' ? 'Bridge 127.0.0.1:port' : 'Bridge port (e.g. 9877)',
+        value: state.craftBridgeInputs[app] || '',
+        'aria-label': `${app} live bridge endpoint`,
+        oninput: e => { state.craftBridgeInputs[app] = e.currentTarget.value.trim(); }
+      });
+      const callSess = (action, method = 'POST', body = undefined) => runAction(async () => {
+        const res = await api(method, `/api/craft/sessions/${encodeURIComponent(projectId)}/${app}/${action}`, body);
+        if (action === 'frame' && res?.base64) {
+          state.engineFrameApp = app;
+          state.engineFrameUrl = `data:${res.mimeType || 'image/png'};base64,${res.base64}`;
+          state.selectedMediaRel = '__engine_frame__';
+          setDrawerTab('preview');
+          toast(`Captured ${app} frame.`, 'ok');
+          return;
+        }
+        if (res?.session) {
+          const idx = state.craftSessions.findIndex(s => s.projectId === projectId && s.app === app);
+          if (idx >= 0) state.craftSessions[idx] = res.session;
+          else state.craftSessions.push(res.session);
+        }
+        if (res?.conflict) toast(res.reason || 'Undo refused: project modified externally.', 'err');
+        else if (action === 'reconcile') toast(`Inspected ${app}: ${res.reconciledCount || 0} reconciled.`, 'ok');
+        else if (action === 'undo' && res?.ok) toast(`Undid last AI step in ${app}.`, 'ok');
+        render();
+      });
+      return el('div', { class: 'craft-card' }, [
+        el('div', { class: 'craft-card-head' }, [
+          el('span', { style: 'display:flex;align-items:center;gap:6px;font-weight:600;font-size:12px' }, [el('span', { class: 'dot ' + dotCls }), app === 'effectcraft' ? 'EffectCraft' : 'FilmCraft']),
+          el('span', { class: 'tag ' + (sess.unknownOutcomeCount > 0 ? 'err' : (sess.connected && !sess.paused ? 'ok' : '')), text: statusLabel })
+        ]),
+        bridgeInput,
+        el('div', { class: 'dim mono', style: 'font-size:10.5px', text: `state: ${sess.lastHistoryStateId || '—'} · q: ${sess.queueDepth || 0}` }),
+        el('div', { class: 'craft-card-controls' }, [
+          sess.connected
+            ? el('button', { type: 'button', class: 'btn small', text: 'Disconnect', onclick: callSess('disconnect') })
+            : el('button', { type: 'button', class: 'btn small btn-primary', text: 'Connect live', onclick: callSess('connect', 'POST', { mode: 'live', bridge: state.craftBridgeInputs[app] || null }) }),
+          sess.paused
+            ? el('button', { type: 'button', class: 'btn small btn-ok', text: 'Resume', onclick: callSess('resume') })
+            : el('button', { type: 'button', class: 'btn small', text: 'Pause', onclick: callSess('pause') }),
+          el('button', { type: 'button', class: 'btn small', text: 'Undo AI', onclick: callSess('undo', 'POST', {}) }),
+          el('button', { type: 'button', class: 'btn small', text: 'Frame', onclick: callSess('frame', 'GET') }),
+          sess.unknownOutcomeCount > 0
+            ? el('button', { type: 'button', class: 'btn small btn-danger', text: 'Inspect', onclick: callSess('reconcile') })
+            : null
+        ])
+      ]);
+    });
+    host.replaceChildren(...cards);
+  }
+  function refreshActivityFeed(host) {
+    const ops = [...state.opLogOps].reverse();
+    if (!ops.length) {
+      host.replaceChildren(el('div', { class: 'empty-state', text: 'No Craft operations recorded yet.' }));
+      return;
+    }
+    const rows = ops.map(op => {
+      const tagCls = op.status === 'succeeded' ? 'ok'
+        : (op.status === 'unknown_outcome' || op.status === 'failed' || op.status === 'denied' ? 'err'
+          : (op.status === 'paused' || op.status === 'pending' ? 'warn' : ''));
+      return el('details', { class: 'op-row' }, [
+        el('summary', {}, [
+          el('span', { class: 'tag', text: op.app }),
+          el('span', { class: 'op-row-label', text: op.intentLabel || op.toolName }),
+          el('span', { class: 'tag ' + tagCls, text: op.status })
+        ]),
+        el('div', { class: 'op-row-body', text: JSON.stringify({
+          tool: op.toolName,
+          risk: op.risk,
+          approvedBy: op.approvedBy,
+          historyBefore: op.historyStateBefore,
+          historyAfter: op.historyStateAfter,
+          error: op.error,
+          args: op.args,
+          result: op.result
+        }, null, 2) })
+      ]);
+    });
+    host.replaceChildren(...rows);
+  }
   function buildDrawer() {
-    const titles = { preview: 'Preview', files: 'Files', qa: 'QA Checks' };
+    const titles = { preview: 'Preview', activity: 'Activity', files: 'Files', qa: 'QA Checks' };
     const head = el('div', { class: 'drawer-head' }, [
       el('span', { class: 'drawer-title', text: titles[state.drawerTab] || 'Inspector' }),
       el('button', { type: 'button', class: 'icon-btn', title: 'Close panel', 'aria-label': 'Close panel', onclick: () => setDrawerTab(null) }, svg(I.x, 14))
@@ -2060,7 +2253,9 @@
       const meta = projectMeta(proj);
       const cw = Math.max(1, Math.round(Number(meta.w) || 1920));
       const ch = Math.max(1, Math.round(Number(meta.h) || 1080));
-      const media = state.activeArtifacts.find(a => a.relPath === state.selectedMediaRel && (a.kind === 'video' || a.kind === 'image'));
+      const media = state.selectedMediaRel === '__engine_frame__' && state.engineFrameUrl
+        ? { kind: 'engine-frame', url: state.engineFrameUrl, name: state.engineFrameApp + ' frame' }
+        : state.activeArtifacts.find(a => a.relPath === state.selectedMediaRel && (a.kind === 'video' || a.kind === 'image'));
       const visualArtifacts = state.activeArtifacts.filter(a => a.kind === 'video' || a.kind === 'image');
       const box = el('div', { class: 'stage-box', style: `aspect-ratio:${cw}/${ch}` });
       if (media?.kind === 'video') {
@@ -2099,7 +2294,8 @@
             }
           }));
         }
-      } else if (media?.kind === 'image') box.appendChild(el('img', { src: media.url, alt: media.name || 'Rendered image' }));
+      } else if (media?.kind === 'engine-frame') box.appendChild(el('img', { src: media.url, class: 'engine-frame-img', alt: 'Live frame rendered by ' + state.engineFrameApp }));
+      else if (media?.kind === 'image') box.appendChild(el('img', { src: media.url, alt: media.name || 'Rendered image' }));
       else box.appendChild(el('canvas', { id: 'stage-canvas', role: 'img', 'aria-label': 'Live preview of the current scene' }));
       if (state.safeGuides) box.appendChild(el('div', { class: 'safe-overlay', 'aria-hidden': 'true' }, [el('div', { class: 'a' }), el('div', { class: 't' })]));
 
@@ -2119,11 +2315,16 @@
         syncPlayUi();
       });
 
-      const sourceRow = visualArtifacts.length ? el('div', { class: 'stage-sources', role: 'group', 'aria-label': 'Preview source' }, [
+      const sourceRow = (visualArtifacts.length || state.engineFrameUrl) ? el('div', { class: 'stage-sources', role: 'group', 'aria-label': 'Preview source' }, [
         el('button', {
           type: 'button', class: 'c-pill', 'aria-pressed': String(!media), 'data-focus-key': 'preview-source-canvas', text: 'Live canvas', title: 'Live preview rendered from the project IR',
           onclick: () => { if (!state.selectedMediaRel) return; stopPlayback(); state.selectedMediaRel = null; state.playFrame = 0; render(); }
         }),
+        state.engineFrameUrl ? el('button', {
+          type: 'button', class: 'c-pill', 'aria-pressed': String(state.selectedMediaRel === '__engine_frame__'), 'data-focus-key': 'preview-source-engine-frame',
+          text: `${state.engineFrameApp} frame`, title: 'Latest frame rendered by the live engine',
+          onclick: () => { stopPlayback(); state.selectedMediaRel = '__engine_frame__'; render(); }
+        }) : null,
         ...visualArtifacts.map(a => el('button', {
           type: 'button', class: 'c-pill source-pill', 'aria-pressed': String(state.selectedMediaRel === a.relPath),
           'data-focus-key': 'preview-source-' + a.relPath, text: a.name, title: 'Rendered output: ' + a.relPath,
@@ -2175,6 +2376,13 @@
           el('span', { class: 'mono dim', 'data-scene-meta': '', text: `${sc.durationFrames || 0}f · ${(sc.layers || []).map(l => l.kind || l.type || 'layer').join(', ')}` })
         ]));
       }
+    } else if (state.drawerTab === 'activity') {
+      ensureOpLogStream(state.activeProjectId);
+      const cardsHost = el('div', { id: 'craft-status-host', class: 'craft-status-grid' });
+      refreshCraftCards(cardsHost, state.activeProjectId);
+      const feedHost = el('div', { id: 'activity-feed-host', class: 'activity-feed' });
+      refreshActivityFeed(feedHost);
+      body.append(cardsHost, feedHost);
     } else if (state.drawerTab === 'files') {
       if (!state.activeArtifacts.length) body.appendChild(el('div', { class: 'empty-state', text: 'No renders or deliverables yet.' }));
       else for (const a of state.activeArtifacts) {
@@ -2317,7 +2525,27 @@
       onclick: e => withBusy(e.currentTarget, () => run(ep, lbl))
     });
     const outValid = state.workbenchOut?.valid ?? state.workbenchOut?.validation?.valid;
-    root.replaceChildren(el('div', { class: 'ir-layout' }, [
+    const wbMode = state.workbenchMode || 'visual';
+    const modeBar = el('div', { class: 'me-wb-tabs' }, [
+      el('button', { type: 'button', class: 'btn small', 'aria-pressed': String(wbMode === 'visual'), text: 'Visual Editor', onclick: () => { state.workbenchMode = 'visual'; renderWorkbench(); } }),
+      el('button', { type: 'button', class: 'btn small', 'aria-pressed': String(wbMode === 'json'), text: 'IR JSON', onclick: () => { state.workbenchMode = 'json'; renderWorkbench(); } })
+    ]);
+    if (wbMode === 'visual') {
+      const visual = buildVisualEditor({
+        project: state.activeProject,
+        projectId: state.activeProjectId,
+        api,
+        toast,
+        onProjectSaved: updated => {
+          state.activeProject = updated;
+          state.workbenchText = JSON.stringify(updated, null, 2);
+          state.workbenchDirty = false;
+        }
+      });
+      root.replaceChildren(el('div', { style: 'display:flex;flex-direction:column;height:100%;width:100%;min-height:0;min-width:0;max-width:100%;overflow:hidden;' }, [modeBar, visual]));
+      return;
+    }
+    root.replaceChildren(el('div', { style: 'display:flex;flex-direction:column;height:100%;min-height:0;' }, [modeBar, el('div', { class: 'ir-layout', style: 'flex:1;min-height:0;' }, [
       el('div', { class: 'ir-pane' }, [
         el('div', { class: 'ir-bar' }, [
           el('span', { class: 'mono', text: (state.activeProjectId ? `${state.activeProjectId}/project.json` : 'Unlinked IR') + (state.workbenchDirty ? ' • unsaved' : '') }),
@@ -2336,7 +2564,7 @@
         ]),
         el('pre', { class: 'ir-out', text: state.workbenchOut ? JSON.stringify(state.workbenchOut, null, 2) : 'Run Validate, Route, or QA.' })
       ])
-    ]));
+    ])]));
   }
 
   async function copyText(text, label = 'Copied.') {
@@ -2424,6 +2652,9 @@
       ]),
       el('div', {}, [
         el('div', { class: 'settings-lbl', text: 'System' }),
+        navItem('integrations', 'integrations', [el('span', { text: 'Integrations' })]),
+        navItem('skills-registry', 'skills-registry', [el('span', { text: 'Skills Manager' })]),
+        navItem('agent-profiles', 'agent-profiles', [el('span', { text: 'Agent Profiles' })]),
         navItem('models', 'models', [el('span', { text: 'Audio & Music Models' }), el('span', { class: 'dim mono', text: String((state.models?.models || []).length) })]),
         navItem('mcp', 'mcp', [el('span', { text: 'Skills & MCP' }), el('span', { class: 'dim mono', text: String(state.settingsInfo?.counts?.skills ?? '—') })]),
         navItem('engines', 'engines', [el('span', { text: 'Engines & Diagnostics' }), el('span', { class: 'dot ' + (state.doctor?.missing?.length ? '' : 'ok'), 'aria-hidden': 'true' })]),
@@ -2433,6 +2664,9 @@
     const body = el('div', { class: 'settings-body' });
     if (state.settingsTab === 'general') body.appendChild(buildGeneralPane());
     else if (state.settingsTab === 'shortcuts') body.appendChild(buildShortcutsPane());
+    else if (state.settingsTab === 'integrations') body.appendChild(buildIntegrationsPane({ api, toast, getActiveProjectId: () => state.activeProjectId }));
+    else if (state.settingsTab === 'skills-registry') body.appendChild(buildSkillsRegistryPane({ api, toast, getActiveProjectId: () => state.activeProjectId }));
+    else if (state.settingsTab === 'agent-profiles') body.appendChild(buildAgentProfilesPane({ api, toast }));
     else if (state.settingsTab === 'models') body.appendChild(buildModelsPane());
     else if (state.settingsTab === 'mcp') body.appendChild(buildMcpPane());
     else if (state.settingsTab === 'engines') body.appendChild(buildEnginesPane());
@@ -2600,11 +2834,10 @@
         ]),
         el('div', { class: 'endpoint-bar' }, [
           el('span', { class: 'tag mono', text: 'MCP Token' }),
-          el('code', { class: 'endpoint-url mono dim', text: info?.mcpTokenPersisted ? `Saved in ${info.secretBackend || 'vault'} (scoped to /mcp only)` : 'Session-only token (scoped to /mcp only)' }),
-          el('button', { type: 'button', class: 'btn small', text: 'Copy token', onclick: e => withBusy(e.currentTarget, async () => {
-            const res = await api('POST', '/api/mcp/token/reveal', {});
-            await copyText(res.token, 'MOTION_STUDIO_MCP_TOKEN copied to clipboard.');
-          }) }),
+          el('code', { class: 'endpoint-url mono dim', text: info?.mcpTokenPersisted ? `Legacy global token in ${info.secretBackend || 'vault'} (reveal disabled by default)` : 'Session-only legacy token (reveal disabled by default)' }),
+          el('button', { type: 'button', class: 'btn small', text: 'Scoped Tokens', onclick: () => {
+            if (mgControl?.open) mgControl.open();
+          } }),
           el('button', { type: 'button', class: 'btn small btn-danger', text: 'Rotate', onclick: e => withBusy(e.currentTarget, async () => {
             const ok = await confirmAction({
               title: 'Rotate MCP access token?',
@@ -3452,5 +3685,7 @@
       })();
     });
   }
+  rqControl = mountRenderQueueButton({ api, getProjectId: () => state.activeProjectId || '', isUnlocked: () => Boolean(state.token), toast });
+  mgControl = mountMcpGovernanceButton({ api, getProjectId: () => state.activeProjectId || '', isUnlocked: () => Boolean(state.token), toast });
   bootstrap();
 })();

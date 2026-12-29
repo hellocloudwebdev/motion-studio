@@ -2,6 +2,8 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { access, mkdir, stat, writeFile } from 'node:fs/promises';
 
+export { resolveMediaExecutable, probeMediaExecutableVersion, buildMediaBinaryCandidates } from './resolve.mjs';
+import { resolveMediaExecutable } from './resolve.mjs';
 // P3.3 deterministic audio-reactive analysis (frame-bound envelope contract).
 export { analyzeAudioEnvelope, downsampleEnvelope, envelopeToChartData } from './audio-reactive.mjs';
 // M1.3 platform export presets and safe subtitle-style helpers.
@@ -239,16 +241,24 @@ export function buildFinalizationPlan({ input, output, width, height, fps, durat
   return { executable: 'ffmpeg', args, input: inputs[0], inputs, output: target, expected: { width: Math.round(width), height: Math.round(height), fps, durationSeconds, videoCodec, audioCodec, audioBitrate: safeAudioBitrate || (audioCodec === 'aac' ? '192k' : null), audioSampleRate: safeAudioSampleRate || null, pixelFormat: safePixelFormat || (videoCodec === 'prores_ks' ? 'yuv422p10le' : 'yuv420p'), videoBitrate: safeVideoBitrate || null, maxrate: safeMaxrate || null, audioRequired, hasAudio: normalizedAudio.length > 0 }, audio: normalizedAudio, overlays: normalizedOverlays, subtitlePath: subtitlePath ? assertSafePath(subtitlePath, 'subtitle') : null, subtitleStyle: forceStyle, colorGrade: colorGradeFilter, lutPath };
 }
 
-export function runMediaCommand(executable, args, { cwd, signal, onProgress = () => {} } = {}) {
+export function runMediaCommand(executable, args, { cwd, signal, onProgress = () => {}, env = process.env } = {}) {
   if (!['ffmpeg', 'ffprobe'].includes(executable)) throw new Error('Only FFmpeg and FFprobe commands are permitted.');
   if (!Array.isArray(args) || args.some(arg => typeof arg !== 'string' || arg.includes('\0'))) throw new Error('Media command arguments must be safe strings.');
+  const resolved = resolveMediaExecutable(executable, { env });
+  const command = resolved.found ? resolved.executable : executable;
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
+    const child = spawn(command, args, { cwd, env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout += chunk; onProgress({ stream: 'stdout', text: chunk }); });
     child.stderr.on('data', chunk => { stderr += chunk; onProgress({ stream: 'stderr', text: chunk }); });
-    child.once('error', reject);
+    child.once('error', err => {
+      if (err?.code === 'ENOENT' && !resolved.found) {
+        reject(new Error(`${resolved.hint || `${executable} is unavailable.`}`));
+      } else {
+        reject(err);
+      }
+    });
     child.once('close', code => code === 0 ? resolve({ code, stdout, stderr }) : reject(new Error(executable + ' failed with exit code ' + code + '\n' + (stderr || stdout).slice(-8000))));
   });
 }

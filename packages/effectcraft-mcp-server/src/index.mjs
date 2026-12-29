@@ -10,7 +10,7 @@ import { createServer as createHttpServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createCraftOperationApproval, detectCraftCliCapabilities, resolveCraftCommand, validateCraftOperationApproval, verifyEffectCraftConnection } from '../../craft-mcp-client/src/index.mjs';
+import { createCraftOperationApproval, detectCraftCliCapabilities, resolveApprovalPublicKey, resolveCraftCommand, validateCraftOperationApproval, verifyEffectCraftConnection } from '../../craft-mcp-client/src/index.mjs';
 import { listEffectCatalog, parseJsonObjects, planEffectCraftScene, renderEffectCraftScene } from '../../effectcraft-adapter/src/index.mjs';
 import { inspectMedia, probeMedia } from '../../ffmpeg/src/index.mjs';
 import { validateProject } from '../../core/src/index.mjs';
@@ -54,12 +54,11 @@ const projectSchema = z.record(z.string(), z.unknown());
 const timeoutSchema = z.number().int().min(1000).max(MAX_TIMEOUT_MS).optional();
 const idPattern = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/);
 
-export function createEffectCraftApproval({ projectId, runId, toolName, args = {}, approvedBy, now = Date.now(), expiresInMs = 600000 } = {}) {
+export function createEffectCraftApproval({ projectId, runId, toolName, args = {}, approvedBy, privateKey, issuedBy = 'human-ui', singleUse = true, now = Date.now(), expiresInMs = 600000 } = {}) {
   // Approve the exact operation arguments the tool will receive, WITHOUT the
-  // approval field — including fields the schema fills by default. The gate
-  // digests the resolved arguments, so an approval over a different object is
-  // rejected.
-  return createCraftOperationApproval({ projectId, runId, app: 'effectcraft', toolName, args, approvedBy, now, expiresInMs });
+  // approval field — including fields the schema fills by default. Requires the
+  // Studio UI server's Ed25519 private key.
+  return createCraftOperationApproval({ projectId, runId, app: 'effectcraft', toolName, args, approvedBy, privateKey, issuedBy, singleUse, now, expiresInMs });
 }
 
 function resolveCommand({ env = process.env } = {}) {
@@ -77,7 +76,7 @@ function runEffectCraftCli(command, args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS,
     const timer = setTimeout(() => child.kill(), timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-200000); });
+    child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-2000000); });
     child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-20000); });
     child.once('error', error => { clearTimeout(timer); reject(error); });
     child.once('close', code => {
@@ -152,20 +151,34 @@ function jsonText(value) {
   return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
 }
 
-// Uniform producer-approval gate for mutating tools. Returns an isError
-// result explaining the governance gate, or null when the approval holds.
-function gateApproval({ approval, projectId, runId, toolName, opArgs }) {
-  const check = validateCraftOperationApproval({ approval, projectId, runId, app: 'effectcraft', toolName, args: opArgs });
-  if (check.valid) return null;
-  return {
-    isError: true,
-    content: [{ type: 'text', text: JSON.stringify({
-      ok: false,
-      governanceGate: 'effectcraft',
+// Uniform producer-approval gate for mutating/export tools. Returns an isError
+// result explaining the governance gate, or null when the Ed25519 signature holds.
+function createApprovalGate({ approvalPublicKey, env, consumedApprovals }) {
+  const resolvedKey = resolveApprovalPublicKey(approvalPublicKey, env);
+  return function gateApproval({ approval, projectId, runId, toolName, opArgs }) {
+    const check = validateCraftOperationApproval({
+      approval,
+      projectId,
+      runId,
+      app: 'effectcraft',
       toolName,
-      reason: check.reason,
-      guidance: 'Producer approval is required for EffectCraft mutations. Create one with createEffectCraftApproval({ projectId, runId, toolName: ' + JSON.stringify(toolName) + ', args: <the exact operation arguments without approval>, approvedBy: <producer> }) (from @motion-studio/effectcraft-mcp-server, wrapping createCraftOperationApproval) and pass it as the approval field. The args digest is stable-stringified with sorted keys over the resolved operation arguments.'
-    }, null, 2) }]
+      args: opArgs,
+      publicKey: resolvedKey,
+      env,
+      consumedApprovals,
+      consume: true
+    });
+    if (check.valid) return null;
+    return {
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify({
+        ok: false,
+        governanceGate: 'effectcraft',
+        toolName,
+        reason: check.reason,
+        guidance: 'Human-signed approval is required for EffectCraft mutations and exports. Request approval in the Motion Studio UI (POST /api/approvals/issue); unsigned or self-issued approvals are rejected.'
+      }, null, 2) }]
+    };
   };
 }
 
@@ -218,8 +231,9 @@ function projectPaths(id) {
   return { root, source: path.join(root, 'project.json'), renders: path.join(root, 'renders') };
 }
 
-export function buildEffectCraftServer() {
+export function buildEffectCraftServer({ approvalPublicKey = null, env = process.env, consumedApprovals = new Set() } = {}) {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
+  const gateApproval = createApprovalGate({ approvalPublicKey, env, consumedApprovals });
 
   server.tool('effectcraft.check_engine', 'Resolve the effectcraft-cli executable and verify the headless EffectCraft MCP connection (auto-passing --headless and optional --automation-read-root / --automation-write-root confinement when supported). Read-only. Fails closed with install guidance when the engine is missing.', {
     readRoots: z.array(z.string().min(1)).optional(),
@@ -364,7 +378,8 @@ export function buildEffectCraftServer() {
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: !result.verified };
   });
 
-  server.tool('effectcraft.render_comp', 'Render a saved .ecproj comp (' + RENDER_FORMATS.join('|') + ') with the full render flag surface (fps, resolution, quality, channels, bitrate, ProRes profile, range) and independently verify the artifact with FFprobe plus a sha256 receipt. Fail-closed: isError when unverified.', {
+  server.tool('effectcraft.render_comp', 'Render a saved .ecproj comp (' + RENDER_FORMATS.join('|') + ') with the full render flag surface (fps, resolution, quality, channels, bitrate, ProRes profile, range) and independently verify the artifact with FFprobe plus a sha256 receipt. Requires human-signed approval. Fail-closed: isError when unverified.', {
+    approval: projectSchema.optional(), projectId: z.string().min(1), runId: z.string().min(1),
     projectPath: z.string().min(1),
     compId: z.string().min(1).max(200),
     outputPath: z.string().min(1),
@@ -378,7 +393,10 @@ export function buildEffectCraftServer() {
     start: z.number().min(0).max(86400).optional(),
     end: z.number().min(0).max(86400).optional(),
     timeoutMs: timeoutSchema
-  }, async ({ projectPath, compId, outputPath, format, fps, resolution, quality, channels, bitrate, proresProfile, start, end, timeoutMs }) => {
+  }, async ({ approval, projectId, runId, projectPath, compId, outputPath, format, fps, resolution, quality, channels, bitrate, proresProfile, start, end, timeoutMs }) => {
+    const opArgs = { projectId, runId, projectPath, compId, outputPath, format, fps, resolution, quality, channels, bitrate, proresProfile, start, end, timeoutMs };
+    const gated = gateApproval({ approval, projectId, runId, toolName: 'effectcraft.render_comp', opArgs });
+    if (gated) return gated;
     const command = await resolveCommand();
     const resolvedProject = requireExistingFile(projectPath, 'The .ecproj project path');
     const resolvedOutput = validateOutputPath(outputPath, 'The render output path');
@@ -682,7 +700,8 @@ export function buildEffectCraftServer() {
     });
   });
 
-  server.tool('effectcraft.render_queue', 'Queue 1–10 comp renders through the engine render queue (renderQueue.add per job, then renderQueue.render) and independently verify every artifact with FFprobe plus a sha256 receipt. Fail-closed: isError when any output is unverified.', {
+  server.tool('effectcraft.render_queue', 'Queue 1–10 comp renders through the engine render queue (renderQueue.add per job, then renderQueue.render) and independently verify every artifact with FFprobe plus a sha256 receipt. Requires human-signed approval. Fail-closed: isError when any output is unverified.', {
+    approval: projectSchema.optional(), projectId: z.string().min(1), runId: z.string().min(1),
     projectPath: z.string().min(1),
     jobs: z.array(z.object({
       compId: z.string().min(1),
@@ -691,7 +710,10 @@ export function buildEffectCraftServer() {
       resolution: z.enum(['full', 'half', 'third', 'quarter']).optional()
     })).min(1).max(10),
     timeoutMs: timeoutSchema
-  }, async ({ projectPath, jobs, timeoutMs }) => {
+  }, async ({ approval, projectId, runId, projectPath, jobs, timeoutMs }) => {
+    const opArgs = { projectId, runId, projectPath, jobs, timeoutMs };
+    const gated = gateApproval({ approval, projectId, runId, toolName: 'effectcraft.render_queue', opArgs });
+    if (gated) return gated;
     const command = await resolveCommand();
     const resolvedProject = requireExistingFile(projectPath, 'The .ecproj project path');
     const resolvedJobs = jobs.map(job => ({ ...job, outputPath: validateOutputPath(job.outputPath, 'The render output path for comp ' + job.compId) }));
@@ -740,14 +762,18 @@ export function buildEffectCraftServer() {
     return { ...jsonText(receipt), isError: !allVerified };
   });
 
-  server.tool('effectcraft.export_lottie', 'Export a saved .ecproj comp as Lottie JSON (.json/.lottie) via file.exportLottie, then verify the artifact exists, parses as JSON and record its sha256. Sandboxed artifact generation; read-only for the project.', {
+  server.tool('effectcraft.export_lottie', 'Export a saved .ecproj comp as Lottie JSON (.json/.lottie) via file.exportLottie, then verify the artifact exists, parses as JSON and record its sha256. Requires human-signed approval.', {
+    approval: projectSchema.optional(), projectId: z.string().min(1), runId: z.string().min(1),
     projectPath: z.string().min(1),
     compId: z.string().min(1),
     outputPath: z.string().min(1),
     includeExpressions: z.boolean().default(false),
     textAsShapes: z.boolean().default(false),
     timeoutMs: timeoutSchema
-  }, async ({ projectPath, compId, outputPath, includeExpressions, textAsShapes, timeoutMs }) => {
+  }, async ({ approval, projectId, runId, projectPath, compId, outputPath, includeExpressions, textAsShapes, timeoutMs }) => {
+    const opArgs = { projectId, runId, projectPath, compId, outputPath, includeExpressions, textAsShapes, timeoutMs };
+    const gated = gateApproval({ approval, projectId, runId, toolName: 'effectcraft.export_lottie', opArgs });
+    if (gated) return gated;
     const command = await resolveCommand();
     const resolvedProject = requireExistingFile(projectPath, 'The .ecproj project path');
     const resolvedOutput = validateOutputPath(outputPath, 'The Lottie output path');
@@ -776,13 +802,17 @@ export function buildEffectCraftServer() {
     });
   });
 
-  server.tool('effectcraft.export_timeline', 'Export a saved .ecproj comp as a timeline interchange file (file.exportTimeline: fcpxml|xml|otio|edl), then verify it exists, is non-empty and (for fcpxml/xml) starts with the XML declaration. Sandboxed artifact generation; read-only for the project.', {
+  server.tool('effectcraft.export_timeline', 'Export a saved .ecproj comp as a timeline interchange file (file.exportTimeline: fcpxml|xml|otio|edl), then verify it exists, is non-empty and (for fcpxml/xml) starts with the XML declaration. Requires human-signed approval.', {
+    approval: projectSchema.optional(), projectId: z.string().min(1), runId: z.string().min(1),
     projectPath: z.string().min(1),
     compId: z.string().min(1).optional(),
     outputPath: z.string().min(1),
     format: z.enum(TIMELINE_EXPORT_FORMATS).default('fcpxml'),
     timeoutMs: timeoutSchema
-  }, async ({ projectPath, compId, outputPath, format, timeoutMs }) => {
+  }, async ({ approval, projectId, runId, projectPath, compId, outputPath, format, timeoutMs }) => {
+    const opArgs = { projectId, runId, projectPath, compId, outputPath, format, timeoutMs };
+    const gated = gateApproval({ approval, projectId, runId, toolName: 'effectcraft.export_timeline', opArgs });
+    if (gated) return gated;
     const command = await resolveCommand();
     const resolvedProject = requireExistingFile(projectPath, 'The .ecproj project path');
     const resolvedOutput = validateOutputPath(outputPath, 'The timeline output path');
@@ -840,14 +870,18 @@ export function buildEffectCraftServer() {
     });
   });
 
-  server.tool('effectcraft.render_template', 'Render an EffectCraft .ectemplate instance (--template with optional JSON values) and independently verify the artifact with FFprobe (or PNG check for format png) plus a sha256 receipt. Uses --allow-missing-effects only when explicitly enabled and supported by the CLI. Fail-closed: isError when unverified.', {
+  server.tool('effectcraft.render_template', 'Render an EffectCraft .ectemplate instance (--template with optional JSON values) and independently verify the artifact with FFprobe (or PNG check for format png) plus a sha256 receipt. Requires human-signed approval. Fail-closed: isError when unverified.', {
+    approval: projectSchema.optional(), projectId: z.string().min(1), runId: z.string().min(1),
     templatePath: z.string().min(1),
     outputPath: z.string().min(1),
     values: z.record(z.string(), z.unknown()).optional(),
     format: z.enum([...RENDER_FORMATS, 'png']).default('h264'),
     allowMissingEffects: z.boolean().default(false),
     timeoutMs: timeoutSchema
-  }, async ({ templatePath, outputPath, values, format, allowMissingEffects, timeoutMs }) => {
+  }, async ({ approval, projectId, runId, templatePath, outputPath, values, format, allowMissingEffects, timeoutMs }) => {
+    const opArgs = { projectId, runId, templatePath, outputPath, values, format, allowMissingEffects, timeoutMs };
+    const gated = gateApproval({ approval, projectId, runId, toolName: 'effectcraft.render_template', opArgs });
+    if (gated) return gated;
     const command = await resolveCommand();
     const resolvedTemplate = requireExistingFile(templatePath, 'The .ectemplate path');
     if (path.extname(resolvedTemplate).toLowerCase() !== '.ectemplate') throw new Error('templatePath must point to a .ectemplate file.');

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readdir, lstat } from 'node:fs/promises';
 import path from 'node:path';
+import { resolveMediaExecutable } from '../../ffmpeg/src/resolve.mjs';
 import { spawn } from 'node:child_process';
 
 const MIME = {
@@ -201,7 +202,7 @@ export function approveAssetRights(registry, { assetId, actor, license, usageSco
 
 export async function probeAsset(assetPath, options = {}) {
   const absolutePath = path.resolve(assetPath);
-  const executable = options.ffprobePath || 'ffprobe';
+  const executable = options.ffprobePath || resolveMediaExecutable('ffprobe').executable || 'ffprobe';
   const args = ['-v','error','-show_streams','-show_format','-of','json',absolutePath];
   return await new Promise((resolve, reject) => {
     const child = spawn(executable, args, { shell: false, windowsHide: true, stdio: ['ignore','pipe','pipe'] });

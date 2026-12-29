@@ -10,7 +10,7 @@ import { createServer as createHttpServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createCraftOperationApproval, resolveCraftCommand, validateCraftOperationApproval, verifyFilmcraftConnection } from '../../craft-mcp-client/src/index.mjs';
+import { createCraftOperationApproval, resolveApprovalPublicKey, resolveCraftCommand, validateCraftOperationApproval, verifyFilmcraftConnection } from '../../craft-mcp-client/src/index.mjs';
 import { applyFilmCraftTransition, importInterchangeIntoFilmCraft } from '../../editorial-interchange/src/filmcraft-commands.mjs';
 import { buildProbePlan, inspectMedia, probeMedia, runMediaCommand } from '../../ffmpeg/src/index.mjs';
 import { createEditorialAssembly } from '../../editorial-assembly/src/index.mjs';
@@ -33,12 +33,11 @@ const TOKEN_HEADER = 'x-motion-studio-token';
 const projectSchema = z.record(z.string(), z.unknown());
 const timeoutSchema = z.number().int().min(1000).max(MAX_TIMEOUT_MS).optional();
 
-export function createFilmcraftApproval({ projectId, runId, toolName, args = {}, approvedBy, now = Date.now(), expiresInMs = 600000 } = {}) {
+export function createFilmcraftApproval({ projectId, runId, toolName, args = {}, approvedBy, privateKey, issuedBy = 'human-ui', singleUse = true, now = Date.now(), expiresInMs = 600000 } = {}) {
   // Approve the exact operation arguments the tool will receive, WITHOUT the
-  // approval field — including fields the schema fills by default (track,
-  // clipOrdinal, effect, frames, save, noAudio, format). The gate digests the
-  // resolved arguments, so an approval over a different object is rejected.
-  return createCraftOperationApproval({ projectId, runId, app: 'filmcraft', toolName, args, approvedBy, now, expiresInMs });
+  // approval field — including fields the schema fills by default. Requires the
+  // Studio UI server's Ed25519 private key.
+  return createCraftOperationApproval({ projectId, runId, app: 'filmcraft', toolName, args, approvedBy, privateKey, issuedBy, singleUse, now, expiresInMs });
 }
 
 function resolveCommand({ env = process.env } = {}) {
@@ -87,7 +86,7 @@ function runFilmcraftCli(command, args, { timeoutMs = DEFAULT_TIMEOUT_MS, signal
     const timer = setTimeout(() => child.kill(), timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-200000); });
+    child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-2000000); });
     child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-20000); });
     child.once('error', error => { clearTimeout(timer); reject(error); });
     child.once('close', code => {
@@ -139,20 +138,34 @@ function jsonText(value) {
   return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
 }
 
-// Uniform producer-approval gate for mutating tools. Returns an isError
-// result explaining the governance gate, or null when the approval holds.
-function gateApproval({ approval, projectId, runId, toolName, opArgs }) {
-  const check = validateCraftOperationApproval({ approval, projectId, runId, app: 'filmcraft', toolName, args: opArgs });
-  if (check.valid) return null;
-  return {
-    isError: true,
-    content: [{ type: 'text', text: JSON.stringify({
-      ok: false,
-      governanceGate: 'filmcraft',
+// Uniform producer-approval gate for mutating/export tools. Returns an isError
+// result explaining the governance gate, or null when the Ed25519 signature holds.
+function createApprovalGate({ approvalPublicKey, env, consumedApprovals }) {
+  const resolvedKey = resolveApprovalPublicKey(approvalPublicKey, env);
+  return function gateApproval({ approval, projectId, runId, toolName, opArgs }) {
+    const check = validateCraftOperationApproval({
+      approval,
+      projectId,
+      runId,
+      app: 'filmcraft',
       toolName,
-      reason: check.reason,
-      guidance: 'Producer approval is required for FilmCraft mutations. Create one with createFilmcraftApproval({ projectId, runId, toolName: ' + JSON.stringify(toolName) + ', args: <the exact operation arguments without approval>, approvedBy: <producer> }) (from @motion-studio/filmcraft-mcp-server, wrapping createCraftOperationApproval) and pass it as the approval field. The args digest is stable-stringified with sorted keys over the resolved operation arguments.'
-    }, null, 2) }]
+      args: opArgs,
+      publicKey: resolvedKey,
+      env,
+      consumedApprovals,
+      consume: true
+    });
+    if (check.valid) return null;
+    return {
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify({
+        ok: false,
+        governanceGate: 'filmcraft',
+        toolName,
+        reason: check.reason,
+        guidance: 'Human-signed approval is required for FilmCraft mutations and exports. Request approval in the Motion Studio UI (POST /api/approvals/issue); unsigned or self-issued approvals are rejected.'
+      }, null, 2) }]
+    };
   };
 }
 
@@ -274,8 +287,9 @@ async function probeMediaStreams(file, options = {}) {
   };
 }
 
-export function buildFilmcraftServer() {
+export function buildFilmcraftServer({ approvalPublicKey = null, env = process.env, consumedApprovals = new Set() } = {}) {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
+  const gateApproval = createApprovalGate({ approvalPublicKey, env, consumedApprovals });
 
   server.tool('filmcraft.check_engine', 'Resolve the filmcraft-cli executable and verify the headless FilmCraft MCP connection. Read-only. Fails closed with install guidance when the engine is missing.', {
   }, async () => {
@@ -851,13 +865,17 @@ export function buildFilmcraftServer() {
     }
   });
 
-  server.tool('filmcraft.export_captions', 'Export captions of the SAVED-ACTIVE sequence of a project to srt|vtt|scc|mcc|stl|ttml|dfxp (captions.export has no sequence parameter — to target another sequence, activate and save it first, e.g. via filmcraft.run_command). The artifact is verified (exists, non-empty, parseable header for srt/vtt) with a sha256 receipt. Sandboxed artifact generation; read-only for the project.', {
+  server.tool('filmcraft.export_captions', 'Export captions of the SAVED-ACTIVE sequence of a project to srt|vtt|scc|mcc|stl|ttml|dfxp. Requires human-signed approval.', {
+    approval: projectSchema.optional(), projectId: z.string().min(1), runId: z.string().min(1),
     projectPath: z.string().min(1),
     outputPath: z.string().min(1),
     format: z.enum(['srt', 'vtt', 'scc', 'mcc', 'stl', 'ttml', 'dfxp']).default('srt'),
     track: z.number().int().optional(),
     timeoutMs: timeoutSchema
-  }, async ({ projectPath, outputPath, format, track, timeoutMs }) => {
+  }, async ({ approval, projectId, runId, projectPath, outputPath, format, track, timeoutMs }) => {
+    const opArgs = { projectId, runId, projectPath, outputPath, format, track, timeoutMs };
+    const gated = gateApproval({ approval, projectId, runId, toolName: 'filmcraft.export_captions', opArgs });
+    if (gated) return gated;
     const command = await resolveCommand();
     const resolvedProject = requireExistingFile(projectPath, 'The .fcproj project path');
     const resolvedOutput = validateOutputPath(outputPath, 'The caption output path');
@@ -876,13 +894,17 @@ export function buildFilmcraftServer() {
     return jsonText({ ok: true, projectPath: resolvedProject, outputPath: resolvedOutput, format, track: track ?? null, export: receipt, artifact: { path: resolvedOutput, byteSize: info.size, sha256: await sha256File(resolvedOutput) } });
   });
 
-  server.tool('filmcraft.export_frame', 'Export one frame of the SAVED-ACTIVE sequence to png|jpeg|tiff|bmp at a timeline second (file.exportFrame in a session without saveAs — only the image file is written). The artifact is verified (exists, non-empty) with a sha256 receipt. Sandboxed artifact generation; read-only for the project.', {
+  server.tool('filmcraft.export_frame', 'Export one frame of the SAVED-ACTIVE sequence to png|jpeg|tiff|bmp at a timeline second. Requires human-signed approval.', {
+    approval: projectSchema.optional(), projectId: z.string().min(1), runId: z.string().min(1),
     projectPath: z.string().min(1),
     outputPath: z.string().min(1),
     format: z.enum(['png', 'jpeg', 'tiff', 'bmp']).default('png'),
     seconds: z.number().min(0).max(86400).optional(),
     timeoutMs: timeoutSchema
-  }, async ({ projectPath, outputPath, format, seconds, timeoutMs }) => {
+  }, async ({ approval, projectId, runId, projectPath, outputPath, format, seconds, timeoutMs }) => {
+    const opArgs = { projectId, runId, projectPath, outputPath, format, seconds, timeoutMs };
+    const gated = gateApproval({ approval, projectId, runId, toolName: 'filmcraft.export_frame', opArgs });
+    if (gated) return gated;
     const command = await resolveCommand();
     const resolvedProject = requireExistingFile(projectPath, 'The .fcproj project path');
     const resolvedOutput = validateOutputPath(outputPath, 'The frame output path');
@@ -984,7 +1006,8 @@ export function buildFilmcraftServer() {
     return jsonText({ command, query: query ?? null, total: presets.length, count: Math.min(presets.length, limit), presets: presets.slice(0, limit) });
   });
 
-  server.tool('filmcraft.export_master', 'Export the active sequence of a saved FilmCraft project (' + EXPORT_FORMATS.join('|') + ') and independently verify the artifact with FFprobe plus a sha256 receipt. Offline media fails closed with the offline list — --allow-offline is never passed.', {
+  server.tool('filmcraft.export_master', 'Export the active sequence of a saved FilmCraft project (' + EXPORT_FORMATS.join('|') + ') and independently verify the artifact with FFprobe plus a sha256 receipt. Requires human-signed approval. Offline media fails closed with the offline list — --allow-offline is never passed.', {
+    approval: projectSchema.optional(), projectId: z.string().min(1), runId: z.string().min(1),
     projectPath: z.string().min(1),
     outputPath: z.string().min(1),
     format: z.enum(EXPORT_FORMATS).default('h264'),
@@ -994,7 +1017,10 @@ export function buildFilmcraftServer() {
     end: z.number().min(0).max(86400).optional(),
     noAudio: z.boolean().default(false),
     timeoutMs: timeoutSchema
-  }, async ({ projectPath, outputPath, format, preset, quality, start, end, noAudio, timeoutMs }) => {
+  }, async ({ approval, projectId, runId, projectPath, outputPath, format, preset, quality, start, end, noAudio, timeoutMs }) => {
+    const opArgs = { projectId, runId, projectPath, outputPath, format, preset, quality, start, end, noAudio, timeoutMs };
+    const gated = gateApproval({ approval, projectId, runId, toolName: 'filmcraft.export_master', opArgs });
+    if (gated) return gated;
     const command = await resolveCommand();
     const resolvedProject = requireExistingFile(projectPath, 'The .fcproj project path');
     const resolvedOutput = validateOutputPath(outputPath, 'The master output path');

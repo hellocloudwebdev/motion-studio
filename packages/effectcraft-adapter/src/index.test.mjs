@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { listEffectCatalog, planEffectCraftScene, renderEffectCraftScene, resolveEffectCraftCommand } from './index.mjs';
+import { resolveMediaExecutable } from '../../ffmpeg/src/resolve.mjs';
+const ffmpegBin = () => resolveMediaExecutable('ffmpeg').executable || 'ffmpeg';
 
 function projectFixture({ preset = 'fade-up', assets = [], layers = null } = {}) {
   return {
@@ -101,11 +103,17 @@ test('effects on asset layers are planned into the placement session', () => {
 });
 
 test('malformed effect entries fail with explicit issues', () => {
-  const fixture = projectFixture();
-  fixture.scenes[0].layers[1].effects = [{ params: { Blurriness: 5 } }];
-  const plan = planEffectCraftScene(fixture, 'scene-01');
-  assert.equal(plan.valid, false);
-  assert.ok(plan.issues.some(issue => issue.code === 'EFFECTCRAFT_EFFECT_NAME_REQUIRED'));
+  const missingBoth = projectFixture();
+  missingBoth.scenes[0].layers[1].effects = [{ params: { Blurriness: 5 } }];
+  const irPlan = planEffectCraftScene(missingBoth, 'scene-01');
+  assert.equal(irPlan.valid, false);
+  assert.ok(irPlan.issues.some(issue => issue.code === 'EFFECT_NAME_REQUIRED'));
+
+  const idOnly = projectFixture();
+  idOnly.scenes[0].layers[1].effects = [{ id: 'blur', params: { Blurriness: 5 } }];
+  const ecPlan = planEffectCraftScene(idOnly, 'scene-01');
+  assert.equal(ecPlan.valid, false);
+  assert.ok(ecPlan.issues.some(issue => issue.code === 'EFFECTCRAFT_EFFECT_NAME_REQUIRED'));
 });
 
 test('IR layer.expressions become prop.setExpression steps restricted to transform paths', () => {
@@ -198,7 +206,7 @@ test('live render places a real video asset into the comp at the IR box', { skip
   try {
     await mkdir(path.join(root, 'media'), { recursive: true });
     const clipPath = path.join(root, 'media', 'clip.mp4');
-    const fixture = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const fixture = spawnSync(ffmpegBin(), ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     if (fixture.status !== 0) throw new Error('ffmpeg fixture failed: ' + fixture.stderr);
     const sha = createHash('sha256').update(await readFile(clipPath)).digest('hex');
     const input = projectFixture({ assets: [{ id: 'clip', kind: 'video', uri: 'media/clip.mp4', sha256: sha, byteSize: (await stat(clipPath)).size, rightsStatus: 'user-owned' }], layers: [
@@ -274,7 +282,7 @@ test('live render honors the editorial sourceInFrame via trim + slip', { skip: a
     await mkdir(path.join(root, 'media'), { recursive: true });
     const clipPath = path.join(root, 'media', 'clip.mp4');
     // 6-second source; the IR scene consumes 2 s starting at the 1 s in-point.
-    const fixture = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const fixture = spawnSync(ffmpegBin(), ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     if (fixture.status !== 0) throw new Error('ffmpeg fixture failed: ' + fixture.stderr);
     const sha = createHash('sha256').update(await readFile(clipPath)).digest('hex');
     const input = projectFixture({ assets: [{ id: 'clip', kind: 'video', uri: 'media/clip.mp4', sha256: sha, byteSize: (await stat(clipPath)).size, rightsStatus: 'user-owned' }], layers: [

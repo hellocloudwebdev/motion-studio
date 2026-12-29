@@ -44,6 +44,7 @@ export async function runAgentTurn({
   session,
   userMessage = null,
   approvalDecision = null,
+  approvalSigner = null,
   llmConfig,
   tools = [],
   configuredSlots = [],
@@ -176,7 +177,11 @@ export async function runAgentTurn({
         const timeoutMs = TOOL_TIMEOUT_MS[pending.risk] || 60_000;
         try {
           const result = await runWithTimeout(
-            combinedSignal => tool.execute(pending.args ?? {}, { signal: combinedSignal, session }),
+            combinedSignal => tool.execute(pending.args ?? {}, {
+              signal: combinedSignal,
+              session,
+              signToolApproval: typeof approvalSigner === 'function' ? approvalSigner : null
+            }),
             timeoutMs,
             signal
           );
