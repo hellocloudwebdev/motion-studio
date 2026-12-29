@@ -4,6 +4,8 @@
   flex-direction: column;
   height: calc(100vh - 54px);
   min-height: 560px;
+  min-width: 0;
+  max-width: 100%;
   background: var(--canvas);
   color: var(--text);
   overflow: hidden;
@@ -13,17 +15,19 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 12px;
+  gap: 6px 10px;
+  padding: 6px 10px;
   background: var(--sidebar);
   border-bottom: 1px solid var(--line);
   flex-wrap: wrap;
+  min-width: 0;
 }
 .me-tb-group {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .me-tb-group select,
 .me-tb-group input[type="number"] {
@@ -107,6 +111,7 @@
   padding: 1px 4px;
   border-radius: 4px;
   background: var(--surface-2);
+  flex: 0 0 auto;
 }
 .me-mini-btn {
   border: 1px solid var(--line);
@@ -115,6 +120,7 @@
   border-radius: 4px;
   width: 22px;
   height: 22px;
+  flex: 0 0 22px;
   padding: 0;
   cursor: pointer;
   font-size: 11px;
@@ -215,7 +221,9 @@
   padding: 4px 10px;
   border-bottom: 1px solid var(--line);
   font-size: 11.5px;
-  gap: 8px;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 .me-tl-body {
   flex: 1 1 auto;
@@ -355,6 +363,153 @@
   border-bottom: 1px solid var(--line);
   background: var(--sidebar);
 }
+.me-left-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border-bottom: 1px solid var(--line);
+}
+.me-left-tab {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  padding: 7px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.me-left-tab[aria-selected="true"] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  background: var(--elevated);
+}
+.me-tool-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.me-tl-resizer {
+  height: 5px;
+  cursor: ns-resize;
+  background: var(--sidebar);
+  border-top: 1px solid var(--line);
+  flex: 0 0 5px;
+}
+.me-tl-resizer:hover { background: var(--accent-soft); }
+.me-tl-audio-clip {
+  position: absolute;
+  top: 5px;
+  height: 18px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ok) 25%, var(--elevated));
+  border: 1px solid var(--ok);
+  padding: 0 6px;
+  font-size: 10px;
+  color: var(--text-2);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.me-curve-box {
+  background: var(--canvas);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.me-curve-svg {
+  width: 100%;
+  height: 110px;
+  display: block;
+  touch-action: none;
+  cursor: crosshair;
+}
+.me-banner {
+  padding: 6px 12px;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--warn-soft);
+  color: var(--text);
+}
+.me-banner.err { background: var(--err-soft); }
+.me-fx-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--elevated);
+  font-size: 11.5px;
+}
+.me-asset-card {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+.me-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.me-check-dialog {
+  padding: 16px;
+  max-width: 680px;
+  width: min(680px, 92vw);
+  background: var(--elevated);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+}
+.me-check-pre {
+  background: var(--canvas);
+  padding: 10px;
+  border-radius: 6px;
+  max-height: 360px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+}
 @media (max-width: 1020px) {
-  .me-main { grid-template-columns: 190px minmax(0, 1fr) 230px; }
+  .me-main {
+    grid-template-columns: 180px minmax(0, 1fr) 220px;
+    overflow-x: auto;
+  }
+}
+@media (max-width: 780px) {
+  .me-main {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .me-panel-left,
+  .me-panel-right {
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    max-height: 220px;
+    flex: 0 0 auto;
+  }
+  .me-viewport {
+    min-height: 240px;
+    flex: 1 0 240px;
+  }
 }
