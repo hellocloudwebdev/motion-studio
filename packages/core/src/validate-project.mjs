@@ -1,12 +1,16 @@
-const ENGINE_HINTS = new Set(['effectcraft', 'hyperframes', 'blender', 'threejs', 'ffmpeg', 'auto']);
+import { validateExtensionNamespace } from './contracts.mjs';
+
+const ENGINE_HINTS = new Set(['effectcraft', 'hyperframes', 'blender', 'threejs', 'ffmpeg', 'pixijs', 'lottie', 'rive', 'remotion', 'auto']);
 // Roadmap P3.3: how each delivery target derives its canvas from the render
 // master. 'contain' fits with black pad bars, 'cover' fills and crops the
 // overflow, 'stretch' fills exactly (may distort).
 const DELIVERY_FITS = new Set(['contain', 'cover', 'stretch']);
-const LAYER_KINDS = new Set(['text', 'shape', 'image', 'video', '3d', 'camera', 'light', 'effect', 'audio', 'chart', 'particle', 'composite', 'other']);
+const LAYER_KINDS = new Set(['text', 'shape', 'image', 'video', 'svg', 'lottie', 'rive', '3d', 'camera', 'light', 'effect', 'audio', 'chart', 'particle', 'composite', 'other']);
 const CAMERA_MOVEMENTS = new Set(['static', 'push-in', 'pull-out', 'pan-left', 'pan-right', 'zoom', 'orbit']);
 const STEM_KINDS = new Set(['narration', 'music', 'sfx', 'ambience', 'music-and-sfx', 'mix']);
 const AUDIO_CODECS = new Set(['aac', 'libmp3lame', 'libopus', 'pcm_s16le']);
+const TRACK_KINDS = new Set(['video', 'audio', 'graphics', 'text', 'effect', 'camera', '3d']);
+const HEX_COLOR = /^#[0-9a-f]{3,8}$/i;
 // project.id and scene.id name filesystem workspaces and render artifacts, so
 // they are held to the same charset the adapters' safeId sanitization keeps
 // (1-80 characters of [a-zA-Z0-9_-]); anything else could traverse paths.
@@ -27,7 +31,9 @@ export function validateProject(project) {
     const canvas = p.canvas;
     if (!canvas || !Number.isInteger(canvas.width) || canvas.width <= 0 || !Number.isInteger(canvas.height) || canvas.height <= 0) issues.push(issue('INVALID_CANVAS', '$.project.canvas', 'Canvas width and height must be positive integers.'));
     if (!Number.isInteger(p.totalDurationFrames) || p.totalDurationFrames <= 0) issues.push(issue('INVALID_TOTAL_DURATION', '$.project.totalDurationFrames', 'totalDurationFrames must be a positive integer.'));
+    if (project.markers !== undefined) validateMarkers(project.markers, '$.markers', p.totalDurationFrames, issues);
   }
+  if (project.extensions !== undefined) validateExtensionsMap(project.extensions, '$.extensions', issues);
   if (project.assets !== undefined && !Array.isArray(project.assets)) issues.push(issue('ASSETS_NOT_ARRAY', '$.assets', 'assets must be an array when provided.'));
   else if (Array.isArray(project.assets)) {
     const assetIds = new Set();
@@ -68,6 +74,10 @@ export function validateProject(project) {
         if (!scene.camera || typeof scene.camera !== 'object' || Array.isArray(scene.camera)) issues.push(issue('INVALID_SCENE_CAMERA', `${sp}.camera`, 'scene.camera must be an object when provided.'));
         else if (scene.camera.movement !== undefined && !CAMERA_MOVEMENTS.has(scene.camera.movement)) issues.push(issue('INVALID_CAMERA_MOVEMENT', `${sp}.camera.movement`, `Unsupported camera movement: ${String(scene.camera.movement)}.`));
       }
+      if (scene.markers !== undefined) validateMarkers(scene.markers, `${sp}.markers`, scene.durationFrames, issues);
+      if (scene.tracks !== undefined) validateTracks(scene.tracks, `${sp}.tracks`, issues);
+      if (scene.transition !== undefined) validateTransition(scene.transition, `${sp}.transition`, scene.durationFrames, issues);
+      if (scene.extensions !== undefined) validateExtensionsMap(scene.extensions, `${sp}.extensions`, issues);
       if (!Array.isArray(scene.layers)) issues.push(issue('LAYERS_REQUIRED', `${sp}.layers`, 'Scene layers must be an array.'));
       else scene.layers.forEach((layer, li) => validateLayer(layer, `${sp}.layers[${li}]`, scene.durationFrames, layerIds, issues));
       if (scene.audioCues !== undefined && !Array.isArray(scene.audioCues)) issues.push(issue('INVALID_AUDIO_CUES', `${sp}.audioCues`, 'audioCues must be an array.'));
@@ -152,6 +162,82 @@ function validateLayer(layer, lp, parentDurationFrames, layerIds, issues) {
   if (layer.kind === 'composite' && layer.children !== undefined) {
     if (!Array.isArray(layer.children)) issues.push(issue('INVALID_COMPOSITE_CHILDREN', `${lp}.children`, 'composite layer children must be an array.'));
     else layer.children.forEach((child, ci) => validateLayer(child, `${lp}.children[${ci}]`, Number.isInteger(layerDuration) ? layerDuration : parentDurationFrames, layerIds, issues));
+  }
+  if (layer.visible !== undefined && typeof layer.visible !== 'boolean') issues.push(issue('INVALID_LAYER_VISIBLE', `${lp}.visible`, 'layer.visible must be boolean when provided.'));
+  if (layer.locked !== undefined && typeof layer.locked !== 'boolean') issues.push(issue('INVALID_LAYER_LOCKED', `${lp}.locked`, 'layer.locked must be boolean when provided.'));
+  if (layer.trackId !== undefined && (typeof layer.trackId !== 'string' || !layer.trackId.trim())) issues.push(issue('INVALID_TRACK_ID', `${lp}.trackId`, 'layer.trackId must be a non-empty string when provided.'));
+  if (layer.effects !== undefined) {
+    if (!Array.isArray(layer.effects)) issues.push(issue('INVALID_LAYER_EFFECTS', `${lp}.effects`, 'layer.effects must be an array when provided.'));
+    else layer.effects.forEach((fx, fi) => {
+      const fp = `${lp}.effects[${fi}]`;
+      if (!fx || typeof fx !== 'object' || Array.isArray(fx)) issues.push(issue('INVALID_EFFECT', fp, 'Each effect must be an object.'));
+      else if ((typeof fx.name !== 'string' || !fx.name.trim()) && (typeof fx.id !== 'string' || !fx.id.trim())) issues.push(issue('EFFECT_NAME_REQUIRED', fp, 'Each effect requires a non-empty name or id.'));
+      else if (fx.enabled !== undefined && typeof fx.enabled !== 'boolean') issues.push(issue('INVALID_EFFECT_ENABLED', `${fp}.enabled`, 'effect.enabled must be boolean when provided.'));
+    });
+  }
+  if (layer.extensions !== undefined) validateExtensionsMap(layer.extensions, `${lp}.extensions`, issues);
+}
+
+function validateMarkers(markers, basePath, maxFrames, issues) {
+  if (!Array.isArray(markers)) { issues.push(issue('INVALID_MARKERS', basePath, 'markers must be an array.')); return; }
+  const seen = new Set();
+  markers.forEach((m, i) => {
+    const mp = `${basePath}[${i}]`;
+    if (!m || typeof m !== 'object' || Array.isArray(m)) { issues.push(issue('INVALID_MARKER', mp, 'Marker must be an object.')); return; }
+    if (typeof m.id !== 'string' || !m.id.trim()) issues.push(issue('MARKER_ID_REQUIRED', `${mp}.id`, 'Marker id must be a non-empty string.'));
+    else if (seen.has(m.id)) issues.push(issue('DUPLICATE_MARKER_ID', `${mp}.id`, `Duplicate marker id: ${m.id}.`));
+    else seen.add(m.id);
+    if (!Number.isInteger(m.frame) || m.frame < 0) issues.push(issue('INVALID_MARKER_FRAME', `${mp}.frame`, 'Marker frame must be a non-negative integer.'));
+    else if (Number.isInteger(maxFrames) && m.frame > maxFrames) issues.push(issue('MARKER_OUT_OF_RANGE', `${mp}.frame`, `Marker frame ${m.frame} exceeds duration (${maxFrames}).`));
+    if (typeof m.label !== 'string' || !m.label.trim()) issues.push(issue('MARKER_LABEL_REQUIRED', `${mp}.label`, 'Marker label must be a non-empty string.'));
+    if (m.color !== undefined && (typeof m.color !== 'string' || !HEX_COLOR.test(m.color))) issues.push(issue('INVALID_MARKER_COLOR', `${mp}.color`, 'Marker color must be a hex color string.'));
+  });
+}
+
+function validateTracks(tracks, basePath, issues) {
+  if (!Array.isArray(tracks)) { issues.push(issue('INVALID_TRACKS', basePath, 'tracks must be an array.')); return; }
+  const seen = new Set();
+  tracks.forEach((t, i) => {
+    const tp = `${basePath}[${i}]`;
+    if (!t || typeof t !== 'object' || Array.isArray(t)) { issues.push(issue('INVALID_TRACK', tp, 'Track must be an object.')); return; }
+    if (typeof t.id !== 'string' || !t.id.trim()) issues.push(issue('TRACK_ID_REQUIRED', `${tp}.id`, 'Track id must be a non-empty string.'));
+    else if (seen.has(t.id)) issues.push(issue('DUPLICATE_TRACK_ID', `${tp}.id`, `Duplicate track id: ${t.id}.`));
+    else seen.add(t.id);
+    if (t.kind !== undefined && !TRACK_KINDS.has(t.kind)) issues.push(issue('INVALID_TRACK_KIND', `${tp}.kind`, `Unsupported track kind: ${String(t.kind)}.`));
+    for (const flag of ['muted', 'locked', 'visible']) {
+      if (t[flag] !== undefined && typeof t[flag] !== 'boolean') issues.push(issue('INVALID_TRACK_FLAG', `${tp}.${flag}`, `track.${flag} must be boolean.`));
+    }
+  });
+}
+
+function validateTransition(transition, basePath, sceneDurationFrames, issues) {
+  if (!transition || typeof transition !== 'object' || Array.isArray(transition)) {
+    issues.push(issue('INVALID_TRANSITION', basePath, 'transition must be an object.'));
+    return;
+  }
+  for (const edge of ['in', 'out']) {
+    if (transition[edge] === undefined) continue;
+    const item = transition[edge];
+    const ep = `${basePath}.${edge}`;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) { issues.push(issue('INVALID_TRANSITION_EDGE', ep, `transition.${edge} must be an object.`)); continue; }
+    if (typeof item.type !== 'string' || !item.type.trim()) issues.push(issue('TRANSITION_TYPE_REQUIRED', `${ep}.type`, `transition.${edge}.type must be a non-empty string.`));
+    if (!Number.isInteger(item.durationFrames) || item.durationFrames <= 0) issues.push(issue('INVALID_TRANSITION_DURATION', `${ep}.durationFrames`, `transition.${edge}.durationFrames must be a positive integer.`));
+    else if (Number.isInteger(sceneDurationFrames) && item.durationFrames > sceneDurationFrames) issues.push(issue('TRANSITION_EXCEEDS_SCENE', `${ep}.durationFrames`, `transition.${edge}.durationFrames exceeds scene duration (${sceneDurationFrames}).`));
+  }
+}
+
+function validateExtensionsMap(extensions, basePath, issues) {
+  if (!extensions || typeof extensions !== 'object' || Array.isArray(extensions)) {
+    issues.push(issue('INVALID_EXTENSIONS', basePath, 'extensions must be a plain object keyed by adapter namespace.'));
+    return;
+  }
+  for (const [namespace, payload] of Object.entries(extensions)) {
+    const res = validateExtensionNamespace(namespace, payload);
+    if (!res.valid) {
+      for (const item of res.issues) {
+        issues.push(issue(item.code, `${basePath}.${namespace}`, item.message, item.severity));
+      }
+    }
   }
 }
 

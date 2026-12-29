@@ -27,3 +27,9 @@ Project-level `audio.tracks` and scene-level `audioCues` reference declared asse
 Rendered scene artifacts must declare dimensions, frame rate, duration frames, color space, alpha support, codec/container and audio metadata. Never mark a render complete without a verified artifact.
 
 See [CONTRACTS.md](CONTRACTS.md) for cross-system contracts and adapter extension-namespace rules.
+
+## Phase 2 Extensions, Migrations & Core Engines
+- Optional additive fields: `svg`/`lottie`/`rive` layer kinds, `project.markers`/`scene.markers`, `scene.tracks`, `scene.transition.{in,out}`, `layer.effects`, `layer.visible`/`layer.locked`/`layer.trackId`, and namespaced `extensions` (`validate-project.mjs`).
+- Versioned migrations & deterministic JSON round-trip: `packages/core/src/document-migrations.mjs` (`0.9.0` → `1.0.0`, preserves unknown adapter data, refuses downgrades).
+- Engine-independent frame evaluator & easing curves: `packages/core/src/animation-evaluator.mjs`.
+- Bounded immutable undo/redo command history: `packages/core/src/history-stack.mjs`.
