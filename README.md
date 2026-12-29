@@ -156,3 +156,11 @@ See [Milestone 0.5](docs/MILESTONE-0.5-IMPLEMENTATION-PLAN.md), [Milestone 0.6](
 ## Capability boundary
 
 This is an alpha, not a production-ready one-click film studio. CI verifies synthetic media and deterministic orchestration logic. EffectCraft and FilmCraft are themselves alpha tools: real comp creation, sequence assembly, color/sound work and final exports still require live validation on a workstation with both craft CLIs installed. Motion Studio does not claim to perform a full end-to-end craft edit/export automatically.
+
+---
+
+## Support
+
+If you find this project helpful, consider supporting my work:
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy_Me_a_Coffee-neerajdeve-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/neerajdeve)
