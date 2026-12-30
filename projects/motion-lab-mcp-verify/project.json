@@ -1,0 +1,117 @@
+{
+  "schemaVersion": "1.0.0",
+  "project": {
+    "id": "motion-lab-mcp-verify",
+    "name": "Motion Lab MCP E2E Verify",
+    "objective": "Define the audience outcome.",
+    "frameRate": {
+      "numerator": 30,
+      "denominator": 1
+    },
+    "canvas": {
+      "width": 640,
+      "height": 360,
+      "pixelAspectRatio": 1,
+      "safeAreaPercent": 5
+    },
+    "totalDurationFrames": 60,
+    "colorSpace": "Rec.709",
+    "revision": 1
+  },
+  "creative": {
+    "concept": "Replace with the central concept.",
+    "audience": "Define the audience.",
+    "message": "Define the key message."
+  },
+  "assets": [],
+  "scenes": [
+    {
+      "id": "scene-mcp-01",
+      "name": "MCP Smoke Card",
+      "durationFrames": 60,
+      "intent": "Verify end-to-end MCP asset generation + IR compile + HyperFrames render.",
+      "layers": [
+        {
+          "id": "bg-bar",
+          "kind": "shape",
+          "startFrame": 0,
+          "durationFrames": 60,
+          "transform": {
+            "x": 64,
+            "y": 120,
+            "width": 10,
+            "height": 120
+          },
+          "style": {
+            "backgroundColor": "#ff5a1f",
+            "borderRadius": 4
+          },
+          "motion": {
+            "preset": "fade-up",
+            "durationFrames": 14
+          }
+        },
+        {
+          "id": "title",
+          "kind": "text",
+          "startFrame": 0,
+          "durationFrames": 60,
+          "content": {
+            "text": "MCP E2E VERIFIED"
+          },
+          "transform": {
+            "x": 96,
+            "y": 124,
+            "width": 480,
+            "height": 80
+          },
+          "style": {
+            "color": "#f4efe6",
+            "verticalAlign": "middle"
+          },
+          "typography": {
+            "family": "Segoe UI",
+            "sizePx": 42,
+            "weight": 700,
+            "alignment": "left"
+          },
+          "motion": {
+            "preset": "slide-left",
+            "durationFrames": 16
+          }
+        }
+      ]
+    }
+  ],
+  "delivery": {
+    "primaryTargetId": "master",
+    "targets": [
+      {
+        "id": "master",
+        "format": "mp4",
+        "width": 640,
+        "height": 360,
+        "frameRate": {
+          "numerator": 30,
+          "denominator": 1
+        },
+        "videoCodec": "libx264",
+        "audioCodec": "aac",
+        "colorSpace": "Rec.709",
+        "alpha": false
+      }
+    ]
+  },
+  "brand": {
+    "colors": {
+      "background": "#07080a",
+      "primary": "#f4efe6",
+      "accent": "#ff5a1f",
+      "text": "#f4efe6"
+    },
+    "fonts": {
+      "display": "Segoe UI",
+      "body": "Segoe UI"
+    }
+  }
+}

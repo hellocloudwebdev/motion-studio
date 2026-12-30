@@ -1,0 +1,472 @@
+{
+  "schemaVersion": "1.0.0",
+  "project": {
+    "id": "motion-lab-001",
+    "name": "MOTION LAB 001 — BEYOND DIMENSIONS",
+    "objective": "30-second 1920x1080 60fps mixed 2D+3D commercial motion design production combining Three.js PBR/glass/chrome, GSAP timelines, kinetic SVG typography, procedural data visualization, and cinematic camera choreography.",
+    "frameRate": {
+      "numerator": 60,
+      "denominator": 1
+    },
+    "canvas": {
+      "width": 1920,
+      "height": 1080,
+      "pixelAspectRatio": 1,
+      "safeAreaPercent": 5
+    },
+    "totalDurationFrames": 1800,
+    "colorSpace": "Rec.709",
+    "revision": 1
+  },
+  "creative": {
+    "concept": "Beyond Dimensions — deep charcoal, warm white, chrome silver, transparent glass, and vivid orange accents.",
+    "audience": "Design directors, creative agencies, and motion engineering reviewers.",
+    "message": "BEYOND DIMENSIONS — MOTION LAB 001 — CREATIVE ENGINE TEST"
+  },
+  "brand": {
+    "colors": {
+      "background": "#07080a",
+      "surface": "#11141b",
+      "primary": "#f4efe6",
+      "accent": "#ff5a1f",
+      "silver": "#d8dde6",
+      "text": "#f4efe6"
+    },
+    "fonts": {
+      "display": "Bahnschrift",
+      "body": "Segoe UI",
+      "mono": "Consolas"
+    }
+  },
+  "assets": [],
+  "scenes": [
+    {
+      "id": "scene-01-emergence",
+      "name": "Cinematic Emergence",
+      "intent": "Metallic chrome PBR sphere emerges from darkness with dust particles, studio reflections, rim lighting, push-in camera, and SVG orbital rings.",
+      "startFrame": 0,
+      "durationFrames": 240,
+      "camera": {
+        "movement": "push-in",
+        "depthOfField": {
+          "enabled": true,
+          "focusDistance": 5.5,
+          "aperture": 0.025,
+          "maxBlur": 0.012
+        }
+      },
+      "transition": {
+        "out": {
+          "type": "zoom",
+          "durationFrames": 36
+        }
+      },
+      "layers": [
+        {
+          "id": "s1-sphere-3d",
+          "kind": "3d",
+          "engineHint": "threejs",
+          "startFrame": 0,
+          "durationFrames": 240,
+          "content": {
+            "primitive": "sphere",
+            "material": {
+              "color": "#d8dde6",
+              "metalness": 1,
+              "roughness": 0.06,
+              "clearcoat": 1
+            }
+          }
+        },
+        {
+          "id": "s1-orbital-svg",
+          "kind": "svg",
+          "engineHint": "hyperframes",
+          "startFrame": 0,
+          "durationFrames": 240,
+          "content": {
+            "svgText": {
+              "text": "01 / EMERGENCE",
+              "path": "M 260 540 A 700 700 0 0 1 1660 540",
+              "fill": "#f4efe6",
+              "fontSize": 18
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "scene-02-typography",
+      "name": "Kinetic Typography",
+      "intent": "DESIGN. MOTION. DIMENSION. oversized editorial kinetic typography with char stagger, clipping masks, motion blur trails, and geometric shatter transition.",
+      "startFrame": 240,
+      "durationFrames": 240,
+      "transition": {
+        "in": {
+          "type": "zoom",
+          "durationFrames": 24
+        },
+        "out": {
+          "type": "wipe",
+          "durationFrames": 30
+        }
+      },
+      "layers": [
+        {
+          "id": "s2-design",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "startFrame": 0,
+          "durationFrames": 240,
+          "content": {
+            "text": "DESIGN."
+          },
+          "typography": {
+            "family": "Bahnschrift",
+            "sizePx": 180,
+            "weight": 700,
+            "splitText": {
+              "mode": "chars",
+              "staggerFrames": 2,
+              "preset": "fade-up"
+            },
+            "variationSettings": {
+              "wght": 700,
+              "wdth": 100
+            }
+          },
+          "style": {
+            "color": "#f4efe6"
+          }
+        },
+        {
+          "id": "s2-motion",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "startFrame": 38,
+          "durationFrames": 202,
+          "content": {
+            "text": "MOTION."
+          },
+          "typography": {
+            "family": "Bahnschrift",
+            "sizePx": 180,
+            "weight": 700,
+            "splitText": {
+              "mode": "chars",
+              "staggerFrames": 2,
+              "preset": "slide-left"
+            }
+          },
+          "style": {
+            "color": "#ff5a1f"
+          }
+        },
+        {
+          "id": "s2-dimension",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "startFrame": 76,
+          "durationFrames": 164,
+          "content": {
+            "text": "DIMENSION."
+          },
+          "typography": {
+            "family": "Bahnschrift",
+            "sizePx": 160,
+            "weight": 700,
+            "splitText": {
+              "mode": "chars",
+              "staggerFrames": 2,
+              "preset": "slide-right"
+            }
+          },
+          "style": {
+            "color": "#f4efe6"
+          }
+        }
+      ]
+    },
+    {
+      "id": "scene-03-object-lab",
+      "name": "3D Object Laboratory",
+      "intent": "Glass cube (transmission/refraction), chrome sphere on curved path, glowing orange torus with spring scale, orbital camera, shadows, DoF.",
+      "startFrame": 480,
+      "durationFrames": 300,
+      "camera": {
+        "movement": "orbit",
+        "depthOfField": {
+          "enabled": true,
+          "focusDistance": 6.8,
+          "aperture": 0.022,
+          "maxBlur": 0.014
+        }
+      },
+      "transition": {
+        "out": {
+          "type": "zoom",
+          "durationFrames": 42
+        }
+      },
+      "layers": [
+        {
+          "id": "s3-glass-cube",
+          "kind": "3d",
+          "engineHint": "threejs",
+          "startFrame": 0,
+          "durationFrames": 300,
+          "content": {
+            "primitive": "box",
+            "material": {
+              "color": "#e6f4ff",
+              "metalness": 0,
+              "roughness": 0.05,
+              "transmission": 0.92,
+              "ior": 1.52,
+              "thickness": 1.4,
+              "clearcoat": 1
+            }
+          }
+        },
+        {
+          "id": "s3-chrome-sphere",
+          "kind": "3d",
+          "engineHint": "threejs",
+          "startFrame": 0,
+          "durationFrames": 300,
+          "content": {
+            "primitive": "sphere",
+            "material": {
+              "color": "#d8dde6",
+              "metalness": 1,
+              "roughness": 0.04,
+              "clearcoat": 1
+            }
+          }
+        },
+        {
+          "id": "s3-orange-torus",
+          "kind": "3d",
+          "engineHint": "threejs",
+          "startFrame": 0,
+          "durationFrames": 300,
+          "content": {
+            "primitive": "torus",
+            "material": {
+              "color": "#ff5a1f",
+              "metalness": 0.35,
+              "roughness": 0.18,
+              "emissive": "#ff4500",
+              "emissiveIntensity": 1.6
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "scene-04-2d-meets-3d",
+      "name": "2D Meets 3D",
+      "intent": "Hybrid 2D SVG morphing/progress/drafting lines layered over extruded 3D geometric shapes, rotating rings, and floating spheres with Z-depth management.",
+      "startFrame": 780,
+      "durationFrames": 300,
+      "camera": {
+        "movement": "push-in"
+      },
+      "layers": [
+        {
+          "id": "s4-3d-rings",
+          "kind": "3d",
+          "engineHint": "threejs",
+          "startFrame": 0,
+          "durationFrames": 300,
+          "content": {
+            "primitive": "torus",
+            "material": {
+              "color": "#d8dde6",
+              "metalness": 0.9,
+              "roughness": 0.12
+            }
+          }
+        },
+        {
+          "id": "s4-2d-svg",
+          "kind": "svg",
+          "engineHint": "hyperframes",
+          "startFrame": 0,
+          "durationFrames": 300,
+          "content": {
+            "svgText": {
+              "text": "HYBRID LAYER SYNC",
+              "fill": "#f4efe6",
+              "fontSize": 36
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "scene-05-data-viz",
+      "name": "Procedural Data Visualization",
+      "intent": "PERFORMANCE INDEX 98.7% counter synced with 3D rising bar chart, perspective grid, SVG line graph, floating nodes, and spline particles.",
+      "startFrame": 1080,
+      "durationFrames": 300,
+      "camera": {
+        "movement": "push-in"
+      },
+      "layers": [
+        {
+          "id": "s5-bars-3d",
+          "kind": "3d",
+          "engineHint": "threejs",
+          "startFrame": 0,
+          "durationFrames": 300,
+          "content": {
+            "primitive": "box",
+            "material": {
+              "color": "#ff5a1f",
+              "metalness": 0.65,
+              "roughness": 0.25
+            }
+          }
+        },
+        {
+          "id": "s5-label",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "startFrame": 0,
+          "durationFrames": 300,
+          "content": {
+            "text": "PERFORMANCE INDEX"
+          },
+          "typography": {
+            "family": "Bahnschrift",
+            "sizePx": 36,
+            "weight": 600
+          },
+          "style": {
+            "color": "#d8dde6"
+          }
+        },
+        {
+          "id": "s5-kpi",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "startFrame": 0,
+          "durationFrames": 300,
+          "content": {
+            "text": "98.7%"
+          },
+          "typography": {
+            "family": "Bahnschrift",
+            "sizePx": 140,
+            "weight": 700
+          },
+          "style": {
+            "color": "#ff5a1f"
+          }
+        }
+      ]
+    },
+    {
+      "id": "scene-06-final-reveal",
+      "name": "Final Cinematic Reveal",
+      "intent": "Unified agency end-card: BEYOND DIMENSIONS. / MOTION LAB 001 — CREATIVE ENGINE TEST, rotating chrome sculpture, glass elements, orange light sweeps, camera pull-back, clean fade to black at 30.000s.",
+      "startFrame": 1380,
+      "durationFrames": 420,
+      "camera": {
+        "movement": "pull-out"
+      },
+      "transition": {
+        "out": {
+          "type": "fade",
+          "durationFrames": 54
+        }
+      },
+      "layers": [
+        {
+          "id": "s6-chrome-hero",
+          "kind": "3d",
+          "engineHint": "threejs",
+          "startFrame": 0,
+          "durationFrames": 420,
+          "content": {
+            "primitive": "icosahedron",
+            "material": {
+              "color": "#d8dde6",
+              "metalness": 1,
+              "roughness": 0.05,
+              "clearcoat": 1
+            }
+          }
+        },
+        {
+          "id": "s6-title",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "startFrame": 0,
+          "durationFrames": 420,
+          "content": {
+            "text": "BEYOND DIMENSIONS."
+          },
+          "typography": {
+            "family": "Bahnschrift",
+            "sizePx": 132,
+            "weight": 700
+          },
+          "style": {
+            "color": "#f4efe6"
+          }
+        },
+        {
+          "id": "s6-sub",
+          "kind": "text",
+          "engineHint": "hyperframes",
+          "startFrame": 24,
+          "durationFrames": 396,
+          "content": {
+            "text": "MOTION LAB 001 — CREATIVE ENGINE TEST"
+          },
+          "typography": {
+            "family": "Consolas",
+            "sizePx": 26,
+            "weight": 400
+          },
+          "style": {
+            "color": "#ff7a3d"
+          }
+        }
+      ]
+    }
+  ],
+  "delivery": {
+    "primaryTargetId": "master-1080p60",
+    "targets": [
+      {
+        "id": "master-1080p60",
+        "format": "mp4",
+        "width": 1920,
+        "height": 1080,
+        "frameRate": {
+          "numerator": 60,
+          "denominator": 1
+        },
+        "videoCodec": "libx264",
+        "audioCodec": "aac",
+        "colorSpace": "Rec.709"
+      },
+      {
+        "id": "preview-540p30",
+        "format": "mp4",
+        "width": 960,
+        "height": 540,
+        "frameRate": {
+          "numerator": 30,
+          "denominator": 1
+        },
+        "videoCodec": "libx264",
+        "audioCodec": "aac",
+        "colorSpace": "Rec.709"
+      }
+    ]
+  }
+}
