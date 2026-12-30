@@ -795,3 +795,45 @@ export function validateCaptionTimeline(cues, frameRate, totalDurationFrames) {
   }
   return { valid: true, cueCount: ordered.length, frameRate: { ...frameRate }, totalDurationFrames: totalDurationFrames ?? null, timingPrecision: 'milliseconds' };
 }
+
+export function buildSsimPsnrPlan({ reference, candidate } = {}) {
+  const refPath = assertSafePath(reference, 'reference');
+  const candPath = assertSafePath(candidate, 'candidate');
+  return {
+    executable: 'ffmpeg',
+    args: [
+      '-hide_banner', '-nostats',
+      '-i', refPath,
+      '-i', candPath,
+      '-lavfi', '[0:v][1:v]ssim;[0:v][1:v]psnr',
+      '-an', '-f', 'null', '-'
+    ],
+    reference: refPath,
+    candidate: candPath
+  };
+}
+
+export function parseSsimPsnrLogs(stderrText) {
+  const text = String(stderrText || '');
+  const ssimLine = (text.match(/SSIM\s+[^\r\n]+/) || [null])[0];
+  const psnrLine = (text.match(/PSNR\s+[^\r\n]+/) || [null])[0];
+  const ssimMatch = ssimLine ? /All:([0-9.]+)/.exec(ssimLine) : null;
+  const psnrMatch = psnrLine ? /average:(inf|[0-9.]+)/i.exec(psnrLine) : null;
+  const ssim = ssimMatch ? Number(ssimMatch[1]) : null;
+  let psnrDb = null;
+  let identical = false;
+  if (psnrMatch) {
+    if (psnrMatch[1].toLowerCase() === 'inf') {
+      psnrDb = null;
+      identical = ssim === null || ssim >= 1;
+    } else {
+      psnrDb = Number(psnrMatch[1]);
+    }
+  }
+  return {
+    ssim: Number.isFinite(ssim) ? ssim : null,
+    psnrDb: Number.isFinite(psnrDb) ? psnrDb : null,
+    identical: identical || (ssim === 1 && psnrDb === null),
+    raw: { ssimLine, psnrLine }
+  };
+}

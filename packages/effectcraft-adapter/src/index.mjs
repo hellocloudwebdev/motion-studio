@@ -502,3 +502,35 @@ export async function renderEffectCraftScene(project, sceneId, options = {}) {
     await rm(phaseRoot, { recursive: true, force: true });
   }
 }
+
+// Phase 3 Task 3.1: adapter-sdk 5-method lifecycle facade preserving all existing exports.
+export async function createEffectCraftAdapter({ renderFn = renderEffectCraftScene } = {}) {
+  const { BUILTIN_ADAPTER_MANIFESTS, defineAdapter } = await import('../../adapter-sdk/src/index.mjs');
+  const manifest = BUILTIN_ADAPTER_MANIFESTS.find(item => item.id === 'motion.effectcraft');
+  let activeController = null;
+  return defineAdapter(manifest, {
+    validate(project) {
+      return validateProject(project);
+    },
+    async prepare(_project, options = {}) {
+      return { ready: true, sceneId: options.sceneId || null };
+    },
+    async render(project, options = {}) {
+      activeController = new AbortController();
+      const signal = options.signal || activeController.signal;
+      try {
+        return await renderFn(project, options.sceneId || project?.scenes?.[0]?.id, { ...options, signal });
+      } finally {
+        activeController = null;
+      }
+    },
+    cancel(reason = 'Cancelled') {
+      activeController?.abort(new Error(reason));
+      return { cancelled: true };
+    },
+    dispose() {
+      activeController = null;
+      return { disposed: true };
+    }
+  });
+}

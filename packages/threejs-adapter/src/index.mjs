@@ -472,3 +472,35 @@ export async function renderThreeJsScene(project, sceneId, options = {}) {
   await writeFile(output + '.threejs.json', JSON.stringify(receipt, null, 2) + '\n', 'utf8');
   return receipt;
 }
+
+// Phase 3 Task 3.1: adapter-sdk 5-method lifecycle facade preserving all existing exports.
+export async function createThreeJsAdapter({ renderFn = renderThreeJsScene } = {}) {
+  const { BUILTIN_ADAPTER_MANIFESTS, defineAdapter } = await import('../../adapter-sdk/src/index.mjs');
+  const manifest = BUILTIN_ADAPTER_MANIFESTS.find(item => item.id === 'motion.threejs');
+  let activeController = null;
+  return defineAdapter(manifest, {
+    validate(project) {
+      return validateProject(project);
+    },
+    async prepare(_project, options = {}) {
+      return { ready: true, sceneId: options.sceneId || null };
+    },
+    async render(project, options = {}) {
+      activeController = new AbortController();
+      const signal = options.signal || activeController.signal;
+      try {
+        return await renderFn(project, options.sceneId || project?.scenes?.[0]?.id, { ...options, signal });
+      } finally {
+        activeController = null;
+      }
+    },
+    cancel(reason = 'Cancelled') {
+      activeController?.abort(new Error(reason));
+      return { cancelled: true };
+    },
+    dispose() {
+      activeController = null;
+      return { disposed: true };
+    }
+  });
+}
