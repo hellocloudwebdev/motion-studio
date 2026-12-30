@@ -8,9 +8,10 @@ import { createRenderJobQueue } from '../src/job-queue.mjs';
 test('persist() captures write failures in lastPersistError and calls onPersistError without swallowing', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ms-rjq-persist-'));
   try {
-    // Make storeFile path point inside a regular file so mkdir/write deterministically fails.
+    // Load first while the path does not exist (ENOENT on all OSes), then place
+    // a regular file at the parent path so persist() deterministically fails on
+    // Windows, Linux, and macOS (POSIX readFile throws ENOTDIR during load()).
     const blockerFile = path.join(dir, 'not-a-dir');
-    await writeFile(blockerFile, 'block', 'utf8');
     const badStore = path.join(blockerFile, 'jobs.json');
 
     const observed = [];
@@ -18,6 +19,8 @@ test('persist() captures write failures in lastPersistError and calls onPersistE
       storeFile: badStore,
       onPersistError: (err, record) => observed.push({ errCode: err?.code, record })
     });
+    await queue.load();
+    await writeFile(blockerFile, 'block', 'utf8');
 
     await queue.enqueue({ projectId: 'persist-fail', idempotencyKey: 'pf-1', autoStart: false });
     const lastErr = queue.getLastPersistError();
