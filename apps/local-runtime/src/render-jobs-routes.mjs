@@ -1,22 +1,36 @@
 // Phase 9 modular runtime routes for persistent Render Job Queue & Asset Cache.
-// Uses real renderHyperFramesProject for local HyperFrames execution and
-// validateProject + projectIrSha256 before queueing.
+// Phase 1 hardening: dispatches via registry-backed engineRunners map and
+// enforces strict receipt.verified === true.
 
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { projectIrSha256, validateProject } from '../../../packages/core/src/index.mjs';
 import { createRenderAssetCache } from '../../../packages/render-manager/src/asset-cache.mjs';
 import { createRenderJobQueue } from '../../../packages/render-manager/src/job-queue.mjs';
-import { renderHyperFramesProject } from '../../../packages/render-manager/src/index.mjs';
+import {
+  SUPPORTED_RENDER_ENGINES,
+  createEngineRunners,
+  dispatchEngineRender
+} from '../../../packages/render-manager/src/engine-runners.mjs';
 
 const ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 
-export function createRenderJobsRoutes({ projectsRoot, configDir, send, readJson, maxConcurrency = 1, customRunner = null }) {
+export function createRenderJobsRoutes({
+  projectsRoot,
+  configDir,
+  send,
+  readJson,
+  maxConcurrency = 1,
+  customRunner = null,
+  engineRunnerDeps = {},
+  sweepIntervalMs = 0
+}) {
   const storeRoot = configDir ? path.join(configDir, 'render-manager') : path.join(projectsRoot, '.render-manager');
   const cache = createRenderAssetCache({
     cacheDir: path.join(storeRoot, 'asset-cache'),
     maxBytes: 2 * 1024 * 1024 * 1024
   });
+  const engineRunners = createEngineRunners(engineRunnerDeps);
 
   async function loadProject(projectId) {
     if (!ID_RE.test(String(projectId || ''))) {
@@ -40,46 +54,36 @@ export function createRenderJobsRoutes({ projectsRoot, configDir, send, readJson
       err.retryable = false;
       throw err;
     }
-    if (job.engine !== 'hyperframes') {
-      const err = new Error(`Queued engine "${job.engine}" must be dispatched via its specialist CLI/MCP workflow; local queue supports "hyperframes" directly.`);
-      err.code = 'ENGINE_RUNNER_UNSUPPORTED';
-      err.retryable = false;
-      throw err;
-    }
-    await update('rendering', { progress: 25, currentStage: 'rendering', log: 'Compiling and rendering HyperFrames composition.' });
-    const receipt = await renderHyperFramesProject(project, {
-      projectRoot: projectDir,
-      quality: job.quality || 'draft',
-      workers: 1,
-      useCache: true,
-      signal,
-      onProgress: info => {
-        if (info && typeof info.progress === 'number') {
-          void ctx.heartbeat({ progress: Math.max(25, Math.min(85, Math.round(info.progress))), currentStage: info.stage || 'rendering' });
-        }
-      },
-      onLine: ({ text }) => {
-        const line = String(text || '').trim();
-        if (line) void ctx.heartbeat({ log: line.slice(0, 300) });
-      }
-    });
+    await update('rendering', { progress: 25, currentStage: 'rendering', log: `Dispatching render to engine "${job.engine}".` });
+    const receipt = await dispatchEngineRender(
+      job.engine,
+      { ...ctx, project, projectDir, signal },
+      engineRunners
+    );
     await update('verifying', { progress: 92, currentStage: 'verifying', log: 'Verifying render artifact receipt.' });
+    const verified = receipt?.verified === true;
     return {
-      path: receipt.outputPath || receipt.artifact?.path || null,
-      sha256: receipt.artifact?.sha256 || null,
-      verified: Boolean(receipt.verified ?? true)
+      path: receipt?.outputPath || receipt?.output || receipt?.artifact?.path || null,
+      sha256: receipt?.artifact?.sha256 || null,
+      verified,
+      verificationStatus: verified ? 'verified' : 'unverified',
+      ...(receipt?.qaReportPath ? { qaReportPath: receipt.qaReportPath } : {}),
+      ...(receipt?.repairPlanPath ? { repairPlanPath: receipt.repairPlanPath } : {}),
+      ...(receipt?.evidenceDir ? { evidenceDir: receipt.evidenceDir } : {})
     };
   };
 
   const queue = createRenderJobQueue({
     storeFile: path.join(storeRoot, 'jobs.json'),
     maxConcurrency,
+    sweepIntervalMs,
     runner: customRunner || defaultRunner
   });
 
   return {
     queue,
     cache,
+    supportedEngines: SUPPORTED_RENDER_ENGINES,
     async handle(req, res, pathname, url) {
       if (!pathname.startsWith('/api/render-jobs') && !pathname.startsWith('/api/render-cache')) {
         return false;
@@ -129,13 +133,26 @@ export function createRenderJobsRoutes({ projectsRoot, configDir, send, readJson
         return send(res, 200, { stale }), true;
       }
 
-      const jobMatch = /^\/api\/render-jobs\/([a-zA-Z0-9_-]{1,80})(?:\/(cancel|retry))?$/.exec(pathname);
+      const jobMatch = /^\/api\/render-jobs\/([a-zA-Z0-9_-]{1,80})(?:\/(start|cancel|retry))?$/.exec(pathname);
       if (jobMatch) {
         const [, jobId, action] = jobMatch;
         if (!action && req.method === 'GET') {
           const job = await queue.get(jobId);
           if (!job) return send(res, 404, { error: 'Render job not found.' }), true;
-          return send(res, 200, { job }), true;
+          return send(res, 200, { job, position: await queue.position?.(jobId) ?? null }), true;
+        }
+        if (action === 'start' && req.method === 'POST') {
+          const job = await queue.get(jobId);
+          if (!job) return send(res, 404, { error: 'Render job not found.' }), true;
+          if (job.status === 'failed' || job.status === 'cancelled') {
+            const retried = await queue.retryJob(jobId);
+            return send(res, 200, { started: true, retried: true, job: retried }), true;
+          }
+          if (job.status === 'queued') {
+            void queue.pump();
+            return send(res, 200, { started: true, job: await queue.get(jobId) }), true;
+          }
+          return send(res, 200, { started: false, reason: `Job is already in status "${job.status}".`, job }), true;
         }
         if (action === 'cancel' && req.method === 'POST') {
           const body = await readJson(req).catch(() => ({}));

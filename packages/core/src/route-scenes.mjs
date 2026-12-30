@@ -30,7 +30,10 @@ function collectLayerRoutes(layer, out = []) {
 }
 
 export function routeScenes(project, options = {}) {
-  const availableEngines = new Set(options.availableEngines || Object.keys(DEFAULT_CAPABILITIES));
+  const capabilityMap = options.capabilities && typeof options.capabilities === 'object' && !Array.isArray(options.capabilities)
+    ? options.capabilities
+    : DEFAULT_CAPABILITIES;
+  const availableEngines = new Set(options.availableEngines || Object.keys(capabilityMap));
   const resourcePolicy = { maxWorkers: 1, draftPreview: true, ...options.resourcePolicy };
   // Editorial assembly is owned by FilmCraft (free craft stack).
   const editorialEngine = options.editorialEngine || 'filmcraft';
@@ -40,7 +43,7 @@ export function routeScenes(project, options = {}) {
     const grouped = new Map();
     for (const layer of scene.layers || []) {
       for (const { engine, layer: targetLayer } of collectLayerRoutes(layer)) {
-        const supported = DEFAULT_CAPABILITIES[engine] || [];
+        const supported = capabilityMap[engine] || [];
         const missingCapabilities = (targetLayer.requiredCapabilities || []).filter(cap => !supported.includes(cap));
         if (!availableEngines.has(engine)) issues.push({ code: 'ENGINE_UNAVAILABLE', severity: 'error', sceneId: scene.id, layerId: targetLayer.id, engine, message: `${engine} is required by layer ${targetLayer.id}, but is not available in this runtime.` });
         if (missingCapabilities.length) issues.push({ code: 'CAPABILITY_UNMAPPED', severity: 'warning', sceneId: scene.id, layerId: targetLayer.id, engine, missingCapabilities, message: `Engine capability map does not yet describe: ${missingCapabilities.join(', ')}.` });

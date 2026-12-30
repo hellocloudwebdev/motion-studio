@@ -1,0 +1,62 @@
+name: Integration Browser & Determinism
+
+# Phase 4 Task 4.1: Nightly and manual-dispatch real browser + FFmpeg determinism
+# verification workflow. Motion Studio scripts keep Chromium sandbox flags out
+# of defaults (ADR-011); see docs/spikes/HYPERFRAMES_MULTILAYER_AND_DETERMINISM_SPIKE.md
+# for upstream hyperframes@0.8.86 flag notes.
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  determinism-and-contracts:
+    name: browser + ffmpeg determinism (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify MCP contracts, security invariants, and doc counts
+        run: >
+          node --test
+          packages/core/test/ir-compat-snapshot.test.mjs
+          servers/mcp-server/test/tool-surface-contract.test.mjs
+          servers/mcp-server/test/render-tools.test.mjs
+          packages/orchestrator/test/mcp-governance-render-scopes.test.mjs
+          packages/render-manager/test/ssim-psnr-determinism.test.mjs
+          packages/render-manager/test/preflight-and-telemetry.test.mjs
+          packages/render-manager/test/frame-checkpoint.test.mjs
+          packages/adapter-sdk/test/adapter-lifecycle-conformance.test.mjs
+          apps/desktop/test/desktop-smoke.test.mjs
+          apps/local-runtime/test/render-jobs-baseline.test.mjs
+          scripts/check-tool-count-docs.test.mjs
+          scripts/security-invariants.test.mjs
+
+      - name: Run render pipeline micro-benchmark
+        run: node scripts/benchmark-render-pipeline.mjs --json

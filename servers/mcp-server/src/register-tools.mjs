@@ -32,6 +32,7 @@ import { generateMediaDerivatives } from '../../../packages/media-derivatives/sr
 import { createEditorialAssembly, validateEditorialAssembly } from '../../../packages/editorial-assembly/src/index.mjs';
 import { exportEditorialInterchange } from '../../../packages/editorial-interchange/src/index.mjs';
 import { createProductionBrief, buildCreativeWorkflow, validateProductionBrief, validatePlanningArtifacts, compilePlanningArtifacts } from '../../../packages/production-planning/src/index.mjs';
+import { registerRenderTools } from './register-render-tools.mjs';
 
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const projectSchema = z.record(z.string(), z.unknown());
@@ -50,7 +51,8 @@ async function writeFileAtomic(target, content) {
 }
 
 /**
- * Create a Motion Studio McpServer instance with all 56 video.* tools registered.
+ * Create a Motion Studio McpServer instance with all 56 video.* tools and
+ * 7 async render.* tools registered (63 total).
  * Shared by both stdio (`servers/mcp-server/src/index.mjs`) and stateless Streamable HTTP (`/mcp`).
  */
 export function createMotionStudioMcpServer(options = {}) {
@@ -537,6 +539,15 @@ export function createMotionStudioMcpServer(options = {}) {
       forwardApproval: true
     });
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: Boolean(result?.isError) };
+  });
+
+  registerRenderTools(server, {
+    projectsRoot,
+    renderJobQueue: options.renderJobQueue ?? null,
+    renderSupportedEngines: options.renderSupportedEngines ?? null,
+    runtimeUrl: options.runtimeUrl ?? process.env.MOTION_STUDIO_RUNTIME_URL ?? null,
+    runtimeToken: options.runtimeToken ?? process.env.MOTION_STUDIO_MCP_TOKEN ?? process.env.MOTION_STUDIO_TOKEN ?? null,
+    fetchImpl: options.fetchImpl ?? globalThis.fetch
   });
 
   return server;

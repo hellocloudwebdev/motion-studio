@@ -105,10 +105,29 @@ export function evaluateRenderEvidence(manifest, context = {}) {
     defects.push(defect("BLOCKING_" + String(warning.code || "WARNING"), "high", warning.message || "A blocking compiler warning remains.", warning.repairOwner || "engine-router", warning.sceneId || attribution.sceneId, warning.evidence || null, warning.timeRangeFrames || attribution.timeRangeFrames));
   }
   defects.push(...mediaFindingDefects(context?.mediaFindings, { fps, scenes: context?.scenes, evidencePath: context?.evidencePath }));
+  const referenceComparison = context?.referenceComparison && typeof context.referenceComparison === "object"
+    ? context.referenceComparison
+    : null;
+  if (referenceComparison && referenceComparison.passed === false) {
+    defects.push(defect("REFERENCE_DRIFT", "high", "Rendered output drifted below SSIM/PSNR thresholds compared to reference.", "technical-qa", null, { type: "reference-comparison", ssim: referenceComparison.ssim ?? null, psnrDb: referenceComparison.psnrDb ?? null }));
+  }
+  const determinism = context?.determinism && typeof context.determinism === "object"
+    ? context.determinism
+    : null;
+  if (determinism && determinism.deterministic === false) {
+    defects.push(defect("NONDETERMINISTIC_RENDER", "high", "Two-session determinism probe detected frame variance beyond tolerance.", "render-engine", null, { type: "determinism-probe", mismatches: determinism.mismatches?.length ?? 0, minSsim: determinism.minSsim ?? null }));
+  }
   const summary = Object.fromEntries(["critical", "high", "medium", "low"].map(level => [level, defects.filter(item => item.severity === level).length]));
   summary.total = defects.length;
   const passed = !defects.some(item => severityRank[item.severity] <= severityRank.high);
-  return { passed, productionReady: passed && manifest.productionReady === true, defects, summary };
+  return {
+    passed,
+    productionReady: passed && manifest.productionReady === true,
+    defects,
+    summary,
+    ...(referenceComparison ? { referenceComparison } : {}),
+    ...(determinism ? { determinism } : {})
+  };
 }
 
 export function createRepairPlan(qaResult, options = {}) {

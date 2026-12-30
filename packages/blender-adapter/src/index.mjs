@@ -855,3 +855,42 @@ export async function renderBlenderFrame(project, scene, { projectRoot, frame, s
   if (!info.isFile() || info.size === 0) throw new Error('Blender single-frame render produced no usable frame ' + frame + ' at ' + file);
   return { projectId, sceneId, engine: 'blender', frame, file, bytes: info.size, verified: true };
 }
+
+// Phase 3 Task 3.1: adapter-sdk 5-method lifecycle facade preserving all existing exports.
+export async function createBlenderAdapter({ renderFn = renderBlenderScene } = {}) {
+  const { BUILTIN_ADAPTER_MANIFESTS, defineAdapter } = await import('../../adapter-sdk/src/index.mjs');
+  const manifest = BUILTIN_ADAPTER_MANIFESTS.find(item => item.id === 'motion.blender');
+  let activeController = null;
+  return defineAdapter(manifest, {
+    validate(project) {
+      const issues = [];
+      for (const scene of project?.scenes || []) {
+        if (!Number.isInteger(scene?.durationFrames) || scene.durationFrames <= 0) {
+          issues.push({ code: 'BLENDER_INVALID_DURATION', severity: 'error', message: `Scene ${scene?.id} needs positive integer durationFrames.` });
+        }
+      }
+      return { valid: issues.length === 0, issues };
+    },
+    async prepare(_project, options = {}) {
+      return { ready: true, sceneId: options.scene?.id || options.sceneId || null };
+    },
+    async render(project, options = {}) {
+      activeController = new AbortController();
+      const signal = options.signal || activeController.signal;
+      const scene = options.scene || project?.scenes?.find(s => s?.id === options.sceneId) || project?.scenes?.[0];
+      try {
+        return await renderFn(project, scene, { ...options, signal });
+      } finally {
+        activeController = null;
+      }
+    },
+    cancel(reason = 'Cancelled') {
+      activeController?.abort(new Error(reason));
+      return { cancelled: true };
+    },
+    dispose() {
+      activeController = null;
+      return { disposed: true };
+    }
+  });
+}

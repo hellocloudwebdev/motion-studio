@@ -1,5 +1,5 @@
-export { generateSfx, buildSfxPlan, SFX_KIND_NAMES, SFX_TERMS } from './generate-sfx.mjs';
-export { generateMusicBed, buildMusicBedPlan, parseMusicKey, MUSIC_MOODS, MUSIC_MOOD_NAMES, MUSIC_TERMS } from './generate-music-bed.mjs';
+export { generateSfx, buildSfxPlan, SFX_KIND_NAMES, SFX_PRESETS, listSfxPresets, SFX_TERMS } from './generate-sfx.mjs';
+export { generateMusicBed, buildMusicBedPlan, parseMusicKey, MUSIC_MOODS, MUSIC_MOOD_NAMES, MUSIC_PRESETS, listMusicPresets, MUSIC_TERMS } from './generate-music-bed.mjs';
 export { generateGradientImage, buildGradientImagePlan, DEFAULT_GRADIENT_PALETTE, GRADIENT_IMAGE_TERMS } from './generate-gradient-image.mjs';
 export {
   generateOpenRouterImage, resolveOpenRouterImageOptions, assertValidImagePrompt,

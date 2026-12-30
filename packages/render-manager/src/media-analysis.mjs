@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { resolveMediaExecutable } from "../../ffmpeg/src/resolve.mjs";
+import { buildSsimPsnrPlan, parseSsimPsnrLogs, resolveMediaExecutable } from "../../ffmpeg/src/index.mjs";
 
 function run(command, args, options = {}) {
   const actual = (command === "ffmpeg" || command === "ffprobe")
@@ -256,5 +256,27 @@ export async function analyzeRenderedMedia({ input, media, frameEvidence = [], o
     version: 1, thresholds,
     detectors: { black: { exitCode: black.code, events: blackEvents }, freeze: { exitCode: freeze.code, events: freezeEvents }, silence: { skipped: !media?.hasAudio, events: silenceEvents }, loudness: { skipped: !media?.hasAudio, measurements: audioLoudness }, perceptual, ocr },
     findings, passed: !blocking, analyzedAt: new Date().toISOString()
+  };
+}
+
+// FFmpeg-based SSIM/PSNR comparison between two images or videos (zero new deps,
+// array-arg spawn via packages/ffmpeg plan).
+export async function computeSsimPsnr(referencePath, candidatePath, { signal, minSsim = null, minPsnrDb = null } = {}) {
+  const plan = buildSsimPsnrPlan({ reference: referencePath, candidate: candidatePath });
+  const result = await run(plan.executable, plan.args, { signal });
+  if (result.code !== 0) {
+    throw new Error("FFmpeg SSIM/PSNR comparison failed: " + result.stderr.slice(-2000));
+  }
+  const parsed = parseSsimPsnrLogs(result.stderr);
+  const ssimPass = minSsim === null || (parsed.ssim !== null && parsed.ssim >= Number(minSsim));
+  const psnrPass = minPsnrDb === null || parsed.identical || (parsed.psnrDb !== null && parsed.psnrDb >= Number(minPsnrDb));
+  return {
+    referencePath: plan.reference,
+    candidatePath: plan.candidate,
+    ssim: parsed.ssim,
+    psnrDb: parsed.psnrDb,
+    identical: parsed.identical,
+    passed: ssimPass && psnrPass,
+    raw: parsed.raw
   };
 }

@@ -43,8 +43,10 @@ export function createRenderJobQueue({
   storeFile = null,
   maxConcurrency = 1,
   staleTimeoutMs = 5 * 60 * 1000,
+  sweepIntervalMs = 0,
   runner = null,
-  onEvent = () => {}
+  onEvent = () => {},
+  onPersistError = null
 } = {}) {
   const effectiveConcurrency = Math.max(1, Math.min(4, Math.floor(Number(maxConcurrency) || 1)));
   let jobs = [];
@@ -52,17 +54,44 @@ export function createRenderJobQueue({
   let runningCount = 0;
   let loaded = false;
   let saveChain = Promise.resolve();
+  let lastPersistError = null;
+  let sweepTimer = null;
 
-  function emit(type, job) {
+  function emit(type, job, extra = null) {
     try {
-      onEvent({ type, jobId: job.id, status: job.status, progress: job.progress, currentStage: job.currentStage });
+      onEvent({
+        type,
+        jobId: job?.id ?? null,
+        status: job?.status ?? null,
+        progress: job?.progress ?? null,
+        currentStage: job?.currentStage ?? null,
+        ...(extra ? { detail: extra } : {})
+      });
     } catch { /* observers never break the queue */ }
   }
 
   function persist() {
     if (!storeFile) return Promise.resolve();
     const snapshot = { schemaVersion: '1.0.0', updatedAt: nowIso(), jobs };
-    saveChain = saveChain.then(() => atomicWriteJson(storeFile, snapshot)).catch(() => {});
+    saveChain = saveChain
+      .then(() => atomicWriteJson(storeFile, snapshot))
+      .then(() => {
+        lastPersistError = null;
+      })
+      .catch(err => {
+        const record = {
+          code: typeof err?.code === 'string' ? err.code : 'PERSIST_FAILED',
+          message: String(err?.message || err),
+          at: nowIso()
+        };
+        lastPersistError = record;
+        emit('persist_error', null, record);
+        if (typeof onPersistError === 'function') {
+          try { onPersistError(err, record); } catch { /* observer errors must not wedge saveChain */ }
+        } else {
+          console.warn(`[render-job-queue] Failed to persist ${storeFile}: ${record.code} ${record.message}`);
+        }
+      });
     return saveChain;
   }
 
@@ -192,6 +221,8 @@ export function createRenderJobQueue({
         ? { projectIrSha256: input.projectIrSha256.toLowerCase() }
         : {}),
       attempts: 0,
+      attempt: 0,
+      attemptHistory: [],
       createdAt: ts,
       updatedAt: ts,
       lastHeartbeatAt: ts,
@@ -286,11 +317,47 @@ export function createRenderJobQueue({
       err.code = 'JOB_NOT_RETRYABLE';
       throw err;
     }
-    transition(job, 'queued', { currentStage: 'queued', progress: 0, error: null });
-    pushLog(job, `Re-queued for retry (previous attempts=${job.attempts}).`, { stage: 'queued' });
+    if (!Array.isArray(job.attemptHistory)) job.attemptHistory = [];
+    const previousAttempt = Number.isInteger(job.attempt) && job.attempt > 0
+      ? job.attempt
+      : (Number.isInteger(job.attempts) ? job.attempts : 0);
+    job.attemptHistory.push({
+      attempt: previousAttempt,
+      status: job.status,
+      startedAt: job.startedAt ?? null,
+      completedAt: job.completedAt ?? null,
+      artifact: job.artifact ? structuredClone(job.artifact) : null,
+      error: job.error ? structuredClone(job.error) : null,
+      archivedAt: nowIso()
+    });
+    job.artifact = null;
+    job.startedAt = null;
+    transition(job, 'queued', { currentStage: 'queued', progress: 0, error: null, artifact: null });
+    pushLog(job, `Re-queued for retry (previous attempts=${previousAttempt}).`, { stage: 'queued' });
     await persist();
     if (runner) void pump();
     return cloneJob(job);
+  }
+
+  function startStaleSweepInterval({ intervalMs = 60_000, maxIdleMs = staleTimeoutMs } = {}) {
+    stopStaleSweepInterval();
+    const ms = Math.max(25, Math.floor(Number(intervalMs) || 60_000));
+    sweepTimer = setInterval(() => {
+      void sweepStaleJobs({ maxIdleMs }).catch(() => {});
+    }, ms);
+    if (typeof sweepTimer.unref === 'function') sweepTimer.unref();
+    return sweepTimer;
+  }
+
+  function stopStaleSweepInterval() {
+    if (sweepTimer) {
+      clearInterval(sweepTimer);
+      sweepTimer = null;
+    }
+  }
+
+  if (Number(sweepIntervalMs) > 0) {
+    startStaleSweepInterval({ intervalMs: Number(sweepIntervalMs), maxIdleMs: staleTimeoutMs });
   }
 
   async function sweepStaleJobs({ maxIdleMs = staleTimeoutMs, nowMs = Date.now() } = {}) {
@@ -320,6 +387,8 @@ export function createRenderJobQueue({
     const controller = new AbortController();
     controllers.set(job.id, controller);
     job.attempts = (job.attempts || 0) + 1;
+    job.attempt = job.attempts;
+    if (!Array.isArray(job.attemptHistory)) job.attemptHistory = [];
     try {
       transition(job, 'preparing', { currentStage: 'preparing', progress: 10 });
       pushLog(job, `Starting attempt ${job.attempts} (${job.engine}).`, { stage: 'preparing' });
@@ -396,6 +465,34 @@ export function createRenderJobQueue({
     }
   }
 
+  async function stats() {
+    await load();
+    const byStatus = Object.fromEntries(RENDER_JOB_STATUSES.map(status => [status, 0]));
+    for (const job of jobs) {
+      byStatus[job.status] = (byStatus[job.status] || 0) + 1;
+    }
+    const active = jobs.filter(j => ACTIVE_STATES.has(j.status)).length;
+    return {
+      total: jobs.length,
+      queued: byStatus.queued || 0,
+      active,
+      completed: byStatus.completed || 0,
+      failed: byStatus.failed || 0,
+      cancelled: byStatus.cancelled || 0,
+      byStatus,
+      runningCount,
+      maxConcurrency: effectiveConcurrency,
+      lastPersistError: lastPersistError ? { ...lastPersistError } : null
+    };
+  }
+
+  async function position(id) {
+    await load();
+    const queued = jobs.filter(j => j.status === 'queued');
+    const idx = queued.findIndex(j => j.id === id);
+    return idx >= 0 ? idx + 1 : null;
+  }
+
   return {
     maxConcurrency: effectiveConcurrency,
     load,
@@ -410,11 +507,16 @@ export function createRenderJobQueue({
         .reverse()
         .map(cloneJob);
     },
+    stats,
+    position,
+    getLastPersistError: () => (lastPersistError ? { ...lastPersistError } : null),
     transitionJob,
     heartbeat,
     cancelJob,
     retryJob,
     sweepStaleJobs,
+    startStaleSweepInterval,
+    stopStaleSweepInterval,
     pump,
     waitForIdle: async () => {
       while (runningCount > 0) await new Promise(r => setTimeout(r, 15));

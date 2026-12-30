@@ -9,6 +9,10 @@ import { parseProbeOutput } from '../../ffmpeg/src/index.mjs';
 import { evaluateRenderEvidence, createRepairPlan, persistQaRecord, runVisualCritic, projectIrSha256, reflowProjectForTarget, auditReflowedLayout, validateProject, verifyEngineOutputMetadata } from '../../core/src/index.mjs';
 import { assessHostResources } from '../../orchestrator/src/scheduler.mjs';
 import { analyzeRenderedMedia } from './media-analysis.mjs';
+import { checkDiskHeadroom, resolveAttemptFrameStore } from './preflight.mjs';
+import { createTelemetryLogger } from './telemetry-log.mjs';
+
+export { checkDiskHeadroom, resolveAttemptFrameStore, createTelemetryLogger };
 
 const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -16,6 +20,41 @@ const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 // file names (scenes/<id>.html). Exported so downstream assembly paths (mixed
 // renders) key their own artifacts by the same segment names.
 export const safeSceneId = value => String(value).replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 80) || 'scene';
+
+const JOB_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
+
+// Canonical attempt-scoped evidence directory helper (shared with Phase 2
+// frame store and telemetry.jsonl). When jobId is omitted, callers fall back
+// to legacy outputRoot placement for backward compatibility.
+export function resolveAttemptEvidenceDir(outputRoot, { jobId = null, attempt = 1 } = {}) {
+  if (!jobId) return null;
+  const safeJobId = String(jobId).trim();
+  if (!JOB_ID_PATTERN.test(safeJobId)) {
+    const err = new Error('Invalid jobId for attempt evidence directory: must match [a-zA-Z0-9_-]{1,80}.');
+    err.code = 'INVALID_JOB_ID';
+    throw err;
+  }
+  const safeAttempt = Number.isInteger(attempt) && attempt > 0 ? attempt : 1;
+  return path.join(path.resolve(outputRoot), 'jobs', safeJobId, `attempt-${safeAttempt}`);
+}
+
+export function buildRenderQaError({ qaReportPath, repairPlanPath, checks = {}, qaResult = null, jobId = null, attempt = 1 } = {}) {
+  const failedChecks = Object.entries(checks || {}).filter(([, ok]) => !ok).map(([name]) => name);
+  const failedDefects = (Array.isArray(qaResult?.defects) ? qaResult.defects : [])
+    .filter(d => d && (d.severity === 'critical' || d.severity === 'high'))
+    .map(d => d.code)
+    .filter(Boolean);
+  const err = new Error('Rendered media failed deterministic QA. See QA report: ' + qaReportPath);
+  err.code = 'RENDER_QA_FAILED';
+  err.qaReportPath = qaReportPath;
+  err.repairPlanPath = repairPlanPath;
+  err.failedChecks = failedChecks;
+  err.failedDefects = failedDefects;
+  err.attempt = Number.isInteger(attempt) && attempt > 0 ? attempt : 1;
+  err.jobId = jobId || null;
+  err.retryable = false;
+  return err;
+}
 
 // The render manifest sidecar is derived from the output artifact. Label-scoped
 // renders (targeted re-renders, mixed scene passes) must not overwrite the
@@ -161,6 +200,17 @@ export async function renderHyperFramesProject(project, options = {}) {
   const installRoot = path.resolve(options.installRoot || MODULE_ROOT);
   const cli = await resolveHyperFramesCli(installRoot);
   await mkdir(outputRoot, { recursive: true });
+  const preJobId = typeof options.jobId === 'string' && options.jobId.trim() ? options.jobId.trim() : null;
+  const preAttempt = Number.isInteger(options.attempt) && options.attempt > 0 ? options.attempt : 1;
+  const preEvidenceDir = resolveAttemptEvidenceDir(outputRoot, { jobId: preJobId, attempt: preAttempt });
+  const telemetry = preEvidenceDir && options.skipTelemetry !== true
+    ? createTelemetryLogger(path.join(preEvidenceDir, 'telemetry.jsonl'), { baseFields: { jobId: preJobId, attempt: preAttempt, engine: 'hyperframes' } })
+    : null;
+  if (options.skipDiskPreflight !== true && (options.minFreeBytes !== undefined || preEvidenceDir)) {
+    const disk = await checkDiskHeadroom(outputRoot, { minFreeBytes: options.minFreeBytes });
+    telemetry?.log('preflight_disk_ok', { freeBytes: disk.freeBytes, minFreeBytes: disk.minFreeBytes });
+  }
+  telemetry?.log('render_start', { quality, projectId: project?.project?.id || null });
   const sceneIds = Array.isArray(options.sceneIds) && options.sceneIds.length ? options.sceneIds.map(id => String(id)) : null;
   if (sceneIds) {
     const known = new Set((project.scenes || []).map(scene => scene?.id));
@@ -233,7 +283,11 @@ export async function renderHyperFramesProject(project, options = {}) {
   const expectedWidth = Number(project.project.canvas.width);
   const expectedHeight = Number(project.project.canvas.height);
   const mediaAnalysisOptions = { safeAreaPercent: project.project.canvas.safeAreaPercent ?? 5, ...(options.mediaAnalysis || {}) };
-  const inspectionDir = path.join(outputRoot, 'qa-frames');
+  const attempt = Number.isInteger(options.attempt) && options.attempt > 0 ? options.attempt : 1;
+  const jobId = typeof options.jobId === 'string' && options.jobId.trim() ? options.jobId.trim() : null;
+  const evidenceDir = resolveAttemptEvidenceDir(outputRoot, { jobId, attempt });
+  const inspectionDir = evidenceDir ? path.join(evidenceDir, 'qa-frames') : path.join(outputRoot, 'qa-frames');
+  if (evidenceDir) await mkdir(evidenceDir, { recursive: true });
   await mkdir(inspectionDir, { recursive: true });
   let outputFile = null, outputBytes = 0, media = null, checks = {}, frameEvidence = [], mediaAnalysis = null, segments = null;
 
@@ -410,7 +464,12 @@ export async function renderHyperFramesProject(project, options = {}) {
     verified,
     productionReady: false
   };
-  const renderManifestPath = renderManifestPathFor(outputRoot, outputFile, renderLabel);
+  const renderManifestPath = evidenceDir
+    ? path.join(evidenceDir, path.basename(outputFile) + '.render.json')
+    : renderManifestPathFor(outputRoot, outputFile, renderLabel);
+  const qaReportPath = evidenceDir ? path.join(evidenceDir, 'qa-report.json') : path.join(outputRoot, 'qa-report.json');
+  const repairPlanPath = evidenceDir ? path.join(evidenceDir, 'repair-plan.json') : path.join(outputRoot, 'repair-plan.json');
+  const qaProjectPath = evidenceDir ? path.join(evidenceDir, 'project-with-qa.json') : path.join(outputRoot, 'project-with-qa.json');
   // Media blockers stay on the manifest record; inside QA they are represented as
   // localized render-media defects instead of lossy BLOCKING_* warnings.
   const qaResult = evaluateRenderEvidence(
@@ -423,6 +482,13 @@ export async function renderHyperFramesProject(project, options = {}) {
   });
   manifest.qa = qaResult;
   manifest.repairPlan = repairPlan;
+  manifest.qaReportPath = qaReportPath;
+  manifest.repairPlanPath = repairPlanPath;
+  if (evidenceDir) {
+    manifest.jobId = jobId;
+    manifest.attempt = attempt;
+    manifest.evidenceDir = evidenceDir;
+  }
   manifest.productionReady = qaResult.passed && verified && blockingWarnings.length === 0;
   if (typeof options.visualCriticProvider === 'function') {
     manifest.visualCritic = await runVisualCritic({
@@ -433,17 +499,29 @@ export async function renderHyperFramesProject(project, options = {}) {
     });
   }
   await writeFile(renderManifestPath, JSON.stringify(manifest, null, 2) + '\n');
-  await writeFile(path.join(outputRoot, 'qa-report.json'), JSON.stringify(qaResult, null, 2) + '\n');
-  await writeFile(path.join(outputRoot, 'repair-plan.json'), JSON.stringify(repairPlan, null, 2) + '\n');
+  await writeFile(qaReportPath, JSON.stringify(qaResult, null, 2) + '\n');
+  await writeFile(repairPlanPath, JSON.stringify(repairPlan, null, 2) + '\n');
   const qaProject = persistQaRecord(project, {
     run: { id: project.project.id + '-' + Date.now(), renderManifest: path.basename(renderManifestPath) },
     qaResult: { ...qaResult, productionReady: manifest.productionReady },
     repairPlan
   });
-  await writeFile(path.join(outputRoot, 'project-with-qa.json'), JSON.stringify(qaProject, null, 2) + '\n');
+  await writeFile(qaProjectPath, JSON.stringify(qaProject, null, 2) + '\n');
+  if (telemetry) {
+    telemetry.log('render_complete', {
+      verified,
+      productionReady: manifest.productionReady,
+      bytes: outputBytes,
+      qaReportPath,
+      repairPlanPath
+    });
+    await telemetry.flush();
+  }
   // Callers driving their own repair loop can pass throwOnQaFailure: false and
   // inspect manifest.qa / manifest.repairPlan instead of catching the throw.
-  if (throwOnQaFailure && !manifest.productionReady) throw new Error('Rendered media failed deterministic QA. See QA report: ' + path.join(outputRoot, 'qa-report.json'));
+  if (throwOnQaFailure && !manifest.productionReady) {
+    throw buildRenderQaError({ qaReportPath, repairPlanPath, checks, qaResult, jobId, attempt });
+  }
   return manifest;
 }
 

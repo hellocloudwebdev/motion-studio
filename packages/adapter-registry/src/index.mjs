@@ -274,6 +274,18 @@ export function createAdapterRegistry({
         .map(a => a.engineKey || a.id)
         .filter(Boolean);
     },
+    // Returns { [engineKey]: string[] } capability descriptors from the
+    // registry so routeScenes() can consume adapter-registry as its source of
+    // truth without adding a dependency to packages/core (TD-ARCH-03).
+    resolveEngineCapabilities(scopeOpts = {}) {
+      const map = {};
+      for (const adapter of this.list({ ...scopeOpts, onlyEnabled: true })) {
+        const key = adapter.engineKey || adapter.id;
+        if (!key) continue;
+        map[key] = Array.isArray(adapter.capabilities) ? [...adapter.capabilities] : [];
+      }
+      return map;
+    },
     // Safe local manifest discovery (no symlink escape, requires manifest.json).
     async discoverFromDirectory(dirPath, { loadEntries = false } = {}) {
       const base = await realpath(dirPath);

@@ -21,6 +21,12 @@ const SFX_KINDS = {
 };
 
 export const SFX_KIND_NAMES = Object.keys(SFX_KINDS);
+export const SFX_PRESETS = Object.freeze(
+  Object.fromEntries(Object.entries(SFX_KINDS).map(([name, cfg]) => [name, Object.freeze({ kind: name, ...cfg })]))
+);
+export function listSfxPresets() {
+  return Object.values(SFX_PRESETS).map(preset => ({ ...preset }));
+}
 
 const seconds = value => value.toFixed(6);
 const hertz = value => String(Math.round(value * 10000) / 10000);

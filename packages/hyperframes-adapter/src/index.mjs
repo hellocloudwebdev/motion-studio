@@ -611,3 +611,40 @@ export async function compileHyperFramesProject(project, options = {}) {
   await writeFile(path.join(outputDir, 'render-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
   return { outputDir, manifest, warnings };
 }
+
+// Phase 3 Task 3.1: adapter-sdk 5-method lifecycle facade preserving all existing exports.
+export async function createHyperFramesAdapter({ renderFn = null } = {}) {
+  const [{ BUILTIN_ADAPTER_MANIFESTS, defineAdapter }] = await Promise.all([
+    import('../../adapter-sdk/src/index.mjs')
+  ]);
+  const manifest = BUILTIN_ADAPTER_MANIFESTS.find(item => item.id === 'motion.hyperframes');
+  let activeController = null;
+  return defineAdapter(manifest, {
+    validate(project) {
+      return validateProject(project);
+    },
+    async prepare(project, options = {}) {
+      const validation = validateProject(project);
+      if (!validation.valid) return { ready: false, validation };
+      return { ready: true, outputDir: options.engineRoot || null };
+    },
+    async render(project, options = {}) {
+      activeController = new AbortController();
+      const signal = options.signal || activeController.signal;
+      const fn = renderFn || (await import('../../render-manager/src/index.mjs')).renderHyperFramesProject;
+      try {
+        return await fn(project, { ...options, signal });
+      } finally {
+        activeController = null;
+      }
+    },
+    cancel(reason = 'Cancelled') {
+      activeController?.abort(new Error(reason));
+      return { cancelled: true };
+    },
+    dispose() {
+      activeController = null;
+      return { disposed: true };
+    }
+  });
+}

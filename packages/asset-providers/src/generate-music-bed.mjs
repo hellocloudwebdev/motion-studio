@@ -19,6 +19,12 @@ export const MUSIC_MOODS = {
 };
 
 export const MUSIC_MOOD_NAMES = Object.keys(MUSIC_MOODS);
+export const MUSIC_PRESETS = Object.freeze(
+  Object.fromEntries(Object.entries(MUSIC_MOODS).map(([mood, cfg]) => [mood, Object.freeze({ mood, progression: cfg.progression.map(step => [...step]) })]))
+);
+export function listMusicPresets() {
+  return Object.values(MUSIC_PRESETS).map(preset => ({ mood: preset.mood, progression: preset.progression.map(step => [...step]) }));
+}
 const KEY_PATTERN = /^([A-G])([#b]?)(m?)$/;
 
 export function parseMusicKey(key) {
