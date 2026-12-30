@@ -349,7 +349,7 @@ export function createMotionStudioMcpServer(options = {}) {
   server.tool('video.capture_learning', 'Capture strictly separated project memory, user preferences, and reusable pattern candidates from a completed project.', {
     project: projectSchema
   }, async ({ project }) => ({
-    content: [{ type: 'text', text: JSON.stringify(captureProductionLearning(project), null, 2) }]
+    content: [{ type: 'text', text: JSON.stringify(captureProductionLearning({ project }), null, 2) }]
   }));
   server.tool('video.list_templates', 'List templates in a versioned Motion Studio template registry.', {
     registryPath: z.string().min(1), status: z.enum(['draft', 'approved', 'retired']).optional()
