@@ -7,6 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectCraftApplications, resolveBlenderCommand } from './software-detect.mjs';
 import { probeMediaExecutableVersion } from '../packages/ffmpeg/src/resolve.mjs';
+import { MOTION_RENDER_NAME, MOTION_RENDER_VERSION, resolveChromiumExecutable } from '../packages/render-manager/src/motion-render.mjs';
+import { loadCraftSettingsSync, resolveScultaCommand } from '../packages/craft-mcp-client/src/index.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nodeMajor = Number(process.versions.node.split('.')[0]);
@@ -65,7 +67,7 @@ for (const [label, bin] of [['FFmpeg', 'ffmpeg'], ['FFprobe', 'ffprobe']]) {
   }
 }
 
-const hyperframes = await packageVersion('hyperframes');
+const nativeBrowser = await resolveChromiumExecutable();
 const craftClient = await packageVersion('@motion-studio/craft-mcp-client');
 const software = detectCraftApplications();
 
@@ -97,6 +99,21 @@ function credentialPresence(name) {
   if (envLocalKeys.has(name)) return { present: true, source: '.env.local' };
   return { present: false, source: null };
 }
+// Also check encrypted secret store presence (never read values into output).
+let secretStoreRef = null;
+try {
+  const { createSecretStore } = await import('../packages/orchestrator/src/secret-store.mjs');
+  secretStoreRef = createSecretStore();
+} catch { secretStoreRef = null; }
+async function credentialPresenceWithVault(name) {
+  const base = credentialPresence(name);
+  if (base.present) return base;
+  if (secretStoreRef && typeof secretStoreRef.getSecret === 'function') {
+    const val = await secretStoreRef.getSecret(name).catch(() => null);
+    if (typeof val === 'string' && val.trim()) return { present: true, source: 'secret-store' };
+  }
+  return base;
+}
 const browserCandidates = [];
 for (const name of ['HYPERFRAMES_BROWSER_PATH', 'PRODUCER_HEADLESS_SHELL_PATH']) {
   if (typeof process.env[name] === 'string' && process.env[name].trim()) browserCandidates.push({ source: 'env:' + name, path: path.resolve(process.env[name].trim()) });
@@ -122,15 +139,34 @@ const result = {
   architecture: process.arch,
   runtime: { node: process.version, minimum: '24.0.0', compatible: nodeMajor >= 24 },
   checks,
-  npmPackages: { hyperframes, craftClient },
+  npmPackages: {
+    motionRender: { installed: true, engine: MOTION_RENDER_NAME, version: MOTION_RENDER_VERSION },
+    nativeRenderer: { installed: true, engine: MOTION_RENDER_NAME, version: MOTION_RENDER_VERSION },
+    hyperframes: { installed: false, removed: true, replacedBy: MOTION_RENDER_NAME },
+    craftClient
+  },
   envLocal: { present: envLocalText !== null, path: '.env.local' },
   credentials: {
-    openRouterApiKey: credentialPresence('OPENROUTER_API_KEY'),
-    fishAudioApiKey: credentialPresence('FISH_AUDIO_API_KEY')
+    openRouterApiKey: await credentialPresenceWithVault('OPENROUTER_API_KEY'),
+    fishAudioApiKey: await (async () => {
+      for (const key of ['FISH_AUDIO_API_KEY', 'FISH_API_KEY', 'FISH_AUDIO_AUTH_TOKEN']) {
+        const res = await credentialPresenceWithVault(key);
+        if (res.present) return res;
+      }
+      return { present: false, source: null };
+    })()
   },
-  hyperframesBrowser,
+  motionRenderBrowser: nativeBrowser
+    ? { prepared: true, source: nativeBrowser.source, path: nativeBrowser.path }
+    : hyperframesBrowser,
+  hyperframesBrowser: nativeBrowser
+    ? { prepared: true, source: nativeBrowser.source, path: nativeBrowser.path }
+    : hyperframesBrowser,
   benchmarkResults: { present: benchmarkResultsPresent, path: 'work/benchmark-results.json' },
   craft: software,
+  optionalTools: {
+    sculta: resolveScultaCommand({ settings: loadCraftSettingsSync() })
+  },
   policies: {
     craftMutationsRequireApproval: true,
     maxRenderWorkersDefault: 1
@@ -138,7 +174,7 @@ const result = {
   missing: [
     ...(nodeMajor < 24 ? ['Node.js 24+'] : []),
     ...checks.filter(x => ['FFmpeg','FFprobe'].includes(x.name) && !x.available).map(x => x.name),
-    ...(!hyperframes.installed ? ['HyperFrames npm package'] : []),
+    ...(!nativeBrowser && !hyperframesBrowser.prepared ? ['Chromium/Chrome/Edge browser for native renderer'] : []),
     ...(!craftClient.installed ? ['craft-mcp-client package'] : [])
   ]
 };

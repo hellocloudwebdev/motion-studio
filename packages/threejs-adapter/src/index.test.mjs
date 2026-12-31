@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os';
 import path from 'node:path';
 import { compileThreeJsScene, renderThreeJsScene, validateThreeJsScene } from './index.mjs';
-import { resolveHyperFramesCli } from '../../render-manager/src/index.mjs';
+import { resolveChromiumExecutable } from '../../render-manager/src/motion-render.mjs';
 
 function projectFixture({ alpha = false, assets = [], modelLayer = false, layers = null, shader = false, particles = false } = {}) {
   const baseLayers = [{
@@ -170,18 +170,18 @@ test('model layers compile the GLTFLoader and copy the model into composition as
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-// Runtime renders need the HyperFrames CLI and a usable headless browser;
-// environments without them skip instead of failing the suite (same contract
-// as the blender-adapter fixture tests). CI sets MOTION_STUDIO_SKIP_BROWSER_
-// TESTS=1 because docs/CI.md scopes browser rendering to developer hosts.
+// Runtime renders need a usable Chromium/Chrome/Edge executable for the native
+// Chromium CDP renderer; environments without one skip instead of failing the
+// suite (same contract as the blender-adapter fixture tests). CI sets
+// MOTION_STUDIO_SKIP_BROWSER_TESTS=1 because docs/CI.md scopes browser
+// rendering to developer hosts.
 const browserTestsSkipped = process.env.MOTION_STUDIO_SKIP_BROWSER_TESTS === '1';
-async function hyperframesToolchainAvailable() {
+async function nativeBrowserAvailable() {
   if (browserTestsSkipped) return false;
-  try { await resolveHyperFramesCli(); return true; }
-  catch { return false; }
+  return Boolean(await resolveChromiumExecutable());
 }
 
-test('alpha scene renders a verified transparent PNG sequence', { skip: await hyperframesToolchainAvailable() ? false : 'HyperFrames browser toolchain is required (CI sets MOTION_STUDIO_SKIP_BROWSER_TESTS=1).' }, async () => {
+test('alpha scene renders a verified transparent PNG sequence', { skip: await nativeBrowserAvailable() ? false : 'Native Chromium browser executable is required (CI sets MOTION_STUDIO_SKIP_BROWSER_TESTS=1).' }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'motion-three-alpha-render-'));
   try {
     const input = projectFixture({ alpha: true });

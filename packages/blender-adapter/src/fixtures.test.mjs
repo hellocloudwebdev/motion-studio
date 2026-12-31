@@ -6,11 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { renderBlenderScene } from './index.mjs';
 import { blenderToolchainAvailable, cornerPixelRgba, decodedFrameSignature } from './test-support.mjs';
 
-const FIXTURE_ROOT = fileURLToPath(new URL('../../../projects/blender-contract-fixtures', import.meta.url));
+const FIXTURE_ROOT = fileURLToPath(new URL('../test/fixtures/blender-contract-fixtures', import.meta.url));
 const fixtureProject = JSON.parse(await readFile(path.join(FIXTURE_ROOT, 'project.json'), 'utf8'));
 const fixtureScene = id => {
   const scene = fixtureProject.scenes.find(item => item.id === id);
-  if (!scene) throw new Error('Fixture scene missing from projects/blender-contract-fixtures/project.json: ' + id);
+  if (!scene) throw new Error('Fixture scene missing from blender-contract-fixtures/project.json: ' + id);
   return scene;
 };
 

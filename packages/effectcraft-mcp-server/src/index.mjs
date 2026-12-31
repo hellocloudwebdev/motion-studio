@@ -32,8 +32,8 @@ import { validateProject } from '../../core/src/index.mjs';
 
 const SERVER_NAME = 'motion-studio-effectcraft';
 const SERVER_VERSION = '1.0.0-alpha.1';
-const DEFAULT_TIMEOUT_MS = 120000;
-const MAX_TIMEOUT_MS = 600000;
+const DEFAULT_TIMEOUT_MS = 0; // 0 = unlimited; agent/watchdog monitors progress instead of killing long renders.
+const MAX_TIMEOUT_MS = 0;
 const RENDER_FORMATS = ['h264', 'hevc', 'av1', 'prores', 'webm'];
 const MASK_SHAPES = ['rect', 'ellipse', 'rounded', 'polygon', 'star'];
 const TRACK_MATTE_KINDS = ['alpha', 'alphaInverted', 'luma', 'lumaInverted', 'preserve'];
@@ -51,7 +51,7 @@ const HTTP_HOST = '127.0.0.1';
 const HTTP_PATH = '/mcp';
 const TOKEN_HEADER = 'x-motion-studio-token';
 const projectSchema = z.record(z.string(), z.unknown());
-const timeoutSchema = z.number().int().min(1000).max(MAX_TIMEOUT_MS).optional();
+const timeoutSchema = z.number().int().min(0).optional().describe('Optional timeout in milliseconds (0 = unlimited for long renders).');
 const idPattern = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/);
 
 export function createEffectCraftApproval({ projectId, runId, toolName, args = {}, approvedBy, privateKey, issuedBy = 'human-ui', singleUse = true, now = Date.now(), expiresInMs = 600000 } = {}) {
@@ -73,14 +73,14 @@ function runEffectCraftCli(command, args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS,
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
-    const timer = setTimeout(() => child.kill(), timeoutMs);
+    const timer = Number(timeoutMs) > 0 ? setTimeout(() => child.kill(), Number(timeoutMs)) : null;
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-2000000); });
     child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-20000); });
-    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('error', error => { if (timer) clearTimeout(timer); reject(error); });
     child.once('close', code => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (code === 0) return resolve({ stdout, stderr });
       const error = new Error('effectcraft-cli failed (exit ' + code + '). stderr: ' + stderr.slice(-800) + ' stdout: ' + stdout.slice(-800));
       error.stdout = stdout;
@@ -1031,12 +1031,15 @@ async function startEffectCraftHttpServer({ argv = [], env = process.env } = {})
   return httpServer;
 }
 
+export async function startEffectCraftStdioServer(options = {}) {
+  const server = buildEffectCraftServer(options);
+  await server.connect(new StdioServerTransport());
+  return server;
+}
+
 const invokedDirectly = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (invokedDirectly) {
   const argv = process.argv.slice(2);
   if (argv.includes('--http')) await startEffectCraftHttpServer({ argv });
-  else {
-    const server = buildEffectCraftServer();
-    await server.connect(new StdioServerTransport());
-  }
+  else await startEffectCraftStdioServer();
 }

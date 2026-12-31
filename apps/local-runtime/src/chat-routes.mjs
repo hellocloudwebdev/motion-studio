@@ -1,10 +1,10 @@
 // Modular runtime routes for Motion Studio Agent Harness sessions and NDJSON
 // turn streaming (extracted from server.mjs in Phase 3 Task 3.4).
 
-import { resolveProviderSlotRuntime } from '../../../packages/orchestrator/src/provider-config.mjs';
+import { loadProviderConfig, resolveProviderSlotRuntime } from '../../../packages/orchestrator/src/provider-config.mjs';
 import {
   SLASH_COMMANDS,
-  compactSessionMessages,
+  compactSessionWithMeta,
   createMotionStudioTools,
   createSession,
   deleteSession,
@@ -14,7 +14,8 @@ import {
   listSessions,
   loadSession,
   runAgentTurn,
-  saveSession
+  saveSession,
+  settleStaleToolCalls
 } from '../../../packages/agent-harness/src/index.mjs';
 import { createSignedToolApproval } from '../../../packages/craft-mcp-client/src/index.mjs';
 
@@ -33,6 +34,9 @@ export function createChatRoutes({
   approvalKeys,
   consumedApprovals,
   externalTools,
+  profileStore = null,
+  skillsRegistry = null,
+  adapterRegistry = null,
   validateProjectRef,
   listSkillNames,
   runDoctorCheck,
@@ -50,7 +54,9 @@ export function createChatRoutes({
         return send(res, 200, { skills: await listSkillNames() }), true;
       }
       if (req.method === 'GET' && pathname === '/api/chat/models') {
-        const llmSlot = await resolveProviderSlotRuntime('llm', providerOpts);
+        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        const reqEntryId = reqUrl.searchParams.get('entryId')?.trim().toLowerCase() || null;
+        const llmSlot = await resolveProviderSlotRuntime('llm', reqEntryId ? { ...providerOpts, entryId: reqEntryId } : providerOpts).catch(() => resolveProviderSlotRuntime('llm', providerOpts));
         const fallback = llmSlot.model ? [{ id: llmSlot.model, label: llmSlot.model }] : [];
         try {
           const discovered = await listProviderModels({
@@ -59,12 +65,13 @@ export function createChatRoutes({
             authMode: llmSlot.authMode,
             apiKey: llmSlot.apiKey,
             authToken: llmSlot.authToken,
+            customHeaders: llmSlot.customHeaders,
             timeoutMs: 6000
           });
           const merged = discovered.models.length ? discovered.models : fallback;
-          return send(res, 200, { provider: llmSlot.provider, activeModel: llmSlot.model, models: merged }), true;
+          return send(res, 200, { provider: llmSlot.provider, entryId: llmSlot.entryId, activeModel: llmSlot.model, models: merged }), true;
         } catch (err) {
-          return send(res, 200, { provider: llmSlot.provider, activeModel: llmSlot.model, models: fallback, warning: err.message }), true;
+          return send(res, 200, { provider: llmSlot.provider, entryId: llmSlot.entryId, activeModel: llmSlot.model, models: fallback, warning: err.message }), true;
         }
       }
       if (req.method === 'GET' && pathname === '/api/chat/sessions') {
@@ -85,8 +92,10 @@ export function createChatRoutes({
           title: body.title,
           mode: body.mode,
           permissionMode: body.permissionMode,
+          ...(body.enabledEngines && typeof body.enabledEngines === 'object' ? { enabledEngines: body.enabledEngines } : {}),
           projectId,
           provider,
+          ...(typeof body.providerEntryId === 'string' && body.providerEntryId.trim() ? { providerEntryId: body.providerEntryId.trim().toLowerCase().slice(0, 40) } : {}),
           model,
           ...sessOpts
         });
@@ -105,11 +114,25 @@ export function createChatRoutes({
         if (typeof body.title === 'string' && body.title.trim()) session.title = body.title.trim().slice(0, 120);
         if (body.mode === 'plan' || body.mode === 'build') session.mode = body.mode;
         if (body.permissionMode === 'ask' || body.permissionMode === 'allow-workspace') session.permissionMode = body.permissionMode;
+        if (body.enabledEngines && typeof body.enabledEngines === 'object') {
+          session.enabledEngines = {
+            motionStudio: body.enabledEngines.motionStudio !== undefined ? Boolean(body.enabledEngines.motionStudio) : (session.enabledEngines?.motionStudio !== false),
+            effectcraft: body.enabledEngines.effectcraft !== undefined ? Boolean(body.enabledEngines.effectcraft) : (session.enabledEngines?.effectcraft !== false),
+            filmcraft: body.enabledEngines.filmcraft !== undefined ? Boolean(body.enabledEngines.filmcraft) : (session.enabledEngines?.filmcraft !== false),
+            blender: body.enabledEngines.blender !== undefined ? Boolean(body.enabledEngines.blender) : (session.enabledEngines?.blender !== false),
+            sculta: body.enabledEngines.sculta !== undefined ? Boolean(body.enabledEngines.sculta) : (session.enabledEngines?.sculta === true)
+          };
+        }
         if (body.projectId !== undefined) session.projectId = await validateProjectRef(body.projectId);
         if (body.provider !== undefined) {
           if (body.provider === null || body.provider === '') session.provider = null;
           else if (typeof body.provider !== 'string' || !PROVIDER_ID_PATTERN.test(body.provider.trim())) throw new HttpError(400, 'Invalid provider id.');
           else session.provider = body.provider.trim();
+        }
+        if (body.providerEntryId !== undefined) {
+          if (body.providerEntryId === null || body.providerEntryId === '') session.providerEntryId = null;
+          else if (typeof body.providerEntryId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(body.providerEntryId.trim().toLowerCase())) throw new HttpError(400, 'Invalid providerEntryId.');
+          else session.providerEntryId = body.providerEntryId.trim().toLowerCase();
         }
         if (body.model !== undefined) {
           if (body.model === null || body.model === '') session.model = null;
@@ -132,10 +155,17 @@ export function createChatRoutes({
       const compactMatch = /^\/api\/chat\/sessions\/([a-zA-Z0-9_-]{4,80})\/compact$/.exec(pathname);
       if (compactMatch && req.method === 'POST') {
         const session = await loadSession(compactMatch[1], sessOpts);
-        const before = session.messages.length;
-        session.messages = compactSessionMessages(session.messages, 16);
+        const result = compactSessionWithMeta(session.messages, 16, { maxChars: 32_000, includeSummary: true });
+        session.messages = result.messages;
         await saveSession(session, sessOpts);
-        return send(res, 200, { session, before, after: session.messages.length }), true;
+        return send(res, 200, {
+          session,
+          before: result.beforeCount,
+          after: result.afterCount,
+          droppedCount: result.droppedCount,
+          clippedToolCount: result.clippedToolCount,
+          summary: result.summary
+        }), true;
       }
       const steerMatch = /^\/api\/chat\/sessions\/([a-zA-Z0-9_-]{4,80})\/steer$/.exec(pathname);
       if (steerMatch && req.method === 'POST') {
@@ -190,8 +220,24 @@ export function createChatRoutes({
           }
 
           const llmSlot = await resolveProviderSlotRuntime('llm', providerOpts);
+          const requestedEntryId = (typeof body.providerEntryId === 'string' && body.providerEntryId.trim() ? body.providerEntryId.trim().toLowerCase() : null)
+            || session.providerEntryId
+            || null;
+          let effectiveSlot = llmSlot;
+          if (requestedEntryId) {
+            effectiveSlot = await resolveProviderSlotRuntime('llm', { ...providerOpts, entryId: requestedEntryId }).catch(() => llmSlot);
+          }
+          const targetProvider = overrideProvider || (requestedEntryId ? effectiveSlot.provider : (session.provider || llmSlot.provider));
+          if (!requestedEntryId && targetProvider && targetProvider !== llmSlot.provider) {
+            const cfg = await loadProviderConfig(providerOpts).catch(() => null);
+            const llmEntries = Array.isArray(cfg?.slots?.llm?.entries) ? cfg.slots.llm.entries : [];
+            const matching = llmEntries.find(e => e?.provider === targetProvider);
+            if (matching?.id) {
+              effectiveSlot = await resolveProviderSlotRuntime('llm', { ...providerOpts, entryId: matching.id }).catch(() => llmSlot);
+            }
+          }
           const configuredSlots = await getConfiguredSlots();
-          const tools = createMotionStudioTools({
+          const toolsRaw = createMotionStudioTools({
             projectsRoot,
             skillsRoot,
             repoRoot,
@@ -204,19 +250,94 @@ export function createChatRoutes({
             doctorRunner: runDoctorCheck,
             externalTools
           });
+          // Apply per-chat user engine toggles (Blender, EffectCraft, FilmCraft, Motion Studio).
+          const engPrefs = {
+            motionStudio: session.enabledEngines?.motionStudio !== false,
+            effectcraft: session.enabledEngines?.effectcraft !== false,
+            filmcraft: session.enabledEngines?.filmcraft !== false,
+            blender: session.enabledEngines?.blender !== false,
+            sculta: session.enabledEngines?.sculta === true
+          };
+          const tools = toolsRaw.filter(t => {
+            const n = String(t?.name || '');
+            if (!engPrefs.effectcraft && (n === 'render_effectcraft_scene' || n === 'list_effectcraft_effects')) return false;
+            if (!engPrefs.blender && n === 'render_blender_scene') return false;
+            if (!engPrefs.motionStudio && (n === 'render_hyperframes' || n === 'render_mixed' || n === 'produce_project')) return false;
+            return true;
+          }).map(t => {
+            if (t?.name !== 'call_mcp_tool' && t?.name !== 'list_mcp_tools') return t;
+            const origExec = t.execute;
+            return {
+              ...t,
+              execute: async (args, ctx) => {
+                const sid = String(args?.serverId || '').toLowerCase();
+                if (!engPrefs.effectcraft && sid.includes('effectcraft')) {
+                  return { isError: true, code: 'ENGINE_DISABLED_IN_CHAT', error: 'EffectCraft is turned OFF in this chat. Toggle EffectCraft ON in the chat bar to use it.' };
+                }
+                if (!engPrefs.filmcraft && sid.includes('filmcraft')) {
+                  return { isError: true, code: 'ENGINE_DISABLED_IN_CHAT', error: 'FilmCraft is turned OFF in this chat. Toggle FilmCraft ON in the chat bar to use it.' };
+                }
+                if (!engPrefs.sculta && sid.includes('sculta')) {
+                  return { isError: true, code: 'ENGINE_DISABLED_IN_CHAT', error: 'Sculta is turned OFF in this chat. Toggle Sculta ON in the chat bar (and enable it in Settings → Craft Software) to use it.' };
+                }
+                if (!engPrefs.blender && sid.includes('blender')) {
+                  return { isError: true, code: 'ENGINE_DISABLED_IN_CHAT', error: 'Blender is turned OFF in this chat. Toggle Blender ON in the chat bar to use it.' };
+                }
+                return origExec(args, ctx);
+              }
+            };
+          });
+          const enginePolicyNote = [
+            'User engine toggles for this chat:',
+            `Motion Studio=${engPrefs.motionStudio ? 'ON' : 'OFF'}`,
+            `EffectCraft=${engPrefs.effectcraft ? 'ON' : 'OFF'}`,
+            `FilmCraft=${engPrefs.filmcraft ? 'ON' : 'OFF'}`,
+            `Blender=${engPrefs.blender ? 'ON' : 'OFF'}`,
+            'Strictly do NOT use or route to any engine marked OFF.'
+          ].join(' ');
+          const combinedInstructions = [session.customInstructions || '', enginePolicyNote].filter(Boolean).join('\n\n');
           const skillNames = await listSkillNames();
 
-          const matchesSavedEndpoint = (!overrideProvider || overrideProvider === llmSlot.provider) && (!overrideBaseUrl || overrideBaseUrl === (llmSlot.baseUrl || ''));
+          let agentProfile = null;
+          if (profileStore && session.agentProfileId) {
+            agentProfile = await profileStore.get(session.agentProfileId).catch(() => null);
+          }
+
+          let activeSkills = [];
+          if (skillsRegistry) {
+            const lastUserText = action === 'message' && typeof body.message === 'string'
+              ? body.message
+              : String([...(session.messages || [])].reverse().find(m => m?.role === 'user' && !m?.meta?.compacted)?.content || '');
+            const enabledAdapters = adapterRegistry
+              ? adapterRegistry.list({ projectId: session.projectId, threadId: session.id, onlyEnabled: true }).map(a => a.id)
+              : undefined;
+            const picked = await skillsRegistry.selectSkillsForTask({
+              task: lastUserText,
+              projectId: session.projectId,
+              threadId: session.id,
+              ...(Array.isArray(agentProfile?.preferredSkills) && agentProfile.preferredSkills.length ? { explicitSkills: agentProfile.preferredSkills } : {}),
+              ...(Array.isArray(agentProfile?.capabilities) && agentProfile.capabilities.length ? { requiredCapabilities: agentProfile.capabilities } : {}),
+              ...(enabledAdapters ? { enabledAdapters } : {})
+            }).catch(() => ({ selected: [] }));
+            activeSkills = Array.isArray(picked?.selected) ? picked.selected : [];
+          }
+
+          const matchesSavedEndpoint = (!overrideProvider || overrideProvider === effectiveSlot.provider)
+            && targetProvider === effectiveSlot.provider
+            && (!overrideBaseUrl || overrideBaseUrl === (effectiveSlot.baseUrl || ''));
           const requestedModel = typeof body.model === 'string' && body.model.trim()
             ? body.model.trim().slice(0, 200)
-            : (session.model || llmSlot.model || undefined);
+            : (session.model || effectiveSlot.model || undefined);
           const llmConfig = {
-            provider: overrideProvider || llmSlot.provider,
-            baseUrl: overrideBaseUrl || llmSlot.baseUrl || undefined,
+            provider: targetProvider,
+            baseUrl: overrideBaseUrl || (matchesSavedEndpoint ? effectiveSlot.baseUrl || undefined : undefined),
             model: requestedModel,
-            authMode: matchesSavedEndpoint ? llmSlot.authMode : 'auto',
-            apiKey: matchesSavedEndpoint ? llmSlot.apiKey : '',
-            authToken: matchesSavedEndpoint ? llmSlot.authToken : '',
+            authMode: matchesSavedEndpoint ? effectiveSlot.authMode : 'auto',
+            apiKey: matchesSavedEndpoint ? effectiveSlot.apiKey : '',
+            authToken: matchesSavedEndpoint ? effectiveSlot.authToken : '',
+            customHeaders: matchesSavedEndpoint ? effectiveSlot.customHeaders : null,
+            temperature: effectiveSlot.temperature ?? 0.2,
+            maxTokens: effectiveSlot.maxTokens ?? 4096,
             stream: wantsStream
           };
 
@@ -240,6 +361,10 @@ export function createChatRoutes({
             tools,
             configuredSlots,
             skillNames,
+            activeSkills,
+            agentProfile,
+            customInstructions: combinedInstructions,
+            attachments: session.attachments,
             ...sessOpts,
             signal: ctrl.signal
           };
@@ -259,7 +384,11 @@ export function createChatRoutes({
           if (!latestSession) {
             latestSession = await loadSession(sessionId, sessOpts).catch(() => null);
           } else {
-            if (cancelled) latestSession.pendingApproval = null;
+            if (cancelled) {
+              latestSession.pendingApproval = null;
+              latestSession.pendingToolQueue = [];
+              settleStaleToolCalls(latestSession);
+            }
             await saveSession(latestSession, sessOpts).catch(() => {});
           }
           if (!res.headersSent) {

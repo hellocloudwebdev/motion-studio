@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createAdapterRegistry } from '../../adapter-registry/src/index.mjs';
 import {
   REMOTION_LICENSE_NOTICE,
+  buildRemotionReelScaffold,
   createLottieAdapter,
   createPixiJsAdapter,
   createRemotionAdapter,
@@ -95,4 +96,13 @@ test('PixiJS and Remotion stay honestly capability-gated when uninstalled and do
   assert.match(REMOTION_LICENSE_NOTICE, /Remotion License/);
   assert.match(health.details, /Remotion License/);
   await assert.rejects(() => remotion.implementation.prepare(), /Remotion License/);
+
+  const scaffold = buildRemotionReelScaffold({
+    title: 'Birthday Boy Reel',
+    durationFrames: 900,
+    captions: [{ start: 0, end: 1.5, words: ['Aditya', 'read', 'all', '200'], kw: 2 }]
+  });
+  assert.equal(scaffold.compositionId, 'BirthdayBoyReel');
+  assert.ok(scaffold.files['src/ReelComposition.tsx'].includes('#ffe600'));
+  assert.ok(scaffold.files['src/captions.json'].includes('"keywordIndex": 2'));
 });

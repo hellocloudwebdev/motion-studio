@@ -26,7 +26,8 @@ export {
 } from './contracts.mjs';
 export { CURRENT_IR_SCHEMA_VERSION, registerIrMigration, migrateProject, serializeProject, deserializeProject } from './document-migrations.mjs';
 export { applyEasing, evaluateLayerAtFrame, evaluateSceneAtFrame } from './animation-evaluator.mjs';
-export { summarizeIrDiff, createDocumentHistory } from './history-stack.mjs';
+export { summarizeIrDiff, diffIrChanges, revertIrChanges, createDocumentHistory } from './history-stack.mjs';
+export { listWadaPalettes, getWadaPalette, getWadaCatalogStats, wcagContrastRatio } from './palettes.mjs';
 export { createSeededRng, computeClonerInstances } from './cloner.mjs';
 export { CREATIVE_QUALITY_PRESETS, listCreativeQualityPresets, runFrameGroundedReview, runQualityImprovementLoop } from './quality-loop.mjs';
 export { createProjectBackup, listProjectBackups, restoreProjectBackup } from './project-backup.mjs';

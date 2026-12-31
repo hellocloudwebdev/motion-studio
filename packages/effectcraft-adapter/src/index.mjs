@@ -322,19 +322,19 @@ export function planEffectCraftScene(project, sceneId) {
   };
 }
 
-function execute(executable, args, { cwd, timeoutMs = 600_000, signal } = {}) {
+function execute(executable, args, { cwd, timeoutMs = 0, signal } = {}) {
   if (!Array.isArray(args) || args.some(value => typeof value !== 'string' || value.includes('\0'))) throw new Error('EffectCraft renderer requires a validated argument array.');
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, { cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
-    const timer = setTimeout(() => child.kill(), timeoutMs);
+    const timer = Number(timeoutMs) > 0 ? setTimeout(() => child.kill(), Number(timeoutMs)) : null;
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-40000); });
     child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-20000); });
-    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('error', error => { if (timer) clearTimeout(timer); reject(error); });
     child.once('close', code => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (code === 0) resolve({ code, stdout, stderr });
       else reject(new Error('EffectCraft render process failed (' + code + '). stderr: ' + stderr.slice(-2000) + ' stdout: ' + stdout.slice(-2000)));
     });

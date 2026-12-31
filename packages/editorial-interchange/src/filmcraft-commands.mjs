@@ -61,12 +61,12 @@ export async function resolveFilmcraftCommand() {
   throw new Error('filmcraft-cli was not found on this machine. Install FilmCraft (https://github.com/storytold/filmcraft) or pass filmcraftCommand/--filmcraft-cli explicitly.');
 }
 
-function runFilmcraftCli(command, args, { signal, timeoutMs = 300_000, onLine } = {}) {
+function runFilmcraftCli(command, args, { signal, timeoutMs = 0, onLine } = {}) {
   if (!Array.isArray(args) || args.some(value => typeof value !== 'string' || value.includes('\0'))) throw new Error('FilmCraft bridge requires a validated argument array.');
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
-    const timer = setTimeout(() => child.kill(), timeoutMs);
+    const timer = Number(timeoutMs) > 0 ? setTimeout(() => child.kill(), Number(timeoutMs)) : null;
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => {
@@ -74,9 +74,9 @@ function runFilmcraftCli(command, args, { signal, timeoutMs = 300_000, onLine } 
       if (onLine) for (const line of chunk.split(/\r?\n/)) if (line.trim()) onLine(line);
     });
     child.stderr.on('data', chunk => { stderr += chunk; });
-    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('error', error => { if (timer) clearTimeout(timer); reject(error); });
     child.once('close', code => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (code === 0) resolve({ stdout, stderr });
       else {
         // filmcraft reports per-step failures as {"ok":false} lines on stdout.

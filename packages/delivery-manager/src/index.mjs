@@ -171,11 +171,14 @@ export async function buildDeliveryPackage({ project, projectFile, sourceVideo, 
   for (const rawTarget of project.delivery.targets) {
     const target = rawTarget.preset ? { ...rawTarget, ...resolvePlatformPreset(rawTarget.preset, rawTarget) } : rawTarget;
     const fps = target.frameRate.numerator / target.frameRate.denominator;
-    const extension = target.format === 'mov' || target.format === 'prores' ? 'mov' : target.format === 'webm' ? 'webm' : 'mp4';
+    const format = String(target.format || target.container || '').toLowerCase();
+    if (!['mp4', 'mov', 'prores', 'webm'].includes(format)) {
+      throw new Error(`Unsupported video delivery format: ${format || 'missing'}. Set delivery target "format" to mp4, mov, prores, or webm.`);
+    }
+    const extension = format === 'mov' || format === 'prores' ? 'mov' : format === 'webm' ? 'webm' : 'mp4';
     const output = await assertNoSymlinkPath(packageRoot, path.join(packageRoot, project.project.id + '-' + target.id + '.' + extension));
-    if (!['mp4', 'mov', 'prores', 'webm'].includes(target.format)) throw new Error('Unsupported video delivery format: ' + target.format);
-    const defaultVideoCodec = target.format === 'webm' ? 'libvpx-vp9' : target.format === 'prores' ? 'prores_ks' : 'libx264';
-    const defaultAudioCodec = target.format === 'webm' ? 'libopus' : target.format === 'prores' ? 'pcm_s16le' : 'aac';
+    const defaultVideoCodec = format === 'webm' ? 'libvpx-vp9' : format === 'prores' ? 'prores_ks' : 'libx264';
+    const defaultAudioCodec = format === 'webm' ? 'libopus' : format === 'prores' ? 'pcm_s16le' : 'aac';
     const durationSeconds = project.project.totalDurationFrames * project.project.frameRate.denominator / project.project.frameRate.numerator;
     const fit = resolveDeliveryFit(target);
     // P3.3 true reflow: a per-target re-rendered variant supplied through

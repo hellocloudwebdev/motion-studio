@@ -497,11 +497,14 @@ if (command === 'assets') {
   print(calculateTypeScale({ width, height }));
 } else if (command === 'doctor') {
   const { spawnSync } = await import('node:child_process');
-  const checks = [['Node.js', process.execPath, ['--version']], ['npm', 'npm', ['--version']], ['FFmpeg', 'ffmpeg', ['-version']], ['FFprobe', 'ffprobe', ['-version']], ['Tesseract OCR (optional)', 'tesseract', ['--version']], ['HyperFrames', process.execPath, [path.resolve('node_modules/hyperframes/bin/hyperframes.mjs'), '--version']], ['Blender', 'blender', ['--version']]];
+  const { MOTION_RENDER_NAME, MOTION_RENDER_VERSION, resolveChromiumExecutable } = await import('../../../packages/render-manager/src/motion-render.mjs');
+  const checks = [['Node.js', process.execPath, ['--version']], ['npm', 'npm', ['--version']], ['FFmpeg', 'ffmpeg', ['-version']], ['FFprobe', 'ffprobe', ['-version']], ['Tesseract OCR (optional)', 'tesseract', ['--version']], ['Blender', 'blender', ['--version']]];
   const results = checks.map(([name, executable, cmdArgs]) => {
     const result = spawnSync(executable, cmdArgs, { encoding: 'utf8', stdio: 'pipe', shell: false });
     return { name, available: result.status === 0, version: (result.stdout || result.stderr || '').trim().split(/\r?\n/)[0] || null };
   });
+  const browser = await resolveChromiumExecutable();
+  results.splice(5, 0, { name: MOTION_RENDER_NAME, available: Boolean(browser), version: browser ? `${MOTION_RENDER_NAME}@${MOTION_RENDER_VERSION} (${browser.source})` : null });
   print({ nodeMajor: Number(process.versions.node.split('.')[0]), minimumNodeMajor: 24, checks: results, craftMcpClient: '@motion-studio/craft-mcp-client', note: 'Run scripts/doctor.mjs for installed craft-tool (FilmCraft/EffectCraft) state.' });
   if (Number(process.versions.node.split('.')[0]) < 24) process.exitCode = 1;
 } else {

@@ -25,7 +25,7 @@ test('mcp-hub exposes built-in Craft servers, validates custom stdio/http server
   try {
     const initial = await listMcpServers({ configDir: cfg, repoRoot: REPO_ROOT, secretStore: store });
     const ids = initial.servers.map(s => s.id);
-    assert.ok(ids.includes('effectcraft') && ids.includes('filmcraft'));
+    assert.ok(ids.includes('motion-studio-effectcraft') && ids.includes('motion-studio-filmcraft'));
 
     await assert.rejects(
       () => saveMcpServer({ id: 'bad-http', transport: 'http', url: 'http://169.254.169.254/mcp' }, { configDir: cfg, repoRoot: REPO_ROOT, secretStore: store }),
@@ -88,7 +88,7 @@ test('mcp-hub probes the real motion-studio stdio MCP server and discovers all e
 
     // callMcpServerTool denies mutations and unknown tools by default without a human-signed approval
     const keys = generateApprovalKeyPair();
-    const denied = await callMcpServerTool('effectcraft', 'execute_command', { command: 'layer.newSolid' }, {
+    const denied = await callMcpServerTool('motion-studio-effectcraft', 'effectcraft.run_command', { commandId: 'layer.newSolid' }, {
       configDir: cfg, repoRoot: REPO_ROOT, secretStore: store, approvalPublicKey: keys.publicKeyPem
     });
     assert.equal(denied.isError, true);

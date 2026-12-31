@@ -5,7 +5,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateProject, computeClonerInstances } from '../../core/src/index.mjs';
 import { inspectMedia, probeMedia } from '../../ffmpeg/src/index.mjs';
-import { resolveHyperFramesCli } from '../../render-manager/src/index.mjs';
+import {
+  NATIVE_RENDERER_NAME,
+  NATIVE_RENDERER_VERSION,
+  captureCompositionSnapshots,
+  renderCompositionToAlphaSequence,
+  renderCompositionToMp4,
+  runNativeBrowserQa
+} from '../../render-manager/src/motion-render.mjs';
 import {
   FINISHING_PRESETS,
   buildPostProcessShader,
@@ -28,8 +35,7 @@ const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const PRIMITIVES = new Set(['box', 'sphere', 'icosahedron', 'cylinder', 'cone', 'torus', 'plane']);
 const HEX = /^#[\da-f]{6}$/i;
 const MODEL_EXTENSIONS = /\.(glb|gltf)$/i;
-// Alpha sequences snapshot one frame per HyperFrames invocation; the cap keeps
-// the runtime bounded on low-power hosts.
+// Single-session motion-render CDP alpha capture keeps runtime bounded on low-power hosts.
 const MAX_ALPHA_SEQUENCE_FRAMES = 600;
 
 function inside(root, target, label) {
@@ -311,18 +317,18 @@ renderAtFrame(0);
 </script></body></html>`;
 }
 
-function execute(executable, args, { cwd, env = process.env, timeoutMs = 600_000, signal } = {}) {
+function execute(executable, args, { cwd, env = process.env, timeoutMs = 0, signal } = {}) {
   if (!Array.isArray(args) || args.some(value => typeof value !== 'string' || value.includes('\0'))) throw new Error('Three.js renderer requires a validated argument array.');
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, { cwd, env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
-    const timer = setTimeout(() => child.kill(), timeoutMs);
+    const timer = Number(timeoutMs) > 0 ? setTimeout(() => child.kill(), Number(timeoutMs)) : null;
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-20000); });
     child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-20000); });
-    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('error', error => { if (timer) clearTimeout(timer); reject(error); });
     child.once('close', code => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       const result = { code, stdout, stderr };
       if (code === 0) resolve(result);
       else reject(new Error('Three.js render process failed (' + code + '). stderr: ' + stderr.slice(-2000) + ' stdout: ' + stdout.slice(-2000)));
@@ -389,72 +395,73 @@ export async function renderThreeJsScene(project, sceneId, options = {}) {
   const compiled = await compileThreeJsScene(project, sceneId, { ...options, projectRoot });
   const outputDir = compiled.outputDir;
   const sourceSha256 = createHash('sha256').update(JSON.stringify(project)).digest('hex');
-  const cli = await resolveHyperFramesCli(options.installRoot || MODULE_ROOT);
   const checks = [];
-  const run = async (name, args) => {
-    const result = await execute(process.execPath, [cli.entry, ...args], { cwd: outputDir, timeoutMs: options.timeoutMs || 600_000, signal: options.signal, env: { ...process.env, HYPERFRAMES_NO_TELEMETRY: '1', HYPERFRAMES_NO_UPDATE_CHECK: '1' } });
-    checks.push({ name, exitCode: result.code });
-    if (name === 'lint' || name === 'check') {
-      let report;
-      try { report = JSON.parse(result.stdout); } catch { throw new Error('HyperFrames ' + name + ' did not return valid JSON.'); }
-      if (report.ok !== true) throw new Error('HyperFrames ' + name + ' reported defects: ' + JSON.stringify(report));
-    }
-    return result;
-  };
-  await run('lint', ['lint', outputDir, '--json']);
-  await run('check', ['check', outputDir, '--json']);
-  // Alpha output (roadmap Three.js extensions): transparent PNG image sequence,
-  // one HyperFrames snapshot per frame, verified RGBA before the receipt.
+  const qa = await runNativeBrowserQa({
+    compositionDir: outputDir,
+    entryHtml: 'index.html',
+    width: spec.width,
+    height: spec.height,
+    fps: spec.frameRate.numerator / spec.frameRate.denominator,
+    durationSeconds: spec.durationFrames / (spec.frameRate.numerator / spec.frameRate.denominator),
+    signal: options.signal
+  });
+  checks.push({ name: 'native-qa', exitCode: qa.ok ? 0 : 1 });
+  if (qa.ok !== true) throw new Error('Native Chromium QA reported defects for Three.js scene: ' + JSON.stringify(qa));
+  const rendererTag = `${NATIVE_RENDERER_NAME}@${NATIVE_RENDERER_VERSION}`;
+  // Alpha output: transparent RGBA PNG sequence rendered in ONE Chromium session.
   if (spec.alpha === true) {
     const framesDir = path.join(outputDir, 'frames');
-    await mkdir(framesDir, { recursive: true });
-    const frames = [];
-    for (let frame = 0; frame < spec.durationFrames; frame += 1) {
-      const perFrameDir = path.join(framesDir, 'capture-' + String(frame).padStart(4, '0'));
-      await rm(perFrameDir, { recursive: true, force: true });
-      await run('snapshot', ['snapshot', outputDir, '--at', String(frame), '--output', perFrameDir, '--describe', 'false']);
-      // The snapshot emits the requested frame first plus a next-step extra
-      // and a contact sheet; the earliest frame-*.png is the requested one.
-      const produced = (await readdir(perFrameDir)).filter(name => /^frame-.*\.png$/i.test(name)).sort();
-      if (!produced.length) throw new Error('Alpha snapshot for frame ' + frame + ' produced no PNG evidence.');
-      const pngBytes = await readFile(path.join(perFrameDir, produced[0]));
-      // PNG IHDR color type: byte 25 of a standard PNG; 6 = RGBA (truecolor
-      // with alpha). RGB (2) or palette (3) means the transparency was lost.
-      if (pngBytes.length < 26 || pngBytes[25] !== 6) throw new Error('Alpha snapshot for frame ' + frame + ' lost transparency (PNG color type ' + (pngBytes.length > 25 ? pngBytes[25] : 'unknown') + ', expected 6/RGBA).');
-      const canonical = path.join(framesDir, 'frame-' + String(frame).padStart(4, '0') + '.png');
-      await writeFile(canonical, pngBytes);
-      frames.push(canonical);
-      // A just-closed headless browser can keep directory handles busy for a
-      // moment on Windows; retry the transient lock codes briefly.
-      for (let attempt = 1; attempt <= 5; attempt += 1) {
-        try { await rm(perFrameDir, { recursive: true, force: true }); break; }
-        catch (error) {
-          if (attempt === 5 || !['EBUSY', 'EPERM', 'ENOTEMPTY'].includes(error.code)) throw error;
-          await new Promise(resolve => setTimeout(resolve, 200));
-        }
-      }
-    }
+    const alphaRes = await renderCompositionToAlphaSequence({
+      compositionDir: outputDir,
+      entryHtml: 'index.html',
+      framesDir,
+      width: spec.width,
+      height: spec.height,
+      frameRate: spec.frameRate,
+      durationFrames: spec.durationFrames,
+      onProgress: options.onProgress,
+      signal: options.signal
+    });
+    checks.push({ name: 'alpha-sequence', exitCode: 0, frameCount: alphaRes.frameCount });
     const receipt = {
       schemaVersion: '1.0.0', engine: 'threejs', projectId: spec.projectId, projectRevision: spec.projectRevision,
       sceneId: spec.sceneId, sceneName: spec.sceneName, sourceSha256,
-      artifact: { container: 'png-sequence', alpha: true, framesDirectory: framesDir, frameCount: frames.length,
+      artifact: { container: 'png-sequence', alpha: true, framesDirectory: framesDir, frameCount: alphaRes.frameCount,
         width: spec.width, height: spec.height, frameRate: spec.frameRate, durationFrames: spec.durationFrames, colorSpace: 'sRGB' },
-      checks, frames, verified: true, completedAt: new Date().toISOString(), hyperframesVersion: cli.version
+      checks, frames: alphaRes.frames, verified: true, completedAt: new Date().toISOString(), renderer: rendererTag
     };
     await writeFile(path.join(framesDir, 'alpha-sequence.threejs.json'), JSON.stringify(receipt, null, 2) + '\n', 'utf8');
     return receipt;
   }
   const snapshotDir = path.join(outputDir, 'snapshots');
-  await run('snapshot', ['snapshot', outputDir, '--at', '0', '--output', snapshotDir, '--describe', 'false']);
-  const snapshots = (await readdir(snapshotDir)).filter(name => /^frame-.*\.png$/i.test(name));
-  if (!snapshots.length) throw new Error('HyperFrames snapshot verification did not produce any frame evidence.');
-  for (const name of snapshots) {
-    const buffer = await readFile(path.join(snapshotDir, name));
-    if (buffer.length < 16 || !buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) throw new Error('Invalid PNG snapshot evidence: ' + name);
-  }
+  const snapFiles = await captureCompositionSnapshots({
+    compositionDir: outputDir,
+    entryHtml: 'index.html',
+    outputDir: snapshotDir,
+    timesSeconds: [0],
+    width: spec.width,
+    height: spec.height,
+    fps: spec.frameRate.numerator / spec.frameRate.denominator,
+    signal: options.signal
+  });
+  checks.push({ name: 'snapshot', exitCode: 0 });
+  const snapshots = snapFiles.map(f => f.path);
+  if (!snapshots.length) throw new Error('Native Chromium snapshot verification did not produce any frame evidence.');
   const fps = spec.frameRate.numerator / spec.frameRate.denominator;
   const output = path.join(outputRoot, spec.projectId + '-' + spec.sceneId + '-threejs-' + quality + '.mp4');
-  await run('render', ['render', '--output', output, '--fps', String(fps), '--quality', quality, '--workers', '1', '--low-memory-mode']);
+  await renderCompositionToMp4({
+    compositionDir: outputDir,
+    entryHtml: 'index.html',
+    outputFile: output,
+    width: spec.width,
+    height: spec.height,
+    frameRate: spec.frameRate,
+    durationFrames: spec.durationFrames,
+    quality,
+    onProgress: options.onProgress,
+    signal: options.signal
+  });
+  checks.push({ name: 'render', exitCode: 0 });
   const media = await probeMedia(output, { signal: options.signal });
   const verification = inspectMedia(media, { width: spec.width, height: spec.height, fps, durationSeconds: spec.durationFrames / fps, durationToleranceSeconds: 1 / fps });
   if (!verification.passed) throw new Error('Three.js output failed independent FFprobe verification: ' + JSON.stringify(verification.failures));
@@ -467,7 +474,7 @@ export async function renderThreeJsScene(project, sceneId, options = {}) {
     artifact: { path: output, sha256: outputSha256, byteSize: fileInfo.size, container: 'mp4', codec: media.videoCodec,
       width: media.width, height: media.height, frameRate: spec.frameRate, durationFrames: spec.durationFrames,
       durationSeconds: media.durationSeconds, colorSpace: 'sRGB', alpha: false, audio: { present: media.hasAudio, codec: media.audioCodec || null } },
-    verification, checks, snapshots: snapshots.map(name => path.join(snapshotDir, name)), verified: true, completedAt: new Date().toISOString(), hyperframesVersion: cli.version
+    verification, checks, snapshots, verified: true, completedAt: new Date().toISOString(), renderer: rendererTag
   };
   await writeFile(output + '.threejs.json', JSON.stringify(receipt, null, 2) + '\n', 'utf8');
   return receipt;

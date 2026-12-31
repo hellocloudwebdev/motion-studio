@@ -8,11 +8,11 @@ Motion Studio plugs directly into **OpenCode V2 CLI & Rune Desktop** (MIT Licens
 3. Optionally copy `agents/*.md` into `~/.config/opencode/agent/` and `skills/*` into `~/.config/opencode/skills/`.
 4. Configure any LLM provider directly inside OpenCode Desktop (OpenRouter, Anthropic, OpenAI-compatible, Ollama, LM Studio, or custom endpoints).
 5. Restart OpenCode (or run `opencode mcp list`) and confirm all 5 stdio services report `connected`:
-   - `motion-studio` (`41` tools)
-   - `effectcraft` (Storytold official, auto `--headless`)
-   - `motion-studio-effectcraft` (`25` tools)
-   - `filmcraft` (Storytold official, auto `--headless`)
-   - `motion-studio-filmcraft` (`28` tools)
+   - `motion-studio` (`56` `video.*` + `8` async `render.*` = `64` tools)
+   - `effectcraft` (Storytold official, auto `--headless` / `--when-closed`)
+   - `motion-studio-effectcraft` (`25` `effectcraft.*` tools)
+   - `filmcraft` (Storytold official, auto `--bridge` / `--headless`)
+   - `motion-studio-filmcraft` (`28` `filmcraft.*` tools)
 
 ### Built-in Desktop plugin (companion fork)
 When running the customized **Motion Studio Desktop** fork (`opencode-studio`), the built-in `motion-studio` panel is already embedded (`packages/desktop/plugins/motion-studio/`). Open it with `/motion` or the side-panel launcher to run `scripts/doctor.mjs`, check local runtime health (`127.0.0.1:47831/health`), open Provider Settings, or copy the V2 `mcp.servers` snippet.

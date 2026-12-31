@@ -92,10 +92,14 @@ test('generated Video IR compiles through the existing HyperFrames adapter', asy
   try {
     const compiled = await compileHyperFramesProject(result.project, { outputDir, sourceRoot: outputDir });
     const html = await readFile(path.join(outputDir, 'index.html'), 'utf8');
+    const scene01Html = await readFile(path.join(outputDir, 'scenes', 'scene-01.html'), 'utf8');
+    const scene03Html = await readFile(path.join(outputDir, 'scenes', 'scene-03.html'), 'utf8');
     assert.equal(compiled.manifest.scenes.length, 3);
     assert.deepEqual(compiled.warnings, []);
-    assert.match(html, /scene-01-headline/);
-    assert.match(html, /scene-03-headline/);
+    assert.match(html, /data-composition-src="\.\/scenes\/scene-01\.html"/);
+    assert.match(html, /data-composition-src="\.\/scenes\/scene-03\.html"/);
+    assert.match(scene01Html, /scene-01-headline/);
+    assert.match(scene03Html, /scene-03-headline/);
   } finally {
     const tempRoot = path.resolve(os.tmpdir()).toLowerCase() + path.sep;
     const resolved = path.resolve(outputDir).toLowerCase();

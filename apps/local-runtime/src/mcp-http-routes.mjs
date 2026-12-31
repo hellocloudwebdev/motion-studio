@@ -86,8 +86,10 @@ const MCP_META_METHODS = new Set([
   'ping',
   'tools/list',
   'resources/list',
+  'resources/read',
   'resources/templates/list',
-  'prompts/list'
+  'prompts/list',
+  'prompts/get'
 ]);
 
 export function scopeForTool(toolName) {
@@ -116,6 +118,11 @@ export async function resolveMcpOperation(body, { resolveJobProjectId = null } =
       else unknownJob = true;
     }
     return { toolName, scope, projectId, jobId, unknownJob };
+  }
+  if (method === 'resources/read') {
+    const uri = String(body?.params?.uri || '');
+    const projUriMatch = /^motion:\/\/project\/([a-zA-Z0-9_-]{1,80})\/(ir|scenes|qa)$/.exec(uri);
+    return { toolName: uri || 'resources/read', scope: 'read', projectId: projUriMatch ? projUriMatch[1] : null, jobId: null, unknownJob: false };
   }
   const scope = MCP_META_METHODS.has(method) ? 'read' : 'read';
   return { toolName: method, scope, projectId: null, jobId: null, unknownJob: false };

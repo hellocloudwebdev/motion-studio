@@ -39,23 +39,23 @@ function defaultBuiltinServers(repoRoot) {
   if (!repoRoot) return [];
   return [
     {
-      id: 'effectcraft',
+      id: 'motion-studio-effectcraft',
       name: 'EffectCraft (Motion Studio)',
       description: '25 compositing, VFX, keyframe, template, and Lottie MCP tools.',
       transport: 'stdio',
       command: process.execPath,
-      args: [path.join(repoRoot, 'packages/effectcraft-mcp-server/src/index.mjs')],
+      args: [path.join(repoRoot, 'scripts/craft-studio-mcp-launcher.mjs'), 'effectcraft'],
       url: '',
       enabled: true,
       builtin: true
     },
     {
-      id: 'filmcraft',
+      id: 'motion-studio-filmcraft',
       name: 'FilmCraft (Motion Studio)',
       description: '28 editorial timeline, audio mix, captions, TTS, and export MCP tools.',
       transport: 'stdio',
       command: process.execPath,
-      args: [path.join(repoRoot, 'packages/filmcraft-mcp-server/src/index.mjs')],
+      args: [path.join(repoRoot, 'scripts/craft-studio-mcp-launcher.mjs'), 'filmcraft'],
       url: '',
       enabled: true,
       builtin: true

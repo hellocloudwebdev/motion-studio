@@ -23,15 +23,15 @@ import { createEditorialAssembly } from '../../editorial-assembly/src/index.mjs'
 
 const SERVER_NAME = 'motion-studio-filmcraft';
 const SERVER_VERSION = '1.0.0-alpha.1';
-const DEFAULT_TIMEOUT_MS = 120000;
-const MAX_TIMEOUT_MS = 600000;
+const DEFAULT_TIMEOUT_MS = 0; // 0 = unlimited; agent/watchdog monitors progress instead of killing long exports.
+const MAX_TIMEOUT_MS = 0;
 const EXPORT_FORMATS = ['h264', 'hevc', 'prores', 'dnxhr', 'apv', 'mjpeg', 'mxf-op1a', 'mxf-opatom', 'png', 'wav', 'aac', 'mp3'];
 const AUDIO_ONLY_EXPORT_FORMATS = new Set(['wav', 'aac', 'mp3']);
 const HTTP_HOST = '127.0.0.1';
 const HTTP_PATH = '/mcp';
 const TOKEN_HEADER = 'x-motion-studio-token';
 const projectSchema = z.record(z.string(), z.unknown());
-const timeoutSchema = z.number().int().min(1000).max(MAX_TIMEOUT_MS).optional();
+const timeoutSchema = z.number().int().min(0).optional().describe('Optional timeout in milliseconds (0 = unlimited for long exports).');
 
 export function createFilmcraftApproval({ projectId, runId, toolName, args = {}, approvedBy, privateKey, issuedBy = 'human-ui', singleUse = true, now = Date.now(), expiresInMs = 600000 } = {}) {
   // Approve the exact operation arguments the tool will receive, WITHOUT the
@@ -83,14 +83,14 @@ function runFilmcraftCli(command, args, { timeoutMs = DEFAULT_TIMEOUT_MS, signal
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
-    const timer = setTimeout(() => child.kill(), timeoutMs);
+    const timer = Number(timeoutMs) > 0 ? setTimeout(() => child.kill(), Number(timeoutMs)) : null;
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-2000000); });
     child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-20000); });
-    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('error', error => { if (timer) clearTimeout(timer); reject(error); });
     child.once('close', code => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (code === 0) return resolve({ stdout, stderr });
       const failures = stdout.split(/\r?\n/).filter(line => line.includes('"ok":false')).slice(-3);
       const error = new Error('filmcraft-cli failed (exit ' + code + '). ' + (failures.join(' | ') || stderr.slice(-500) || 'no output'));
@@ -1186,12 +1186,15 @@ async function startFilmcraftHttpServer({ argv = [], env = process.env } = {}) {
   return httpServer;
 }
 
+export async function startFilmcraftStdioServer(options = {}) {
+  const server = buildFilmcraftServer(options);
+  await server.connect(new StdioServerTransport());
+  return server;
+}
+
 const invokedDirectly = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (invokedDirectly) {
   const argv = process.argv.slice(2);
   if (argv.includes('--http')) await startFilmcraftHttpServer({ argv });
-  else {
-    const server = buildFilmcraftServer();
-    await server.connect(new StdioServerTransport());
-  }
+  else await startFilmcraftStdioServer();
 }

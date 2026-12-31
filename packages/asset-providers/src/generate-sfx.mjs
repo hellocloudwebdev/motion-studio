@@ -17,7 +17,14 @@ const SFX_KINDS = {
   pop: { defaultFrequency: 320, minFrequency: 60, maxFrequency: 1200, defaultDurationSeconds: 0.35, defaultSeed: 1729 },
   riser: { defaultFrequency: 220, minFrequency: 80, maxFrequency: 800, defaultDurationSeconds: 3, defaultSeed: 1729 },
   impact: { defaultFrequency: 120, minFrequency: 40, maxFrequency: 300, defaultDurationSeconds: 1.2, defaultSeed: 4711 },
-  thud: { defaultFrequency: 70, minFrequency: 30, maxFrequency: 180, defaultDurationSeconds: 0.8, defaultSeed: 4711 }
+  thud: { defaultFrequency: 70, minFrequency: 30, maxFrequency: 180, defaultDurationSeconds: 0.8, defaultSeed: 4711 },
+  ding: { defaultFrequency: 1046.5, minFrequency: 400, maxFrequency: 4000, defaultDurationSeconds: 0.85, defaultSeed: 1729 },
+  boing: { defaultFrequency: 200, minFrequency: 80, maxFrequency: 600, defaultDurationSeconds: 0.45, defaultSeed: 1729 },
+  record_scratch: { defaultFrequency: 1500, minFrequency: 400, maxFrequency: 4000, defaultDurationSeconds: 0.45, defaultSeed: 77 },
+  clock_tick: { defaultFrequency: 1900, minFrequency: 600, maxFrequency: 4500, defaultDurationSeconds: 0.1, defaultSeed: 1729 },
+  keyboard: { defaultFrequency: 2000, minFrequency: 600, maxFrequency: 5000, defaultDurationSeconds: 0.1, defaultSeed: 101 },
+  party_horn: { defaultFrequency: 520, minFrequency: 200, maxFrequency: 1600, defaultDurationSeconds: 0.75, defaultSeed: 1729 },
+  camera_click: { defaultFrequency: 1900, minFrequency: 500, maxFrequency: 4500, defaultDurationSeconds: 0.16, defaultSeed: 999 }
 };
 
 export const SFX_KIND_NAMES = Object.keys(SFX_KINDS);
@@ -118,6 +125,77 @@ function recipe(kind, { durationSeconds, frequency, gain, seed }) {
       return {
         inputs: [['-f', 'lavfi', '-i', 'sine=frequency=' + hertz(frequency) + ':sample_rate=' + SFX_SAMPLE_RATE + ':duration=' + seconds(d)]],
         audioArgs: ['-af', filters.join(',')], filters
+      };
+    }
+    case 'ding': {
+      const f = hertz(frequency);
+      const f2 = hertz(frequency * 2);
+      const expr = '0.55*sin(2*PI*' + f + '*t)*exp(-4.2*t)+0.28*sin(2*PI*' + f2 + '*t)*exp(-7*t)';
+      const filters = chain(['afade=t=in:d=0.003']);
+      return {
+        inputs: [['-f', 'lavfi', '-i', "aevalsrc='" + expr + "':s=" + SFX_SAMPLE_RATE + ':d=' + seconds(d)]],
+        audioArgs: ['-af', filters.join(',')], filters
+      };
+    }
+    case 'boing': {
+      const f = hertz(frequency);
+      const expr = '0.6*sin(2*PI*' + f + '*(t+0.12*sin(2*PI*14*t)*exp(-5*t)+0.35*t))*exp(-5.5*t)';
+      const filters = chain(['afade=t=in:d=0.004']);
+      return {
+        inputs: [['-f', 'lavfi', '-i', "aevalsrc='" + expr + "':s=" + SFX_SAMPLE_RATE + ':d=' + seconds(d)]],
+        audioArgs: ['-af', filters.join(',')], filters
+      };
+    }
+    case 'record_scratch': {
+      const f = hertz(frequency);
+      const filters = chain([
+        '[0:a]afade=t=out:st=0:d=' + seconds(d * 0.92) + ':curve=exp[s]',
+        '[1:a]highpass=f=1200,afade=t=out:st=0:d=' + seconds(d * 0.8) + ':curve=exp[n]',
+        '[s][n]amix=inputs=2:duration=first:normalize=0[aout]'
+      ]);
+      return {
+        inputs: [
+          ['-f', 'lavfi', '-i', "aevalsrc='0.55*sin(2*PI*" + f + "*exp(-6*t)*t)':s=" + SFX_SAMPLE_RATE + ':d=' + seconds(d)],
+          ['-f', 'lavfi', '-i', 'anoisesrc=colour=white:seed=' + seed + ':amplitude=0.35:r=' + SFX_SAMPLE_RATE + ':d=' + seconds(d)]
+        ],
+        audioArgs: ['-filter_complex', filters.join(';'), '-map', '[aout]'], filters
+      };
+    }
+    case 'clock_tick': {
+      const filters = chain(['highpass=f=900', 'afade=t=out:st=0:d=' + seconds(Math.min(0.04, d * 0.65)) + ':curve=exp']);
+      return {
+        inputs: [['-f', 'lavfi', '-i', 'sine=frequency=' + hertz(frequency) + ':sample_rate=' + SFX_SAMPLE_RATE + ':duration=' + seconds(d)]],
+        audioArgs: ['-af', filters.join(',')], filters
+      };
+    }
+    case 'keyboard': {
+      const filters = chain(['highpass=f=' + Math.round(clamp(frequency * 0.8, 400, 6000)), 'afade=t=out:st=0:d=' + seconds(Math.min(0.035, d * 0.7)) + ':curve=exp']);
+      return {
+        inputs: [['-f', 'lavfi', '-i', 'anoisesrc=colour=white:seed=' + seed + ':amplitude=0.6:r=' + SFX_SAMPLE_RATE + ':d=' + seconds(d)]],
+        audioArgs: ['-af', filters.join(',')], filters
+      };
+    }
+    case 'party_horn': {
+      const f = hertz(frequency);
+      const expr = '(0.4*sin(2*PI*' + f + '*t)+0.25*sin(4*PI*' + f + '*t)+0.16*sin(6*PI*' + f + '*t))*min(1\\,t/0.03)';
+      const filters = chain(['afade=t=out:st=' + seconds(d * 0.78) + ':d=' + seconds(d * 0.22)]);
+      return {
+        inputs: [['-f', 'lavfi', '-i', "aevalsrc='" + expr + "':s=" + SFX_SAMPLE_RATE + ':d=' + seconds(d)]],
+        audioArgs: ['-af', filters.join(',')], filters
+      };
+    }
+    case 'camera_click': {
+      const filters = chain([
+        '[0:a]highpass=f=1200,afade=t=out:st=0:d=0.045:curve=exp[c1]',
+        '[1:a]lowpass=f=2200,afade=t=out:st=0:d=0.045:curve=exp,adelay=55|55[c2]',
+        '[c1][c2]amix=inputs=2:duration=longest:normalize=0[aout]'
+      ]);
+      return {
+        inputs: [
+          ['-f', 'lavfi', '-i', 'anoisesrc=colour=white:seed=' + seed + ':amplitude=0.65:r=' + SFX_SAMPLE_RATE + ':d=' + seconds(d)],
+          ['-f', 'lavfi', '-i', 'anoisesrc=colour=pink:seed=' + (seed + 1) + ':amplitude=0.55:r=' + SFX_SAMPLE_RATE + ':d=' + seconds(Math.max(0.05, d - 0.05))]
+        ],
+        audioArgs: ['-filter_complex', filters.join(';'), '-map', '[aout]'], filters
       };
     }
     default:

@@ -1,6 +1,16 @@
+import { copyFile, rename } from 'node:fs/promises';
 import path from 'node:path';
-import { generateSpeech, narrationSegmentsFromProject, resolveSpeechCommand } from './index.mjs';
+import { generateSpeech, narrationSegmentsFromProject, probeAudio, resolveSpeechCommand, run } from './index.mjs';
 import { FISH_AUDIO_DEFAULT_BASE_URL, FISH_AUDIO_DEFAULT_MODEL, generateFishAudioSpeech } from './fish-audio.mjs';
+
+function buildAtempoChain(ratio) {
+  const filters = [];
+  let rem = ratio;
+  while (rem > 1.9) { filters.push('atempo=1.9'); rem /= 1.9; }
+  while (rem < 0.55) { filters.push('atempo=0.55'); rem /= 0.55; }
+  if (Math.abs(rem - 1) > 0.01) filters.push('atempo=' + rem.toFixed(4));
+  return filters;
+}
 
 export async function resolveFishSecretsFromStore({ env = process.env, authMode, secretStore = null } = {}) {
   const requestedAuth = String(authMode ?? env.FISH_AUDIO_AUTH_MODE ?? 'auto').trim().toLowerCase();
@@ -28,6 +38,7 @@ export async function generateProjectNarration(project, {
   mcpTool,
   authMode,
   gain = 1,
+  fitToScene = true,
   timeoutMs = 120_000,
   env = process.env,
   secretStore = null,
@@ -65,6 +76,9 @@ export async function generateProjectNarration(project, {
     const startFrame = Math.max(cursorFrame, Math.max(0, sceneStart - leadInFrames));
     const assetId = 'generated-narration-' + String(index + 1).padStart(3, '0');
     const audioFile = path.join(projectRoot, 'assets', 'narration', 'segment-' + String(index + 1).padStart(3, '0') + speechInfo.extension);
+    // Preserve previous take under provider-specific backup before overwriting.
+    const backupFile = path.join(projectRoot, 'assets', 'narration', 'segment-' + String(index + 1).padStart(3, '0') + '.prev' + speechInfo.extension);
+    await copyFile(audioFile, backupFile).catch(() => {});
     const receipt = speechProvider === 'fish-audio'
       ? await generateFishAudioSpeech(segment.text, {
           outputPath: audioFile,
@@ -89,7 +103,27 @@ export async function generateProjectNarration(project, {
           ...(mcpClientFactory ? { mcpClientFactory } : {})
         })
       : await generateSpeech(segment.text, { outputPath: audioFile, projectRoot, signal, timeoutMs });
-    const durationFrames = Math.max(1, Math.ceil(receipt.audio.durationSeconds / secondsPerFrame));
+    // Fit narration inside its containing scene window when requested so audio never bleeds across cuts.
+    let finalDurationSeconds = receipt.audio.durationSeconds;
+    const sceneDurationSeconds = Number.isInteger(scene?.durationFrames) && scene.durationFrames > 0
+      ? scene.durationFrames * secondsPerFrame
+      : null;
+    let fittedRatio = 1;
+    if (fitToScene && sceneDurationSeconds !== null && finalDurationSeconds > sceneDurationSeconds - 0.04) {
+      const targetDur = Math.max(0.25, sceneDurationSeconds - 0.06);
+      const ratio = finalDurationSeconds / targetDur;
+      const chain = buildAtempoChain(ratio);
+      if (chain.length > 0 && ratio <= 2.4) {
+        const fittedTmp = audioFile + '.fit-' + process.pid + speechInfo.extension;
+        const codec = speechInfo.extension === '.aiff' ? 'pcm_s16be' : 'pcm_s16le';
+        await run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', audioFile, '-af', chain.join(','), '-c:a', codec, fittedTmp], { cwd: path.dirname(audioFile), signal, timeoutMs });
+        const fittedProbe = await probeAudio(fittedTmp, { signal, label: 'fitted narration segment' });
+        await rename(fittedTmp, audioFile);
+        finalDurationSeconds = fittedProbe.durationSeconds;
+        fittedRatio = Number(ratio.toFixed(3));
+      }
+    }
+    const durationFrames = Math.max(1, Math.ceil(finalDurationSeconds / secondsPerFrame));
     const endFrame = startFrame + durationFrames;
     if (endFrame > next.project.totalDurationFrames) {
       throw new Error('Generated narration segment ' + (index + 1) + ' extends beyond the project duration; revise the script or increase the target duration before attaching audio.');
@@ -114,7 +148,8 @@ export async function generateProjectNarration(project, {
       } : {}),
       sampleRate: receipt.audio.sampleRate,
       channels: receipt.audio.channels,
-      durationSeconds: receipt.audio.durationSeconds,
+      durationSeconds: finalDurationSeconds,
+      fittedSpeedRatio: fittedRatio,
       trailingSilenceTrimmedSeconds: receipt.trailingSilenceTrimmed
     };
     next.assets = [...(next.assets || []).filter(item => item.id !== assetId), {
@@ -134,5 +169,7 @@ export async function generateProjectNarration(project, {
   next.audio.tracks = [...(next.audio.tracks || []).filter(cue => !generatedIds.has(cue.assetId)), ...cues];
   next.captions = [...(next.captions || []).filter(cue => !String(cue.id || '').startsWith('narration-caption-')), ...captions];
 
+  next.project = next.project && typeof next.project === 'object' ? next.project : {};
+  next.project.revision = (Number.isInteger(next.project.revision) ? next.project.revision : 0) + 1;
   return { project: next, provider: speechInfo.provider, segments: receipts, assetIds, captionCount: captions.length, rightsReviewRequired: true };
 }

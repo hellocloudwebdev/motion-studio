@@ -26,7 +26,15 @@ import {
   listSkills,
   updateSkill
 } from '../../../packages/agent-harness/src/index.mjs';
-import { resolveCraftCommand } from '../../../packages/craft-mcp-client/src/index.mjs';
+import { chatTurn } from '../../../packages/agent-harness/src/llm-client.mjs';
+import {
+  craftSettingsPath,
+  detectCraftCliCapabilities,
+  loadCraftSettings,
+  resolveCraftCommand,
+  resolveScultaCommand,
+  saveCraftSettings
+} from '../../../packages/craft-mcp-client/src/index.mjs';
 
 export function createSettingsRoutes({
   repoRoot,
@@ -67,17 +75,48 @@ export function createSettingsRoutes({
     return cachedConfiguredSlots.slots;
   };
 
-  async function runProviderSlotTest(slotId, entryId = null) {
+  async function runProviderSlotTest(slotId, entryId = null, { ping = false } = {}) {
     const cfg = await resolveProviderSlotRuntime(slotId, entryId ? { ...providerOpts, entryId } : providerOpts);
     if (slotId === 'llm') {
+      if (ping) {
+        const t0 = Date.now();
+        const reply = await chatTurn({
+          provider: cfg.provider,
+          baseUrl: cfg.baseUrl,
+          model: cfg.model,
+          authMode: cfg.authMode,
+          apiKey: cfg.apiKey,
+          authToken: cfg.authToken,
+          customHeaders: cfg.customHeaders,
+          messages: [{ role: 'user', content: 'Reply with OK only.' }],
+          maxTokens: 32,
+          temperature: 0,
+          stream: false,
+          maxRetries: 0,
+          timeoutMs: 20_000
+        });
+        return {
+          ok: true,
+          mode: 'ping',
+          slot: slotId,
+          entryId: cfg.entryId,
+          label: cfg.label,
+          provider: cfg.provider,
+          model: reply.model,
+          endpoint: reply.endpoint,
+          latencyMs: Date.now() - t0,
+          sample: String(reply.text || '').trim().slice(0, 80)
+        };
+      }
       const resModels = await listProviderModels({
         provider: cfg.provider,
         baseUrl: cfg.baseUrl,
         authMode: cfg.authMode,
         apiKey: cfg.apiKey,
-        authToken: cfg.authToken
+        authToken: cfg.authToken,
+        customHeaders: cfg.customHeaders
       });
-      return { ok: true, slot: slotId, entryId: cfg.entryId, label: cfg.label, provider: cfg.provider, modelCount: resModels.models.length, endpoint: resModels.endpoint };
+      return { ok: true, mode: 'models', slot: slotId, entryId: cfg.entryId, label: cfg.label, provider: cfg.provider, modelCount: resModels.models.length, endpoint: resModels.endpoint };
     }
     return {
       ok: true,
@@ -120,7 +159,7 @@ export function createSettingsRoutes({
 
     try {
       const resModels = await listProviderModels({
-        provider, baseUrl: requestedBase, authMode, apiKey, authToken, modality, timeoutMs: 10_000
+        provider, baseUrl: requestedBase, authMode, apiKey, authToken, customHeaders: canReuseVault ? savedCfg?.customHeaders : null, modality, timeoutMs: 10_000
       });
       return {
         ok: true,
@@ -174,7 +213,8 @@ export function createSettingsRoutes({
       }
       const testMatch = /^\/api\/providers\/([a-z0-9-]+)\/test$/.exec(pathname);
       if (req.method === 'POST' && testMatch) {
-        return send(res, 200, await runProviderSlotTest(testMatch[1])), true;
+        const body = await readJson(req).catch(() => ({}));
+        return send(res, 200, await runProviderSlotTest(testMatch[1], null, { ping: body?.ping === true })), true;
       }
       const deleteMatch = /^\/api\/providers\/([a-z0-9-]+)\/secret$/.exec(pathname);
       if (req.method === 'DELETE' && deleteMatch) {
@@ -220,7 +260,8 @@ export function createSettingsRoutes({
           return send(res, 200, saved), true;
         }
         if (action === 'test' && req.method === 'POST') {
-          return send(res, 200, await runProviderSlotTest(slotId, entryId)), true;
+          const body = await readJson(req).catch(() => ({}));
+          return send(res, 200, await runProviderSlotTest(slotId, entryId, { ping: body?.ping === true })), true;
         }
         if (action === 'secret' && req.method === 'DELETE') {
           const kind = parsedUrl.searchParams.get('kind') || 'all';
@@ -366,7 +407,21 @@ export function createSettingsRoutes({
         const next = randomBytes(32).toString('hex');
         const saved = await secretStore.setSecret(mcpTokenSecret, next).then(() => true, () => false);
         setMcpTokenState({ token: next, persisted: saved });
-        return send(res, 200, { ok: true, hasToken: true, persisted: saved, envVar: 'MOTION_STUDIO_MCP_TOKEN', secretBackend: secretStore.backend || 'file' }), true;
+        await governance.recordAudit({
+          clientName: 'local-admin',
+          toolName: 'mcp.global_token.rotate',
+          scope: 'admin',
+          projectId: null,
+          allowed: true,
+          reason: saved ? 'rotated-persisted' : 'rotated-ephemeral'
+        });
+        return send(res, 200, {
+          ok: true,
+          hasToken: true,
+          persisted: saved,
+          envVar: 'MOTION_STUDIO_MCP_TOKEN',
+          secretBackend: secretStore.backend || 'file'
+        }), true;
       }
       if (req.method === 'GET' && pathname === '/api/mcp/servers') {
         return send(res, 200, await listMcpServers(mcpOpts)), true;
@@ -389,6 +444,80 @@ export function createSettingsRoutes({
       const mcpTestMatch = /^\/api\/mcp\/servers\/([a-z0-9][a-z0-9_-]{1,39})\/test$/.exec(pathname);
       if (mcpTestMatch && req.method === 'POST') {
         return send(res, 200, await probeMcpServer(mcpTestMatch[1], mcpOpts)), true;
+      }
+
+      // ---- Craft Software Configuration (EffectCraft, FilmCraft & Render Watchdog) ----
+      const probeOneCraft = async (app, overridePath = '') => {
+        const env = { ...process.env };
+        if (overridePath && String(overridePath).trim()) {
+          env[app === 'filmcraft' ? 'FILMCRAFT_CLI' : 'EFFECTCRAFT_CLI'] = String(overridePath).trim();
+        }
+        const executable = await resolveCraftCommand({ app, env });
+        let version = null;
+        let available = false;
+        let error = null;
+        try {
+          const out = await runFixedNodeOrBinary(executable, ['--version'], 10_000);
+          version = String(out || '').trim().split(/\r?\n/)[0] || null;
+          available = true;
+        } catch (err) {
+          error = err?.message || String(err);
+        }
+        const capabilities = available ? detectCraftCliCapabilities(executable, { refresh: true }) : null;
+        return { app, executable, available, version, capabilities, error };
+      };
+      const probeSculta = scultaSettings => {
+        const res = resolveScultaCommand({ settings: { sculta: scultaSettings } });
+        return {
+          app: 'sculta',
+          executable: res.command,
+          available: res.available,
+          version: res.mode === 'npx' && res.available ? res.npmPackage : (res.source || null),
+          capabilities: null,
+          error: !res.available && res.enabled ? `Sculta unavailable: ${res.source}` : null,
+          enabled: res.enabled,
+          mode: res.mode,
+          source: res.source
+        };
+      };
+      if (req.method === 'GET' && pathname === '/api/craft/settings') {
+        const settings = await loadCraftSettings({ configDir });
+        const [effectcraft, filmcraft] = await Promise.all([
+          probeOneCraft('effectcraft', settings.effectcraft.binaryPath),
+          probeOneCraft('filmcraft', settings.filmcraft.binaryPath)
+        ]);
+        const sculta = probeSculta(settings.sculta);
+        return send(res, 200, {
+          settings,
+          settingsPath: craftSettingsPath(configDir),
+          engines: { effectcraft, filmcraft, sculta },
+          policies: { allowOfflineAllowed: false, renderTimeoutDefault: 'unlimited' }
+        }), true;
+      }
+      if (req.method === 'PUT' && pathname === '/api/craft/settings') {
+        const body = await readJson(req);
+        const saved = await saveCraftSettings(body, { configDir });
+        const [effectcraft, filmcraft] = await Promise.all([
+          probeOneCraft('effectcraft', saved.effectcraft.binaryPath),
+          probeOneCraft('filmcraft', saved.filmcraft.binaryPath)
+        ]);
+        const sculta = probeSculta(saved.sculta);
+        return send(res, 200, {
+          ok: true,
+          settings: saved,
+          settingsPath: craftSettingsPath(configDir),
+          engines: { effectcraft, filmcraft, sculta }
+        }), true;
+      }
+      if (req.method === 'POST' && pathname === '/api/craft/probe') {
+        const body = await readJson(req).catch(() => ({}));
+        const current = await loadCraftSettings({ configDir });
+        const [effectcraft, filmcraft] = await Promise.all([
+          probeOneCraft('effectcraft', body?.effectcraftPath || ''),
+          probeOneCraft('filmcraft', body?.filmcraftPath || '')
+        ]);
+        const sculta = probeSculta(body?.sculta && typeof body.sculta === 'object' ? { ...current.sculta, ...body.sculta } : current.sculta);
+        return send(res, 200, { ok: true, engines: { effectcraft, filmcraft, sculta } }), true;
       }
 
       return false;

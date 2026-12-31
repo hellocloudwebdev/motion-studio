@@ -190,7 +190,7 @@ const platformRoutes = createPlatformRoutes({ configDir, skillsRoot: SKILLS_ROOT
 const phase7Routes = createPhase7Routes({ configDir, projectsRoot: PROJECTS_ROOT, sessOpts, activeTurnControllers, send, readJson });
 const renderJobsRoutes = createRenderJobsRoutes({ projectsRoot: PROJECTS_ROOT, configDir, send, readJson });
 const mcpEcosystemRoutes = createMcpEcosystemRoutes({
-  configDir, projectsRoot: PROJECTS_ROOT,
+  configDir, projectsRoot: PROJECTS_ROOT, skillsRoot: SKILLS_ROOT,
   runtimeBaseUrl: `http://${host}:${Number.isInteger(requestedPort) && requestedPort > 0 ? requestedPort : 47831}`,
   send, readJson
 });
@@ -221,11 +221,20 @@ const settingsRoutes = createSettingsRoutes({
 const chatRoutes = createChatRoutes({
   repoRoot: REPO_ROOT, projectsRoot: PROJECTS_ROOT, skillsRoot: SKILLS_ROOT, configDir, modelsDir, secretStore,
   providerOpts, sessOpts, activeTurnControllers, approvalKeys, consumedApprovals: craftBroker.consumedApprovals,
-  externalTools: phase7Routes.externalTools, validateProjectRef: projectRoutes.validateProjectRef,
+  externalTools: phase7Routes.externalTools,
+  profileStore: platformRoutes.profileStore,
+  skillsRegistry: platformRoutes.skillsRegistry,
+  adapterRegistry: platformRoutes.adapterRegistry,
+  validateProjectRef: projectRoutes.validateProjectRef,
   listSkillNames, runDoctorCheck, getConfiguredSlots: settingsRoutes.getConfiguredSlots, send, readJson, HttpError
 });
 
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 const server = createServer(async (req, res) => {
+  const reqHost = String(req.headers.host || '').trim();
+  if (reqHost && !LOOPBACK_HOST_RE.test(reqHost)) {
+    return send(res, 403, { error: 'Forbidden host header (loopback only).' });
+  }
   let parsedUrl;
   try { parsedUrl = new URL(req.url || '/', `http://${host}:${actualPort || 47831}`); }
   catch { return send(res, 400, { error: 'Invalid request URL.' }); }
@@ -251,7 +260,7 @@ const server = createServer(async (req, res) => {
 
   try {
     if (await mediaRoutes.handleAuth(req, res, pathname)) return;
-    if (await projectRoutes.handle(req, res, pathname)) return;
+    if (await projectRoutes.handle(req, res, pathname, parsedUrl)) return;
     if (await craftRoutes.handle(req, res, pathname, parsedUrl)) return;
     if (await platformRoutes.handle(req, res, pathname, parsedUrl)) return;
     if (await phase7Routes.handle(req, res, pathname, parsedUrl)) return;

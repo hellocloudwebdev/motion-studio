@@ -154,7 +154,7 @@ const FROZEN_VIDEO_TOOL_CONTRACT = Object.freeze({
   },
   'video.list_effectcraft_effects': {
     required: [],
-    properties: {}
+    properties: { category: 'string', gpuOnly: 'boolean', query: 'string' }
   },
   'video.list_mcp_servers': {
     required: [],
@@ -177,7 +177,7 @@ const FROZEN_VIDEO_TOOL_CONTRACT = Object.freeze({
     properties: {}
   },
   'video.list_templates': {
-    required: ['registryPath'],
+    required: [],
     properties: { registryPath: 'string', status: 'string' }
   },
   'video.package_delivery': {
@@ -369,5 +369,17 @@ test('representative video.* MCP tool error shapes remain stable', async () => {
     const missingProject = await client.callTool({ name: 'video.get_project', arguments: { projectId: 'does-not-exist' } });
     assert.equal(missingProject.isError, true);
     assert.ok(missingProject.content?.[0]?.text);
+
+    const templatesRes = await client.callTool({ name: 'video.list_templates', arguments: {} });
+    assert.notEqual(templatesRes.isError, true);
+    const templatesBody = JSON.parse(templatesRes.content[0].text);
+    assert.equal(templatesBody.source, 'shipped-templates');
+    assert.equal(templatesBody.count, templatesBody.templates.length);
+    assert.ok(templatesBody.templates.length >= 6);
+    assert.ok(templatesBody.templates.some(t => t.id === 'startup-ad'));
+    assert.ok(templatesBody.templates.some(t => t.id === 'acceptance/narrated-explainer'));
+    const retiredRes = await client.callTool({ name: 'video.list_templates', arguments: { status: 'retired' } });
+    assert.notEqual(retiredRes.isError, true);
+    assert.equal(JSON.parse(retiredRes.content[0].text).count, 0);
   });
 });

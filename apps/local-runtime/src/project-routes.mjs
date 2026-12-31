@@ -2,9 +2,12 @@
 // and IR validate/route/qa (extracted from server.mjs in Phase 3 Task 3.4).
 
 import { access, mkdir, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { validateProject, routeScenes, runProjectQA } from '../../../packages/core/src/index.mjs';
 import { listSessions } from '../../../packages/agent-harness/src/index.mjs';
+import { scopesOf } from '../../../packages/render-manager/src/scopes.mjs';
+import { resolveMediaExecutable } from '../../../packages/ffmpeg/src/resolve.mjs';
 
 const PROJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
@@ -229,7 +232,7 @@ export function createProjectRoutes({
     resolveProjectRoot,
     validateProjectRef,
     listProjectsSummary,
-    async handle(req, res, pathname) {
+    async handle(req, res, pathname, parsedUrl = null) {
       if (req.method === 'GET' && pathname === '/api/overview') {
         const version = (await readFile(path.join(repoRoot, 'VERSION'), 'utf8').catch(() => '1.0.0-alpha.1')).trim();
         return send(res, 200, {
@@ -431,6 +434,75 @@ export function createProjectRoutes({
       const artMatch = /^\/api\/projects\/([a-zA-Z0-9_-]{1,80})\/artifacts$/.exec(pathname);
       if (artMatch && req.method === 'GET') {
         return send(res, 200, await listProjectArtifacts(artMatch[1])), true;
+      }
+
+      const scopesMatch = /^\/api\/projects\/([a-zA-Z0-9_-]{1,80})\/scopes$/.exec(pathname);
+      if (scopesMatch && req.method === 'GET') {
+        const mediaRel = String(parsedUrl?.searchParams?.get('media') || '').trim().replace(/\\/g, '/');
+        if (!mediaRel || mediaRel.includes('\0')) throw new HttpError(400, 'media query parameter is required.');
+        const projDir = await resolveProjectRoot(scopesMatch[1]);
+        const realRoot = await realpath(projDir);
+        const realTarget = await realpath(path.resolve(projDir, mediaRel));
+        const rel = path.relative(realRoot, realTarget);
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new HttpError(403, 'Media path escapes project directory.');
+        const ext = path.extname(realTarget).toLowerCase();
+        if (!mediaAllowedExt.has(ext)) throw new HttpError(400, 'Unsupported media extension for scopes.');
+        const seekSecRaw = parsedUrl?.searchParams?.get('t');
+        const seekSec = seekSecRaw !== null && seekSecRaw !== '' && Number.isFinite(Number(seekSecRaw)) ? Math.max(0, Number(seekSecRaw)) : null;
+
+        const ffExe = resolveMediaExecutable('ffmpeg').executable || 'ffmpeg';
+        const fpExe = resolveMediaExecutable('ffprobe').executable || 'ffprobe';
+        const probeOut = await new Promise((resolve, reject) => {
+          const p = spawn(fpExe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', realTarget], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+          let out = '', err = '';
+          p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
+          p.stdout.on('data', d => out += d); p.stderr.on('data', d => err += d);
+          p.once('error', reject);
+          p.once('close', c => c === 0 ? resolve(out) : reject(new Error(err || `ffprobe exited ${c}`)));
+        });
+        const stream = JSON.parse(probeOut).streams?.[0];
+        if (!stream?.width || !stream?.height) throw new HttpError(422, 'Media file has no video/image stream.');
+        const w = Math.min(256, Math.max(16, Math.round(stream.width / Math.max(1, stream.width / 256))));
+        const h = Math.max(2, Math.round((stream.height * w) / stream.width));
+        const ffArgs = [
+          '-hide_banner', '-loglevel', 'error',
+          ...(seekSec !== null && !['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext) ? ['-ss', seekSec.toFixed(3)] : []),
+          '-i', realTarget, '-frames:v', '1', '-vf', `scale=${w}:${h}`, '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'
+        ];
+        const rgba = await new Promise((resolve, reject) => {
+          const chunks = []; let err = '';
+          const p = spawn(ffExe, ffArgs, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+          p.stdout.on('data', c => chunks.push(c));
+          p.stderr.setEncoding('utf8'); p.stderr.on('data', d => err += d);
+          p.once('error', reject);
+          p.once('close', c => c === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error(err || `ffmpeg exited ${c}`)));
+        });
+        const sc = scopesOf(rgba, w, h);
+        // Compact 64-column avg/min/max bands + capped vectorscope points for crisp 60fps UI draw.
+        const cols = sc.columns;
+        const step = Math.max(1, Math.floor(cols / 64));
+        const waveCols = [];
+        for (let c = 0; c < cols; c += step) {
+          const colStats = [];
+          for (let ch = 0; ch < 4; ch += 1) {
+            let sum = 0, cnt = 0, mn = 255, mx = 0;
+            const off = ch * cols * 256 + c * 256;
+            for (let lv = 0; lv < 256; lv += 1) {
+              const n = sc.waves[off + lv];
+              if (n > 0) { sum += lv * n; cnt += n; if (lv < mn) mn = lv; if (lv > mx) mx = lv; }
+            }
+            colStats.push(cnt ? [mn, Math.round(sum / cnt), mx] : [0, 0, 0]);
+          }
+          waveCols.push(colStats);
+        }
+        const vectorPts = [];
+        for (let y = 0; y < 256 && vectorPts.length < 1800; y += 2) {
+          for (let x = 0; x < 256 && vectorPts.length < 1800; x += 2) {
+            const cnt = sc.vectors[y * 256 + x] + sc.vectors[y * 256 + x + 1] + sc.vectors[(y + 1) * 256 + x] + sc.vectors[(y + 1) * 256 + x + 1];
+            if (cnt > 0) vectorPts.push([x, y, Math.min(255, cnt)]);
+          }
+        }
+        return send(res, 200, { width: w, height: h, seekSeconds: seekSec, levels: sc.levels, waveCols, vectorPts }), true;
       }
 
       if (req.method === 'POST' && (pathname === '/api/validate' || pathname === '/api/route' || pathname === '/api/qa')) {

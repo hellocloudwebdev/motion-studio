@@ -11,6 +11,7 @@ import { createTelemetryLogger } from './telemetry-log.mjs';
 import { renderBlenderScene } from '../../blender-adapter/src/index.mjs';
 import { renderThreeJsScene } from '../../threejs-adapter/src/index.mjs';
 import { renderEffectCraftScene } from '../../effectcraft-adapter/src/index.mjs';
+import { audioInputsFromProject } from '../../delivery-manager/src/audio-inputs.mjs';
 
 export const SUPPORTED_RENDER_ENGINES = Object.freeze([
   'hyperframes',
@@ -93,6 +94,8 @@ export function createEngineRunners(deps = {}) {
       async hyperframes(ctx) {
         const { project, projectDir, job, signal } = ctx;
         const outputRoot = ctx.outputRoot || path.join(projectDir, 'renders');
+        const hasAudio = Boolean(project?.audio?.tracks?.length || project?.scenes?.some(s => s?.audioCues?.length));
+        const audioInputs = hasAudio ? await audioInputsFromProject(project, path.join(projectDir, 'project.json')) : [];
         return await runHyperFrames(project, {
           projectRoot: projectDir,
           outputRoot,
@@ -101,6 +104,7 @@ export function createEngineRunners(deps = {}) {
           useCache: true,
           jobId: job.id,
           attempt: attemptOf(ctx),
+          audioInputs,
           skipDiskPreflight: ctx.skipDiskPreflight === true,
           skipTelemetry: ctx.skipTelemetry === true,
           signal,

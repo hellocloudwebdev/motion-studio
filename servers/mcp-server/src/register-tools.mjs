@@ -1,4 +1,4 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -11,6 +11,15 @@ import { evaluateHostReadiness, authorizeProductionStage } from '../../../packag
 import { createSecretStore } from '../../../packages/orchestrator/src/secret-store.mjs';
 import { runProductionPipeline } from '../../../packages/orchestrator/src/produce.mjs';
 import { callMcpServerTool, listMcpServers, probeMcpServer } from '../../../packages/orchestrator/src/mcp-hub.mjs';
+import {
+  buildMcpInstructions,
+  buildMcpOverviewMarkdown,
+  buildMcpToolsGuideMarkdown,
+  filterExposedSkills,
+  listSkillsSync,
+  loadMcpExposureSync
+} from '../../../packages/orchestrator/src/mcp-exposure.mjs';
+import { MCP_PROMPT_TEMPLATES, listMcpResources, readMcpResource, renderMcpPrompt } from '../../../packages/orchestrator/src/mcp-governance.mjs';
 import { resolveApprovalPublicKey, validateSignedToolApproval } from '../../../packages/craft-mcp-client/src/index.mjs';
 import { createSkill, deleteSkill, getSkill, listSkills, updateSkill } from '../../../packages/agent-harness/src/skills-manager.mjs';
 import { generateProjectNarration } from '../../../packages/speech-adapter/src/narration.mjs';
@@ -35,8 +44,13 @@ import { createProductionBrief, buildCreativeWorkflow, validateProductionBrief, 
 import { registerRenderTools } from './register-render-tools.mjs';
 
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const projectSchema = z.record(z.string(), z.unknown());
-const engineList = z.array(z.enum(['hyperframes', 'effectcraft', 'blender', 'threejs', 'ffmpeg'])).optional();
+const projectSchema = z.record(z.string(), z.unknown()).describe('Canonical Video IR v1.0.0 object: { schemaVersion: "1.0.0", project: { id, name, objective, frameRate: { numerator, denominator }, canvas: { width, height, pixelAspectRatio, safeAreaPercent }, totalDurationFrames, colorSpace, revision }, creative: { concept, audience, message }, assets: [], scenes: [{ id, name, startFrame, durationFrames, intent, layers: [{ id, kind, startFrame, durationFrames, transform: { x, y, width, height }, style: { backgroundColor, color, ... }, typography: { family, sizePx, weight }, content: { text } }] }], script?: [{ narration }], audio?: { tracks: [] }, captions?: [], delivery: { primaryTargetId, targets: [...] } }.');
+const intakeSchema = z.record(z.string(), z.unknown()).describe('Production brief intake object: { idea: string (required), platform?, durationSeconds?, aspectRatio?, audience?, tone?, constraints? }.');
+const componentPropsSchema = z.record(z.string(), z.unknown()).describe('Component props. title-card: { headline (required), subheadline?, eyebrow?, accentColor?, width?, height?, durationFrames? }. lower-third: { name/headline, role/subheadline }. cta-banner: { headline, cta/buttonLabel }. stat-callout: { value, label }. quote-card: { quote, author }.');
+const registrySchema = z.record(z.string(), z.unknown()).describe('Asset registry JSON returned by video.scan_asset_directory: { schemaVersion, rootPath, assets: [{ id, kind, uri, sha256, byteSize, rightsStatus }] }.');
+const assemblySchema = z.record(z.string(), z.unknown()).describe('Editorial assembly manifest returned by video.plan_editorial_assembly.');
+const approvalSchema = z.record(z.string(), z.unknown()).describe('Digest-bound Ed25519 human approval issued by Motion Studio UI.');
+const engineList = z.array(z.enum(['hyperframes', 'effectcraft', 'blender', 'threejs', 'ffmpeg'])).optional().describe('Optional allowlist of available rendering engines.');
 
 function rationalFrameRate(fps) {
   for (const [decimal, numerator, denominator] of [[23.976, 24000, 1001], [29.97, 30000, 1001], [59.94, 60000, 1001]]) if (Math.abs(fps - decimal) < 0.001) return { numerator, denominator };
@@ -62,7 +76,19 @@ export function createMotionStudioMcpServer(options = {}) {
   const configDir = options.configDir || process.env.MOTION_STUDIO_CONFIG_DIR || undefined;
   const approvalPublicKey = resolveApprovalPublicKey(options.approvalPublicKey ?? null);
   const consumedApprovals = options.consumedApprovals ?? new Set();
-  const server = new McpServer({ name: 'motion-studio', version: '1.0.0-alpha.1' });
+  const exposure = options.mcpExposure || loadMcpExposureSync({ configDir });
+  const getCurrentExposure = () => options.mcpExposure || loadMcpExposureSync({ configDir });
+  const engineDisabledResponse = engine => ({
+    isError: true,
+    content: [{ type: 'text', text: JSON.stringify({ ok: false, code: 'ENGINE_DISABLED_BY_USER', engine, error: `Engine "${engine}" is disabled for external MCP agents in Settings → Skills & MCP.` }, null, 2) }]
+  });
+  const installedSkills = listSkillsSync(skillsRoot);
+  const exposedSkills = filterExposedSkills(installedSkills, exposure);
+  const instructions = buildMcpInstructions({ settings: exposure, skills: installedSkills });
+  const server = new McpServer(
+    { name: 'motion-studio', version: '1.0.0-alpha.1' },
+    instructions ? { instructions } : undefined
+  );
 
   function projectPaths(id) {
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) throw new Error('projectId must contain only letters, numbers, underscores or hyphens.');
@@ -96,8 +122,8 @@ export function createMotionStudioMcpServer(options = {}) {
     const project = { schemaVersion: '1.0.0', project: { id: 'project-' + randomUUID(), name, objective: 'Define the audience outcome.', frameRate, canvas: { width, height, pixelAspectRatio: 1, safeAreaPercent: 5 }, totalDurationFrames: frames, colorSpace: 'Rec.709', revision: 1 }, creative: { concept: 'Replace with the central concept.', audience: 'Define the audience.', message: 'Define the key message.' }, assets: [], scenes: [{ id: 'scene-001', name: 'Opening', durationFrames: frames, intent: 'Introduce the message.', layers: [] }], delivery: { primaryTargetId: 'master', targets: [{ id: 'master', format: 'mp4', width, height, frameRate, videoCodec: 'libx264', audioCodec: 'aac', colorSpace: 'Rec.709', alpha: false }] } };
     return { content: [{ type: 'text', text: JSON.stringify(project, null, 2) }] };
   });
-  server.tool('video.create_production_brief', 'Normalize and validate a natural-language video idea as a provider-neutral production brief. Unknown requirements remain explicit.', {
-    intake: projectSchema
+  server.tool('video.create_production_brief', 'Normalize and validate a natural-language video idea as a provider-neutral production brief. Pass intake.idea (non-empty string). Unknown requirements remain explicit.', {
+    intake: intakeSchema
   }, async ({ intake }) => {
     const brief = createProductionBrief(intake);
     return { content: [{ type: 'text', text: JSON.stringify({ brief, workflow: buildCreativeWorkflow(brief) }, null, 2) }] };
@@ -118,7 +144,16 @@ export function createMotionStudioMcpServer(options = {}) {
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   });
   server.tool('video.validate_project', 'Validate Canonical Video IR structure.', { project: projectSchema }, async ({ project }) => ({ content: [{ type: 'text', text: JSON.stringify(validateProject(project), null, 2) }] }));
-  server.tool('video.route_scenes', 'Plan engine tasks for each scene layer. This plans work; it does not render.', { project: projectSchema, availableEngines: engineList }, async ({ project, availableEngines }) => ({ content: [{ type: 'text', text: JSON.stringify(routeScenes(project, { availableEngines }), null, 2) }] }));
+  server.tool('video.route_scenes', 'Plan engine tasks for each scene layer. This plans work; it does not render.', { project: projectSchema, availableEngines: engineList }, async ({ project, availableEngines }) => {
+    const eng = getCurrentExposure().enabledEngines || {};
+    const allowedDefault = ['hyperframes', 'effectcraft', 'blender', 'threejs', 'ffmpeg'].filter(name => {
+      if (name === 'hyperframes' && eng.motionStudio === false) return false;
+      if (name === 'effectcraft' && eng.effectcraft === false) return false;
+      if (name === 'blender' && eng.blender === false) return false;
+      return true;
+    });
+    return { content: [{ type: 'text', text: JSON.stringify(routeScenes(project, { availableEngines: availableEngines || allowedDefault }), null, 2) }] };
+  });
   server.tool('video.run_project_qa', 'Run deterministic IR-level QA and attach routing defects.', { project: projectSchema, availableEngines: engineList }, async ({ project, availableEngines }) => {
     const validation = validateProject(project), routing = routeScenes(project, { availableEngines }), qa = runProjectQA(project, routing);
     return { content: [{ type: 'text', text: JSON.stringify({ validation, routing, qa }, null, 2) }] };
@@ -143,17 +178,17 @@ export function createMotionStudioMcpServer(options = {}) {
     content: [{ type: 'text', text: JSON.stringify(await scanAssetDirectory(rootPath, { recursive, includeHidden, maxFiles }), null, 2) }]
   }));
   server.tool('video.verify_asset_registry', 'Verify indexed asset files still exist and match their recorded SHA-256 checksums.', {
-    registry: projectSchema, rootPath: z.string().optional()
+    registry: registrySchema, rootPath: z.string().optional()
   }, async ({ registry, rootPath }) => ({
     content: [{ type: 'text', text: JSON.stringify(await verifyAssetRegistry(registry, { rootPath }), null, 2) }]
   }));
   server.tool('video.attach_asset_registry', 'Attach an asset registry to a Canonical Video IR project as a new, non-mutating project object.', {
-    project: projectSchema, registry: projectSchema
+    project: projectSchema, registry: registrySchema
   }, async ({ project, registry }) => ({
     content: [{ type: 'text', text: JSON.stringify(attachAssetRegistry(project, registry), null, 2) }]
   }));
   server.tool('video.approve_asset_rights', 'Record a producer-provided rights review for one asset. This is audit metadata, not legal clearance.', {
-    registry: projectSchema, assetId: z.string().min(1), actor: z.string().min(1), license: z.string().min(1), usageScope: z.string().min(1), attribution: z.string().nullable().optional(), expiresAt: z.string().nullable().optional(), note: z.string().optional()
+    registry: registrySchema, assetId: z.string().min(1), actor: z.string().min(1), license: z.string().min(1), usageScope: z.string().min(1), attribution: z.string().nullable().optional(), expiresAt: z.string().nullable().optional(), note: z.string().optional()
   }, async ({ registry, assetId, actor, license, usageScope, attribution, expiresAt, note }) => ({
     content: [{ type: 'text', text: JSON.stringify(approveAssetRights(registry, { assetId, actor, license, usageScope, attribution, expiresAt, note }), null, 2) }]
   }));
@@ -169,12 +204,12 @@ export function createMotionStudioMcpServer(options = {}) {
     content: [{ type: 'text', text: JSON.stringify(createEditorialAssembly(project, { sequenceName }), null, 2) }]
   }));
   server.tool('video.validate_editorial_assembly', 'Validate a previously generated editorial assembly manifest.', {
-    assembly: projectSchema
+    assembly: assemblySchema
   }, async ({ assembly }) => ({
     content: [{ type: 'text', text: JSON.stringify(validateEditorialAssembly(assembly), null, 2) }]
   }));
   server.tool('video.export_editorial_interchange', 'Export a validated editorial assembly to FCPXML (FilmCraft-importable) plus a provenance sidecar. This does not launch or modify any editorial engine.', {
-    assembly: projectSchema,
+    assembly: assemblySchema,
     assetRoot: z.string().optional(),
     sequenceName: z.string().min(1).optional(),
     width: z.number().int().positive().optional(),
@@ -192,24 +227,69 @@ export function createMotionStudioMcpServer(options = {}) {
   }, async ({ sourcePath, outputDirectory, ...options }) => ({
     content: [{ type: 'text', text: JSON.stringify(await generateMediaDerivatives(sourcePath, outputDirectory, options), null, 2) }]
   }));
-  server.tool('video.render_project', 'Persist a validated Canonical Video IR inside the local projects directory, then compile, lint, check, render and verify it with HyperFrames. One worker is fixed by policy.', {
+  server.tool('video.render_project', 'Persist a validated Canonical Video IR inside the local projects directory, then compile, check, render, auto-mux project audio tracks, and verify it with motion-render (motion-render@1.0.0, zero-dependency Chromium CDP + FFmpeg). No hard render timeout — emits MCP progress notifications while running. One worker is fixed by policy.', {
     project: projectSchema, quality: z.enum(['draft', 'standard', 'high']).default('draft')
-  }, async ({ project, quality }) => {
+  }, async ({ project, quality }, extra) => {
+    if (getCurrentExposure().enabledEngines?.motionStudio === false) return engineDisabledResponse('motionStudio');
     const validation = validateProject(project);
     if (!validation.valid) return { isError: true, content: [{ type: 'text', text: JSON.stringify(validation, null, 2) }] };
     const paths = projectPaths(project.project.id);
     await mkdir(paths.root, { recursive: true });
     try {
       const existing = JSON.parse(await readFile(paths.source, 'utf8'));
-      if (JSON.stringify(existing) !== JSON.stringify(project)) throw new Error('A different project with this id already exists. Save a higher revision before rendering.');
+      if (JSON.stringify(existing) !== JSON.stringify(project)) {
+        const existingRev = Number.isInteger(existing?.project?.revision) ? existing.project.revision : 0;
+        const incomingRev = Number.isInteger(project?.project?.revision) ? project.project.revision : 0;
+        if (incomingRev > existingRev) {
+          await writeFileAtomic(paths.source, JSON.stringify(project, null, 2) + '\n');
+        } else {
+          throw new Error('A different project with id "' + project.project.id + '" already exists at revision ' + existingRev + '. Call video.get_project first, or bump project.revision above ' + existingRev + ' via video.save_project before rendering.');
+        }
+      }
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     await writeFile(paths.source, JSON.stringify(project, null, 2) + '\n', { flag: 'wx' }).catch(async error => { if (error.code !== 'EEXIST') throw error; });
-    const result = await renderHyperFramesProject(project, { projectRoot: paths.root, engineRoot: paths.engine, outputRoot: paths.renders, installRoot: repoRoot, sourceRoot: paths.root, quality, workers: 1 });
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: !result.verified };
+    const hasAudio = Boolean(project?.audio?.tracks?.length || project?.scenes?.some(s => s?.audioCues?.length));
+    const audioInputs = hasAudio ? await audioInputsFromProject(project, paths.source) : [];
+    const progressToken = extra?._meta?.progressToken;
+    let progressTick = 0;
+    const sendProgress = (progress, message) => {
+      if (progressToken === undefined || typeof extra?.sendNotification !== 'function') return;
+      void extra.sendNotification({
+        method: 'notifications/progress',
+        params: { progressToken, progress, total: 100, message }
+      }).catch(() => {});
+    };
+    const heartbeat = setInterval(() => {
+      progressTick = Math.min(92, progressTick + 5);
+      sendProgress(progressTick, 'Rendering in progress (unlimited timeout; checking health)...');
+    }, 10_000);
+    heartbeat.unref?.();
+    try {
+      const result = await renderHyperFramesProject(project, {
+        projectRoot: paths.root,
+        engineRoot: paths.engine,
+        outputRoot: paths.renders,
+        installRoot: repoRoot,
+        sourceRoot: paths.root,
+        quality,
+        workers: 1,
+        audioInputs,
+        onProgress: info => {
+          const pct = typeof info?.progress === 'number' ? info.progress : progressTick;
+          progressTick = Math.max(progressTick, Math.min(99, pct));
+          sendProgress(progressTick, info?.stage || 'rendering');
+        }
+      });
+      sendProgress(100, result.verified ? 'Render verified' : 'Render finished with QA warnings');
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: !result.verified };
+    } finally {
+      clearInterval(heartbeat);
+    }
   });
   server.tool('video.render_blender_scene', 'Render an explicitly authored Blender scene from stored Canonical Video IR into a verified frame sequence.', {
     projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), sceneId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
   }, async ({ projectId, sceneId }) => {
+    if (getCurrentExposure().enabledEngines?.blender === false) return engineDisabledResponse('blender');
     const paths = projectPaths(projectId), project = JSON.parse(await readFile(paths.source, 'utf8'));
     const validation = validateProject(project);
     if (!validation.valid) return { isError: true, content: [{ type: 'text', text: JSON.stringify(validation, null, 2) }] };
@@ -224,7 +304,7 @@ export function createMotionStudioMcpServer(options = {}) {
     const paths = projectPaths(projectId), project = JSON.parse(await readFile(paths.source, 'utf8'));
     const validation = validateProject(project);
     if (!validation.valid) return { isError: true, content: [{ type: 'text', text: JSON.stringify(validation, null, 2) }] };
-    const result = await renderThreeJsScene(project, sceneId, { projectRoot: paths.root, outputRoot: paths.renders, installRoot: repoRoot, quality, timeoutMs: 600000 });
+    const result = await renderThreeJsScene(project, sceneId, { projectRoot: paths.root, outputRoot: paths.renders, installRoot: repoRoot, quality, timeoutMs: 0 });
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: !result.verified };
   });
   server.tool('video.package_delivery', 'Create and independently verify delivery variants for a rendered local project.', {
@@ -249,7 +329,7 @@ export function createMotionStudioMcpServer(options = {}) {
     });
     return { content: [{ type: 'text', text: JSON.stringify(receipt, null, 2) }], isError: !receipt.acceptance.passed };
   });
-  server.tool('video.render_mixed', 'Render a multi-engine Canonical Video IR project (HyperFrames, Blender, Three.js, EffectCraft, single-scene alpha composites) and assemble a verified master.', {
+  server.tool('video.render_mixed', 'Render a multi-engine Canonical Video IR project (motion-render, Blender, Three.js, EffectCraft, single-scene alpha composites) and assemble a verified master.', {
     projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), quality: z.enum(['draft', 'standard', 'high']).default('draft'),
     threads: z.number().int().min(1).max(8).default(2), allowGaps: z.boolean().default(false)
   }, async ({ projectId, quality, threads, allowGaps }) => {
@@ -260,13 +340,19 @@ export function createMotionStudioMcpServer(options = {}) {
   server.tool('video.render_effectcraft_scene', 'Build and render an EffectCraft scene from stored Canonical Video IR with independent FFprobe verification.', {
     projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), sceneId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), quality: z.enum(['draft', 'standard', 'high']).default('draft')
   }, async ({ projectId, sceneId, quality }) => {
+    if (getCurrentExposure().enabledEngines?.effectcraft === false) return engineDisabledResponse('effectcraft');
     const paths = projectPaths(projectId), project = JSON.parse(await readFile(paths.source, 'utf8'));
     const receipt = await renderEffectCraftScene(project, sceneId, { projectRoot: paths.root, outputRoot: paths.renders, quality });
     return { content: [{ type: 'text', text: JSON.stringify(receipt, null, 2) }], isError: !receipt.verified };
   });
-  server.tool('video.list_effectcraft_effects', 'Dynamically query the installed effectcraft-cli effect catalog.', {}, async () => ({
-    content: [{ type: 'text', text: JSON.stringify(await listEffectCatalog(), null, 2) }]
-  }));
+  server.tool('video.list_effectcraft_effects', 'Dynamically query the installed effectcraft-cli effect catalog (supports optional query, category, and gpuOnly filters).', {
+    query: z.string().min(1).optional(),
+    category: z.string().min(1).optional(),
+    gpuOnly: z.boolean().optional()
+  }, async ({ query, category, gpuOnly } = {}) => {
+    if (getCurrentExposure().enabledEngines?.effectcraft === false) return engineDisabledResponse('effectcraft');
+    return { content: [{ type: 'text', text: JSON.stringify(await listEffectCatalog({ query, category, gpuOnly }), null, 2) }] };
+  });
   server.tool('video.run_repair_loop', 'Run the bounded defect-to-patch-to-rerender repair loop on a stored project.', {
     projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), quality: z.enum(['draft', 'standard', 'high']).default('draft'),
     maxCycles: z.number().int().min(1).max(3).default(2), dryRun: z.boolean().default(false)
@@ -300,7 +386,7 @@ export function createMotionStudioMcpServer(options = {}) {
     });
     const validation = validateProject(generated.project);
     if (!validation.valid) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ validation }, null, 2) }] };
-    await writeFile(paths.source, JSON.stringify(generated.project, null, 2) + '\n');
+    await writeFileAtomic(paths.source, JSON.stringify(generated.project, null, 2) + '\n');
     const { project: _updated, ...summary } = generated;
     return { content: [{ type: 'text', text: JSON.stringify({ ...summary, projectFile: paths.source, projectId, validation }, null, 2) }] };
   });
@@ -314,8 +400,8 @@ export function createMotionStudioMcpServer(options = {}) {
     const receipt = await generateVideoClip({ projectRoot: paths.root, outputPath: path.join(paths.root, 'assets', path.basename(outputName)), width, height, durationFrames, fps: rationalFrameRate(fps), palette, seed });
     return { content: [{ type: 'text', text: JSON.stringify(receipt, null, 2) }] };
   });
-  server.tool('video.generate_sfx', 'Synthesize a local deterministic SFX WAV asset.', {
-    projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), kind: z.enum(['whoosh', 'shimmer', 'pop', 'riser', 'impact', 'thud']),
+  server.tool('video.generate_sfx', 'Synthesize a local deterministic SFX WAV asset (13 built-in FFmpeg lavfi presets).', {
+    projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), kind: z.enum(['whoosh', 'shimmer', 'pop', 'riser', 'impact', 'thud', 'ding', 'boing', 'record_scratch', 'clock_tick', 'keyboard', 'party_horn', 'camera_click']),
     outputName: z.string().min(1).max(100), durationSeconds: z.number().positive().max(10).optional()
   }, async ({ projectId, kind, outputName, durationSeconds }) => {
     const paths = projectPaths(projectId);
@@ -341,8 +427,8 @@ export function createMotionStudioMcpServer(options = {}) {
   }, async ({ videoPath, sourceRoot, sceneThreshold }) => ({
     content: [{ type: 'text', text: JSON.stringify(await analyzeReferenceVideo(videoPath, { sourceRoot, sceneThreshold }), null, 2) }]
   }));
-  server.tool('video.build_design_component', 'Generate a parameterized composite IR design component (title-card, lower-third, cta-banner, stat-callout, quote-card).', {
-    component: z.enum(['title-card', 'lower-third', 'cta-banner', 'stat-callout', 'quote-card']), props: z.record(z.string(), z.unknown())
+  server.tool('video.build_design_component', 'Generate a parameterized composite IR design component (title-card, lower-third, cta-banner, stat-callout, quote-card). See props schema description for required fields.', {
+    component: z.enum(['title-card', 'lower-third', 'cta-banner', 'stat-callout', 'quote-card']), props: componentPropsSchema
   }, async ({ component, props }) => ({
     content: [{ type: 'text', text: JSON.stringify(buildDesignComponent(component, props), null, 2) }]
   }));
@@ -351,11 +437,60 @@ export function createMotionStudioMcpServer(options = {}) {
   }, async ({ project }) => ({
     content: [{ type: 'text', text: JSON.stringify(captureProductionLearning({ project }), null, 2) }]
   }));
-  server.tool('video.list_templates', 'List templates in a versioned Motion Studio template registry.', {
-    registryPath: z.string().min(1), status: z.enum(['draft', 'approved', 'retired']).optional()
-  }, async ({ registryPath, status }) => ({
-    content: [{ type: 'text', text: JSON.stringify(await listTemplates({ registryPath, status }), null, 2) }]
-  }));
+  server.tool('video.list_templates', 'List shipped starter templates (when registryPath is omitted) or templates in a versioned Motion Studio template registry.', {
+    registryPath: z.string().min(1).optional(), status: z.enum(['draft', 'approved', 'retired']).optional()
+  }, async ({ registryPath, status }) => {
+    if (registryPath) {
+      return { content: [{ type: 'text', text: JSON.stringify(await listTemplates({ registryPath, status }), null, 2) }] };
+    }
+    const templatesRoot = path.join(repoRoot, 'templates');
+    const items = [];
+    async function scanTemplatesDir(dir, prefix = '', depth = 0) {
+      if (depth > 2) return;
+      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const relId = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const childDir = path.join(dir, entry.name);
+        const pFile = path.join(childDir, 'project.json');
+        try {
+          const resolvedFile = await realpath(pFile);
+          const rel = path.relative(templatesRoot, resolvedFile);
+          if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+          const proj = JSON.parse(await readFile(resolvedFile, 'utf8'));
+          const fps = proj?.project?.frameRate;
+          const frames = Number(proj?.project?.totalDurationFrames) || 0;
+          const canvas = proj?.project?.canvas || {};
+          items.push({
+            id: relId,
+            name: proj?.project?.name || relId,
+            status: 'approved',
+            width: canvas.width || 1920,
+            height: canvas.height || 1080,
+            sceneCount: Array.isArray(proj?.scenes) ? proj.scenes.length : 0,
+            totalDurationFrames: frames,
+            durationSeconds: fps?.numerator > 0 && fps?.denominator > 0 ? frames * fps.denominator / fps.numerator : null
+          });
+        } catch {
+          await scanTemplatesDir(childDir, relId, depth + 1);
+        }
+      }
+    }
+    await scanTemplatesDir(templatesRoot);
+    items.sort((a, b) => a.id.localeCompare(b.id));
+    const filtered = status ? items.filter(item => item.status === status) : items;
+    return {
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          source: 'shipped-templates',
+          count: filtered.length,
+          templates: filtered,
+          note: 'Pass registryPath to query a versioned governance template registry.'
+        }, null, 2)
+      }]
+    };
+  });
   server.tool('video.get_template', 'Resolve one template from a versioned registry with compatibility verification.', {
     registryPath: z.string().min(1), name: z.string().min(1), version: z.string().optional(), runningVersion: z.string().default('1.0.0')
   }, async ({ registryPath, name, version, runningVersion }) => ({
@@ -432,7 +567,7 @@ export function createMotionStudioMcpServer(options = {}) {
   server.tool('video.delete_project', 'Delete a stored project folder inside the configured projects root. Requires a human-signed approval.', {
     projectId: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
     runId: z.string().min(1).optional(),
-    approval: projectSchema.optional()
+    approval: approvalSchema.optional()
   }, async ({ projectId, runId, approval }) => {
     const check = validateSignedToolApproval({
       approval,
@@ -527,6 +662,11 @@ export function createMotionStudioMcpServer(options = {}) {
     runId: z.string().min(1).optional(),
     approval: projectSchema.optional()
   }, async ({ serverId, toolName, arguments: toolArgs, projectId, runId, approval }) => {
+    const eng = getCurrentExposure().enabledEngines || {};
+    const sid = String(serverId || '').toLowerCase();
+    if (eng.effectcraft === false && sid.includes('effectcraft')) return engineDisabledResponse('effectcraft');
+    if (eng.filmcraft === false && sid.includes('filmcraft')) return engineDisabledResponse('filmcraft');
+    if (eng.blender === false && sid.includes('blender')) return engineDisabledResponse('blender');
     const result = await callMcpServerTool(serverId, toolName, toolArgs, {
       configDir,
       repoRoot,
@@ -549,6 +689,79 @@ export function createMotionStudioMcpServer(options = {}) {
     runtimeToken: options.runtimeToken ?? process.env.MOTION_STUDIO_MCP_TOKEN ?? process.env.MOTION_STUDIO_TOKEN ?? null,
     fetchImpl: options.fetchImpl ?? globalThis.fetch
   });
+
+  // ---- Native MCP Resources: Guides, Shared Skills & Live Project State ----
+  if (exposure.shareOverviewGuide) {
+    server.registerResource(
+      'motion-studio-overview',
+      'motion://guide/overview',
+      { title: 'Motion Studio Overview Guide', description: 'Craft-only stack, Canonical Video IR rules, and workflow order.', mimeType: 'text/markdown' },
+      async uri => ({ contents: [{ uri: uri.href, mimeType: 'text/markdown', text: buildMcpOverviewMarkdown({ settings: exposure, skills: installedSkills }) }] })
+    );
+  }
+  if (exposure.shareToolsCatalog) {
+    server.registerResource(
+      'motion-studio-tools-guide',
+      'motion://guide/tools',
+      { title: 'Motion Studio Tool Workflow Guide', description: 'All Motion Studio tools grouped by scope and workflow stage.', mimeType: 'text/markdown' },
+      async uri => ({ contents: [{ uri: uri.href, mimeType: 'text/markdown', text: buildMcpToolsGuideMarkdown() }] })
+    );
+  }
+  for (const sk of exposedSkills) {
+    server.registerResource(
+      `skill-${sk.id}`,
+      `motion://skills/${sk.id}`,
+      { title: `Skill: ${sk.name}`, description: sk.description || `Motion Studio workflow skill: ${sk.id}`, mimeType: 'text/markdown' },
+      async uri => ({ contents: [{ uri: uri.href, mimeType: 'text/markdown', text: sk.body || `# ${sk.name}\n\n${sk.description}` }] })
+    );
+  }
+  server.registerResource(
+    'motion-studio-project-data',
+    new ResourceTemplate('motion://project/{projectId}/{kind}', {
+      list: async () => {
+        const items = await listMcpResources(projectsRoot);
+        return { resources: items };
+      }
+    }),
+    { title: 'Motion Studio Project Data', description: 'Read Canonical Video IR (ir), scenes summary (scenes), or QA status (qa).', mimeType: 'application/json' },
+    async (uri) => {
+      const resource = await readMcpResource(uri.href, { projectsRoot });
+      return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(resource.data, null, 2) }] };
+    }
+  );
+
+  // ---- Native MCP Prompts: Production Workflows & Shared Skills ----
+  for (const tpl of MCP_PROMPT_TEMPLATES) {
+    const argsSchema = Object.fromEntries((tpl.arguments || []).map(argName => [argName, z.string().optional()]));
+    server.registerPrompt(
+      tpl.name,
+      { title: tpl.name, description: tpl.description, argsSchema },
+      async args => {
+        const rendered = renderMcpPrompt(tpl.name, args || {});
+        return { description: rendered.description, messages: [{ role: 'user', content: { type: 'text', text: rendered.text } }] };
+      }
+    );
+  }
+  for (const sk of exposedSkills) {
+    server.registerPrompt(
+      `skill-${sk.id}`,
+      {
+        title: `Skill: ${sk.name}`,
+        description: sk.description || `Load Motion Studio skill "${sk.id}"`,
+        argsSchema: { task: z.string().optional() }
+      },
+      async ({ task } = {}) => ({
+        description: sk.description || sk.name,
+        messages: [{
+          role: 'user',
+          content: {
+            type: 'text',
+            text: `Apply Motion Studio skill "${sk.name}" (${sk.id}):\n\n${sk.body || sk.description}` + (task ? `\n\nTask: ${task}` : '')
+          }
+        }]
+      })
+    );
+  }
 
   return server;
 }

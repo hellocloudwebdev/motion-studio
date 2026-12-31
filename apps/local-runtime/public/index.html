@@ -1,8 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="theme-color" content="#0e0e10" />
   <title>Motion Studio</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/styles.css" />
@@ -10,42 +11,44 @@
   <link rel="stylesheet" href="/ai-workspace-ext.css" />
   <link rel="stylesheet" href="/render-queue-ext.css" />
   <link rel="stylesheet" href="/mcp-governance-ext.css" />
+  <link rel="stylesheet" href="/rich-studio-ext.css" />
 </head>
 <body data-initial-view="__INITIAL_VIEW__" data-theme="dark">
+  <a class="skip-link" href="#workspace-root">Skip to workspace</a>
   <div id="app" class="app-shell">
-    <!-- Full-height Codex-style Left Sidebar -->
+    <!-- Full-height Left Workspace Sidebar -->
     <aside id="sidebar" class="sidebar" aria-label="Workspace navigation">
       <div class="sb-top">
         <button type="button" class="sb-brand" id="home-brand-btn" title="Motion Studio">
           <svg width="18" height="18" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-            <rect width="32" height="32" rx="7" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-opacity="0.16" stroke-width="1.5"/>
+            <rect width="32" height="32" rx="7" fill="currentColor" fill-opacity="0.07" stroke="currentColor" stroke-opacity="0.16" stroke-width="1.5"/>
             <path d="M9 9.5V22.5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
-            <path d="M13 9.5L23.5 16L13 22.5V9.5Z" fill="#38bdf8"/>
+            <path d="M13 9.5L23.5 16L13 22.5V9.5Z" class="brand-mark-accent"/>
           </svg>
           <span>Motion Studio</span>
         </button>
         <button type="button" class="icon-btn" id="sb-collapse-btn" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
         </button>
       </div>
 
       <nav class="sb-actions" aria-label="Primary actions">
         <button type="button" class="sb-action" id="sb-new-thread-btn">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
           <span>New thread</span>
         </button>
         <button type="button" class="sb-action" data-nav="projects" aria-current="false">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
           <span>Projects</span>
         </button>
         <button type="button" class="sb-action" data-nav="workbench" aria-current="false">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
           <span>IR Editor</span>
         </button>
         <button type="button" class="sb-action" id="sb-search-btn">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
           <span>Search</span>
-          <kbd class="sb-kbd">Ctrl K</kbd>
+          <kbd class="sb-kbd">Ctrl&nbsp;K</kbd>
         </button>
       </nav>
 
@@ -58,7 +61,8 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
         <button type="button" class="icon-btn" id="theme-toggle-btn" title="Toggle light / dark theme" aria-label="Toggle theme">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+          <svg class="icon-sun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg class="icon-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
         </button>
       </div>
     </aside>
@@ -104,6 +108,11 @@
       <form method="dialog"><button value="cancel" class="kbd-btn" aria-label="Close">Esc</button></form>
     </div>
     <ul id="cmd-list" class="cmd-list" role="listbox" aria-label="Commands"></ul>
+    <div class="cmd-foot" aria-hidden="true">
+      <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span>
+      <span><kbd>Enter</kbd> Select</span>
+      <span><kbd>Esc</kbd> Close</span>
+    </div>
   </dialog>
 
   <!-- New Project Dialog -->
@@ -115,11 +124,11 @@
     <form id="new-project-form" class="dlg-body">
       <div class="field">
         <label for="np-name">Name</label>
-        <input id="np-name" name="name" placeholder="Product launch film" required autofocus />
+        <input id="np-name" name="name" placeholder="Product launch film…" autocomplete="off" required autofocus />
       </div>
       <div class="field">
         <label for="np-id">Folder ID</label>
-        <input id="np-id" name="id" class="mono" placeholder="product-launch-film" pattern="[a-zA-Z0-9_\-]{1,80}" required />
+        <input id="np-id" name="id" class="mono" placeholder="product-launch-film…" pattern="[a-zA-Z0-9_\-]{1,80}" autocomplete="off" spellcheck="false" required />
       </div>
       <div class="field">
         <label for="np-template">Template</label>
@@ -138,11 +147,12 @@
       <h1 id="unlock-title" class="dlg-title">Connect to Motion Studio</h1>
     </div>
     <form id="unlock-form" class="dlg-body">
-      <p class="dlg-note">Standalone browser mode requires your <span class="mono">MOTION_STUDIO_TOKEN</span>. The Electron desktop app unlocks automatically.</p>
+      <p class="dlg-note">Browser mode requires <span class="mono">MOTION_STUDIO_TOKEN</span> to protect local tools and API keys. The Electron desktop app unlocks automatically.</p>
       <div class="field">
         <label for="unlock-token-input">Runtime token</label>
-        <input id="unlock-token-input" type="password" autocomplete="off" placeholder="Paste token" required autofocus />
+        <input id="unlock-token-input" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token…" required autofocus />
       </div>
+      <label class="mg-check"><input id="unlock-remember" type="checkbox" /> <span>Remember token on this browser</span></label>
       <div class="dlg-foot">
         <button type="submit" class="btn btn-primary">Unlock</button>
       </div>
@@ -225,11 +235,11 @@
         </div>
         <div class="field">
           <label for="pe-accent">Brand accent (hex)</label>
-          <input id="pe-accent" name="accent" class="mono" placeholder="#38bdf8" />
+          <input id="pe-accent" name="accent" class="mono" placeholder="#5cb8eb…" autocomplete="off" spellcheck="false" />
         </div>
         <div class="field">
           <label for="pe-bg">Brand background (hex)</label>
-          <input id="pe-bg" name="background" class="mono" placeholder="#101013" />
+          <input id="pe-bg" name="background" class="mono" placeholder="#101013…" autocomplete="off" spellcheck="false" />
         </div>
       </div>
       <div class="dlg-foot">

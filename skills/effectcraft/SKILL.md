@@ -19,3 +19,8 @@ description: Plan and produce specialist EffectCraft motion graphics, compositin
   - Verified renders: `render_scene`, `render_comp`, `render_frame`, `render_queue`, **`render_template`** (`.ectemplate` rendering, capability-checked `--allow-missing-effects`).
   - Arbitrary JavaScript `script` / `script_ui` surfaces stay unexposed (`allowArbitraryScript: false`).
   - Optional loopback HTTP mode: `http://127.0.0.1:7420/mcp` (optional `MOTION_STUDIO_CRAFT_HTTP_TOKEN`).
+- **Launcher & Settings (updated 2026-12-31):**
+  - Launch via `scripts/craft-studio-mcp-launcher.mjs effectcraft` (calls `startEffectCraftStdioServer()` directly).
+  - Configure all CLI flags (`binaryPath`, `mode`, `bridgePort`, `whenClosed`, `autosave`, `gpu`, `helpersEnabled`, `readRoots`, `writeRoots`, `allowMissing`, `allowMissingEffects`, encoding defaults) in **Settings → Craft Software** (`~/.motion-studio-secrets/craft-settings.json`; env vars override saved values).
+  - Render timeouts default to **`0` (unlimited)** so long compositions are never killed arbitrarily.
+  - Verified live read-only tools: `check_engine`, `list_commands`, `describe_command`, `list_effects`, `list_fonts`. Mutating tools (`run_command`, `render_*`, `export_*`, `add_mask`, etc.) require Ed25519 human-signed approval; note `effectcraft.run_command` expects `{ command: "<id>", params?: {} }`.

@@ -83,15 +83,33 @@ export function mountMcpGovernanceButton({ api, getProjectId = () => '', isUnloc
               el('strong', { text: `${tok.label} (${tok.tokenPrefix})` }),
               el('span', { class: `mg-badge${tok.revoked ? ' revoked' : ''}`, text: tok.revoked ? 'revoked' : tok.scopes.join(', ') })
             ]),
-            el('div', { class: 'mg-meta', text: `Projects: ${tok.projectIds.join(', ')} · Rate: ${tok.rateLimitPerMin}/min` }),
-            !tok.revoked ? el('button', {
-              type: 'button', class: 'mg-btn danger', text: 'Revoke',
-              onclick: async () => {
-                await api('DELETE', `/api/mcp/tokens/${encodeURIComponent(tok.id)}`);
-                toast(`Revoked ${tok.label}.`, 'ok');
-                void renderTab(container);
-              }
-            }) : null
+            el('div', { class: 'mg-meta', text: `Projects: ${tok.projectIds.join(', ')} · Rate: ${tok.rateLimitPerMin}/min${tok.expiresAt ? ` · Expires: ${tok.expiresAt}` : ''}${tok.rotatedAt ? ' · Rotated' : ''}` }),
+            !tok.revoked ? el('div', { class: 'row-actions' }, [
+              el('button', {
+                type: 'button', class: 'mg-btn', text: 'Rotate',
+                onclick: async () => {
+                  try {
+                    const out = await api('POST', `/api/mcp/tokens/${encodeURIComponent(tok.id)}/rotate`, {});
+                    onceBox.hidden = false;
+                    onceBox.replaceChildren(
+                      el('strong', { text: `Rotated token for “${tok.label}” (shown once):` }),
+                      el('code', { text: out.token })
+                    );
+                    toast(`Rotated ${tok.label}.`, 'ok');
+                    const refreshed = await api('GET', '/api/mcp/tokens');
+                    renderTokenList(refreshed.tokens);
+                  } catch (err) { status.textContent = err.message; }
+                }
+              }),
+              el('button', {
+                type: 'button', class: 'mg-btn danger', text: 'Revoke',
+                onclick: async () => {
+                  await api('DELETE', `/api/mcp/tokens/${encodeURIComponent(tok.id)}`);
+                  toast(`Revoked ${tok.label}.`, 'ok');
+                  void renderTab(container);
+                }
+              })
+            ]) : null
           ])));
         };
         body.replaceChildren(
@@ -135,14 +153,30 @@ export function mountMcpGovernanceButton({ api, getProjectId = () => '', isUnloc
           api('GET', '/api/mcp/prompts'),
           api('GET', '/api/mcp/client-guides')
         ]);
+        const promptPreview = el('pre', { class: 'mg-pre', text: 'Select “Preview” on any prompt to render it.' });
         body.replaceChildren(
           el('h3', { class: 'mg-subhead', text: 'External Client Setup' }),
           el('pre', { class: 'mg-pre', text: `Claude Code:\n${guides.clients.claudeCode.verify}\n\nCodex config.toml:\n${guides.clients.codex.configToml}` }),
-          el('h3', { class: 'mg-subhead', text: `Workflow Prompt Templates (${(promptsData.prompts || []).length})` }),
+          el('h3', { class: 'mg-subhead', text: `Workflow & Skill Prompts (${(promptsData.prompts || []).length})` }),
           el('div', { class: 'mg-list' }, (promptsData.prompts || []).map(p => el('div', { class: 'mg-card' }, [
-            el('strong', { text: p.name }),
+            el('div', { class: 'mg-card-top' }, [
+              el('strong', { text: p.name }),
+              el('button', {
+                type: 'button', class: 'mg-btn', text: 'Preview',
+                onclick: async () => {
+                  try {
+                    const out = await api('POST', '/api/mcp/prompts/render', {
+                      name: p.name,
+                      arguments: getProjectId() ? { projectId: getProjectId() } : {}
+                    });
+                    promptPreview.textContent = out.text || '';
+                  } catch (err) { status.textContent = err.message; }
+                }
+              })
+            ]),
             el('div', { class: 'mg-meta', text: p.description })
-          ])))
+          ]))),
+          promptPreview
         );
       }
     } catch (err) {

@@ -14,9 +14,9 @@ import {
 } from '../src/index.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const PROJECTS_DIR = path.join(REPO_ROOT, 'projects');
+const PROJECTS_DIR = path.join(REPO_ROOT, 'packages/core/test/fixtures/ir-compat');
 
-// Frozen Phase 0 baseline snapshot for all 18 Canonical Video IR fixtures under projects/*/project.json.
+// Frozen Phase 0 baseline snapshot for all 18 Canonical Video IR fixtures (extracted to test/fixtures/ir-compat/*/project.json).
 // Two historical fixtures are intentionally invalid under strict validation and remain untouched:
 // - blender-contract-fixtures: scene duration exceeds project totalDurationFrames
 // - footage-ingest-fixture: missing creative brief metadata

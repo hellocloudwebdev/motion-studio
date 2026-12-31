@@ -94,6 +94,20 @@ export function repairAndValidateToolArgs(rawArgs, schema) {
         issues.push(`"${key}" expected string, received ${typeof val}`);
       }
     }
+
+    const finalVal = next[key];
+    if (Array.isArray(spec.enum) && spec.enum.length && !spec.enum.includes(finalVal)) {
+      const sample = spec.enum.slice(0, 8).map(v => JSON.stringify(v)).join(', ');
+      issues.push(`"${key}" must be one of: ${sample}${spec.enum.length > 8 ? ', …' : ''}`);
+    }
+    if ((expected === 'number' || expected === 'integer') && typeof finalVal === 'number' && Number.isFinite(finalVal)) {
+      if (typeof spec.minimum === 'number' && finalVal < spec.minimum) {
+        issues.push(`"${key}" must be >= ${spec.minimum}, received ${finalVal}`);
+      }
+      if (typeof spec.maximum === 'number' && finalVal > spec.maximum) {
+        issues.push(`"${key}" must be <= ${spec.maximum}, received ${finalVal}`);
+      }
+    }
   }
 
   const required = Array.isArray(schema?.required) ? schema.required : [];

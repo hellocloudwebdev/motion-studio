@@ -278,6 +278,8 @@ test('M1.2: compiles composite groups, stagger, keyframes, exits, 2D camera, mas
     assert.ok(first.warnings.some(w => w.code === 'FONT_UNAVAILABLE' && w.family === 'CustomMissingFontABC'));
     const html = await readFile(path.join(dir, 'scenes', 'scene-1.html'), 'utf8');
     assert.match(html, /class="ms-camera" data-camera-move="push-in"/);
+    assert.match(html, /immediateRender:false/);
+    assert.doesNotMatch(html, /pull-out/);
     assert.match(html, /radial-gradient\(circle,#0f172a,#1e293b\)/);
     assert.match(html, /clip-path:inset\(0px 0px 0px 0px\)/);
     assert.match(html, /filter:brightness\(1\.1\) blur\(2px\)/);
@@ -305,4 +307,34 @@ test('resolveAsset verifies declared SHA-256 and fails closed on mismatch', asyn
     input.scenes[0].layers = [{ id: 'pic', kind: 'image', assetId: 'img', engineHint: 'hyperframes', transform: { x: 0, y: 0, width: 200, height: 200 } }];
     await assert.rejects(() => compileHyperFramesProject(input, { outputDir: dir, sourceRoot: source }), /SHA-256 mismatch/);
   } finally { await rm(source, { recursive: true, force: true }); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('multi-scene projects mount scene sub-compositions via data-composition-src with per-scene cameras', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'motion-hf-subcomp-'));
+  try {
+    const input = structuredClone(project);
+    input.project.totalDurationFrames = 180;
+    input.scenes = [
+      {
+        id: 'scene-a', name: 'Intro', intent: 'Open', durationFrames: 90, camera: { movement: 'push-in' },
+        layers: [{ id: 't1', kind: 'text', engineHint: 'hyperframes', content: { text: 'Scene A' }, typography: { family: 'Inter', sizePx: 80 } }]
+      },
+      {
+        id: 'scene-b', name: 'Outro', intent: 'Close', durationFrames: 90, camera: { movement: 'pull-out' },
+        layers: [{ id: 't2', kind: 'text', engineHint: 'hyperframes', content: { text: 'Scene B' }, typography: { family: 'Inter', sizePx: 80 } }]
+      }
+    ];
+    const result = await compileHyperFramesProject(input, { outputDir: dir, sourceRoot: process.cwd() });
+    assert.equal(result.manifest.scenes.length, 2);
+    const rootHtml = await readFile(path.join(dir, 'index.html'), 'utf8');
+    assert.match(rootHtml, /id="slot-scene-a" data-composition-id="scene-scene-a" data-composition-src="\.\/scenes\/scene-a\.html" data-start="0" data-duration="3" data-track-index="0"/);
+    assert.match(rootHtml, /id="slot-scene-b" data-composition-id="scene-scene-b" data-composition-src="\.\/scenes\/scene-b\.html" data-start="3" data-duration="3" data-track-index="0"/);
+    assert.doesNotMatch(rootHtml, /class="ms-layer"/);
+    assert.doesNotMatch(rootHtml, /class="ms-scene-cam"/);
+    assert.match(rootHtml, /window\.__timelines\[compositionId\]=tl/);
+    const sceneA = await readFile(path.join(dir, 'scenes', 'scene-a.html'), 'utf8');
+    const sceneB = await readFile(path.join(dir, 'scenes', 'scene-b.html'), 'utf8');
+    assert.match(sceneA, /class="ms-camera" data-camera-move="push-in"/);
+    assert.match(sceneB, /class="ms-camera" data-camera-move="pull-out"/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

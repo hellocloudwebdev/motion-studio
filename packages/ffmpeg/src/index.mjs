@@ -338,7 +338,7 @@ export function normalizeAssemblyAudioInputs(audioInputs) {
 // Ducking mirrors finalizeMedia: each duck-against target is split so one copy
 // feeds the sidechain of every input that ducks against it and one copy
 // reaches the final mix.
-function buildAssemblyAudioMixGraph(audioInputs, totalSeconds) {
+export function buildAssemblyAudioMixGraph(audioInputs, totalSeconds) {
   const filters = [];
   audioInputs.forEach((cue, index) => {
     const duration = cue.durationSeconds === undefined ? null : cue.durationSeconds;
@@ -371,6 +371,31 @@ function buildAssemblyAudioMixGraph(audioInputs, totalSeconds) {
   const mixInputs = audioInputs.map((_, index) => targetByDucked.has(index) ? '[duck' + index + ']' : duckersByTarget.has(index) ? '[targetmix' + index + ']' : '[a' + index + ']');
   filters.push(mixInputs.join('') + 'amix=inputs=' + audioInputs.length + ':duration=longest:normalize=0,apad=whole_dur=' + totalSeconds.toFixed(6) + '[aout]');
   return filters.join(';');
+}
+
+// Mux normalized audio cues into an existing video MP4 without re-encoding video.
+export async function muxAudioIntoVideo({ videoPath, outputPath, audioInputs, durationSeconds, audioBitrate = '192k', sampleRate = 48000, channels = 2, signal } = {}) {
+  const srcVideo = assertSafePath(videoPath, 'videoPath');
+  const outVideo = assertSafePath(outputPath, 'outputPath');
+  const normalized = normalizeAssemblyAudioInputs(audioInputs);
+  if (!normalized.length) throw new Error('muxAudioIntoVideo requires at least one audio input.');
+  const totalSeconds = Number(durationSeconds);
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) throw new Error('muxAudioIntoVideo requires a positive durationSeconds.');
+  const filterGraph = buildAssemblyAudioMixGraph(normalized, totalSeconds);
+  const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', srcVideo];
+  for (const cue of normalized) args.push('-i', cue.path);
+  args.push(
+    '-filter_complex', filterGraph,
+    '-map', '0:v:0', '-map', '[aout]',
+    '-c:v', 'copy',
+    '-c:a', 'aac', '-b:a', audioBitrate, '-ar', String(sampleRate), '-ac', String(channels),
+    '-t', totalSeconds.toFixed(6),
+    '-movflags', '+faststart',
+    outVideo
+  );
+  await mkdir(path.dirname(outVideo), { recursive: true });
+  await runMediaCommand('ffmpeg', args, { signal });
+  return probeMedia(outVideo, { signal });
 }
 
 // Scene assembly (v2 master refresh path): concat per-scene MP4 segments in

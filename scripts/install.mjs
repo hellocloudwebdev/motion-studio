@@ -229,13 +229,11 @@ async function main() {
   if (!minimal && yes && flags.has('--install-blender')) installSystem('blender');
 
   if (!dryRun) {
-    runNpm(['install', '--no-audit', '--no-fund'], 'Installing pinned Motion Studio and HyperFrames packages', appRoot);
-    const hyperframesPkgDir = path.join(appRoot, 'node_modules', 'hyperframes');
-    const hyperframesPkg = JSON.parse(await readFile(path.join(hyperframesPkgDir, 'package.json'), 'utf8'));
-    const hyperframesBin = typeof hyperframesPkg.bin === 'string' ? hyperframesPkg.bin : hyperframesPkg.bin?.hyperframes;
-    if (!hyperframesBin) throw new Error('Installed HyperFrames package does not declare a CLI bin.');
-    const hyperframesEntry = path.resolve(hyperframesPkgDir, hyperframesBin);
-    run(process.execPath, [hyperframesEntry, 'browser', 'ensure'], 'Preparing HyperFrames headless browser', true, appRoot);
+    runNpm(['install', '--no-audit', '--no-fund'], 'Installing Motion Studio packages', appRoot);
+    const { resolveChromiumExecutable } = await import('../packages/render-manager/src/motion-render.mjs');
+    const browser = await resolveChromiumExecutable();
+    if (!browser) report.warnings.push('No Chrome/Chromium/Edge binary detected for motion-render. Install Chrome/Edge or set MOTION_STUDIO_BROWSER_PATH.');
+    else report.motionRenderBrowser = browser;
   }
 
   report.detected = detectCraftApplications();

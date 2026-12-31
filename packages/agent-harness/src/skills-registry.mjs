@@ -39,10 +39,30 @@ export const BUILTIN_SKILL_METADATA = Object.freeze({
     triggers: ['hyperframes', 'gsap', '2d', 'motion graphics', 'chart', 'bar chart', 'donut', 'lower third', 'title card', 'stagger', 'keyframe', 'transition'],
     requiredCapabilities: ['2d-motion'], defaultEnabled: true, deprecated: false
   },
-  'opencode-desktop': {
-    version: '0.1.0', adapterId: null,
-    triggers: ['opencode desktop', 'rune'],
-    requiredCapabilities: [], defaultEnabled: false, deprecated: true
+  'mcp-tools-reference': {
+    version: '1.0.0', adapterId: null,
+    triggers: ['mcp', 'tools', 'render.check_health', 'parameters', 'watchdog', 'craft settings'],
+    requiredCapabilities: [], defaultEnabled: true, deprecated: false
+  },
+  'motion-craft': {
+    version: '1.0.0', adapterId: null,
+    triggers: ['craft', 'bans', 'slop', 'palette', 'wada', 'color', 'physics', 'easing', 'weight', 'composition', 'sound design', 'taste'],
+    requiredCapabilities: [], defaultEnabled: true, deprecated: false
+  },
+  'motion-render': {
+    version: '1.1.0', adapterId: 'motion.hyperframes',
+    triggers: ['motion-render', 'cdp', 'chromium', 'mp4', 'render', 'alpha png', 'seek bridge', 'headless browser', 'onion', 'slice', 'motion blur', 'claims', 'scopes'],
+    requiredCapabilities: ['2d-motion'], defaultEnabled: true, deprecated: false
+  },
+  'reels-skill': {
+    version: '1.0.0', adapterId: null,
+    triggers: ['reel', 'reels', 'shorts', 'tiktok', 'vertical', '9:16', 'remotion', 'dynamic captions', 'safe zone'],
+    requiredCapabilities: [], defaultEnabled: true, deprecated: false
+  },
+  sculta: {
+    version: '1.0.0', adapterId: null,
+    triggers: ['sculta', 'cad', 'step', '3mf', 'stl', 'flange', 'bracket', 'enclosure', 'parametric', 'hard-surface', 'product prop', '3d prop'],
+    requiredCapabilities: [], defaultEnabled: true, deprecated: false
   },
   'providers-and-models': {
     version: '1.0.0', adapterId: null,

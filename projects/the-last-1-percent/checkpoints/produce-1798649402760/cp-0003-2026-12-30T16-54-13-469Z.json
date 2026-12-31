@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "runId": "produce-1798649402760",
+  "stage": "editorial-interchange",
+  "createdAt": "2026-12-30T16:54:13.470Z",
+  "state": {
+    "stage": "editorial-interchange",
+    "stages": [
+      "validate-route-qa",
+      "render",
+      "editorial-interchange"
+    ],
+    "hasInterchange": false
+  }
+}

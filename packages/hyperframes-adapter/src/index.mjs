@@ -299,6 +299,30 @@ function layerMarkup(layer, scene, index, localStartFrame, globalStartFrame, fra
 
 function documentHtml({ compositionId, title, width, height, duration, elements, background = '#101010', assetPrefix = './assets', camera = null }) {
   const cameraMove = cameraPresetFor(camera);
+  let camScript = '';
+  if (cameraMove) {
+    const camFromTo = cameraMove === 'push-in' || cameraMove === 'zoom'
+      ? '{scale:1},{scale:1.08,duration:duration,ease:"none",immediateRender:false}'
+      : cameraMove === 'pull-out'
+        ? '{scale:1.08},{scale:1,duration:duration,ease:"none",immediateRender:false}'
+        : cameraMove === 'pan-left'
+          ? '{x:24,scale:1.04},{x:-24,scale:1.04,duration:duration,ease:"none",immediateRender:false}'
+          : '{x:-24,scale:1.04},{x:24,scale:1.04,duration:duration,ease:"none",immediateRender:false}';
+    camScript =
+      ' const cam=document.querySelector(".ms-camera");\n' +
+      ' if(cam){tl.set(cam,{scale:1,x:0,y:0},0);tl.fromTo(cam,' + camFromTo + ',0);}\n';
+  }
+  const multiCamScript = elements.some(m => String(m).includes('class="ms-scene-cam"'))
+    ? ' document.querySelectorAll(".ms-scene-cam").forEach(function(sc){\n' +
+      '   const mode=sc.dataset.cameraMove||"";\n' +
+      '   const st=Number(sc.dataset.start||0);\n' +
+      '   const dur=Math.max(0.001,Number(sc.dataset.duration||duration));\n' +
+      '   if(mode==="push-in"||mode==="zoom")tl.fromTo(sc,{scale:1},{scale:1.08,duration:dur,ease:"none",immediateRender:false},st);\n' +
+      '   else if(mode==="pull-out")tl.fromTo(sc,{scale:1.08},{scale:1,duration:dur,ease:"none",immediateRender:false},st);\n' +
+      '   else if(mode==="pan-left")tl.fromTo(sc,{x:24,scale:1.04},{x:-24,scale:1.04,duration:dur,ease:"none",immediateRender:false},st);\n' +
+      '   else if(mode==="pan-right")tl.fromTo(sc,{x:-24,scale:1.04},{x:24,scale:1.04,duration:dur,ease:"none",immediateRender:false},st);\n' +
+      ' });\n'
+    : '';
   const script = '<script src="' + esc(assetPrefix) + '/gsap.min.js"></script>\n<script>\n(function(){\n' +
     ' const compositionId=' + JSON.stringify(compositionId) + ';\n' +
     ' const duration=' + Number(duration) + ';\n' +
@@ -378,14 +402,8 @@ function documentHtml({ compositionId, title, width, height, duration, elements,
     '     else tl.to(el,{opacity:0,duration:exitDur,ease:"power2.in"},exitStart);\n' +
     '   }\n' +
     ' });\n' +
-    ' const cam=document.querySelector(".ms-camera");\n' +
-    ' if(cam){\n' +
-    '   const mode=cam.dataset.cameraMove||"";\n' +
-    '   if(mode==="push-in"||mode==="zoom")tl.fromTo(cam,{scale:1},{scale:1.08,duration:duration,ease:"none"},0);\n' +
-    '   else if(mode==="pull-out")tl.fromTo(cam,{scale:1.08},{scale:1,duration:duration,ease:"none"},0);\n' +
-    '   else if(mode==="pan-left")tl.fromTo(cam,{x:24,scale:1.04},{x:-24,scale:1.04,duration:duration,ease:"none"},0);\n' +
-    '   else if(mode==="pan-right")tl.fromTo(cam,{x:-24,scale:1.04},{x:24,scale:1.04,duration:duration,ease:"none"},0);\n' +
-    ' }\n' +
+    camScript +
+    multiCamScript +
     ' const endMarker={value:0};\n' +
     ' tl.to(endMarker,{value:1,duration:duration,ease:"none"},0);\n' +
     ' window.__timelines=window.__timelines||{};\n' +
@@ -557,15 +575,26 @@ export async function compileHyperFramesProject(project, options = {}) {
 
   for (const scene of selectedScenes) {
     const sceneMarkup = [];
+    const sceneGlobalMarkup = [];
     for (let index = 0; index < (scene.layers || []).length; index += 1) {
       const markup = await compileLayer(scene.layers[index], scene, index, cumulativeFrame);
       if (!markup) continue;
       sceneMarkup.push(markup.local);
-      rootMarkup.push(markup.global);
+      sceneGlobalMarkup.push(markup.global);
     }
     const sceneDuration = seconds(scene.durationFrames, frameRate);
+    const sceneStartSec = seconds(cumulativeFrame, frameRate);
     const sceneId = safeId(scene.id);
     const compositionId = 'scene-' + sceneId;
+    if (selectedScenes.length > 1) {
+      rootMarkup.push(
+        '<div id="slot-' + esc(sceneId) + '" data-composition-id="' + esc(compositionId) +
+        '" data-composition-src="./scenes/' + esc(sceneId) + '.html" data-start="' + sceneStartSec +
+        '" data-duration="' + sceneDuration + '" data-track-index="0" style="position:absolute;inset:0;width:100%;height:100%"></div>'
+      );
+    } else {
+      rootMarkup.push(...sceneGlobalMarkup);
+    }
     const sceneDoc = documentHtml({
       compositionId, title: scene.name, width: project.project.canvas.width, height: project.project.canvas.height,
       duration: sceneDuration, elements: sceneMarkup.map(markup => markup.replaceAll('./assets/', '../assets/')), background: project.brand?.colors?.background || '#101010', assetPrefix: '../assets', camera: scene.camera || null

@@ -3,11 +3,19 @@
 // dark + light calibrated themes, full-height project-grouped thread sidebar,
 // centered floating composer, and collapsible right Preview / Files / QA drawer.
 
-import { buildAgentProfilesPane, buildIntegrationsPane, buildSkillsRegistryPane } from './settings-extensions.js';
+import { buildAgentProfilesPane, buildIntegrationsPane, buildMcpTokensAndExposureSection, buildSkillsRegistryPane } from './settings-extensions.js';
+import { buildCraftSettingsPane } from './craft-settings-ext.js';
 import { buildVisualEditor } from './editor.js';
 import { buildAiWorkspaceBar } from './ai-workspace-ext.js';
 import { mountRenderQueueButton } from './render-queue-ext.js';
 import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
+import {
+  attachFrameAnnotator,
+  buildComposerTelemetry,
+  buildInlineMediaGallery,
+  buildScopesPanel,
+  estimateContextPercent
+} from './rich-studio-ext.js';
 
 (() => {
   const TOKEN_KEY = 'ms_runtime_token';
@@ -16,7 +24,11 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
   if (desktop) document.body.classList.add('desktop', desktop.platform === 'darwin' ? 'desktop-mac' : 'desktop-win');
 
   const savedTheme = localStorage.getItem(THEME_KEY) || 'dark';
-  document.body.dataset.theme = savedTheme === 'light' ? 'light' : 'dark';
+  const initialTheme = savedTheme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = initialTheme;
+  document.body.dataset.theme = initialTheme;
+  const themeMetaInit = document.querySelector('meta[name="theme-color"]');
+  if (themeMetaInit) themeMetaInit.setAttribute('content', initialTheme === 'light' ? '#fafafb' : '#0e0e10');
 
   if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
     const outside = (e, d) => { const r = d.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
@@ -58,9 +70,26 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
     const n = Number(value);
     return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
   };
+  function readInitialBrowserToken() {
+    if (desktop) return '';
+    // One-time URL fragment bootstrap (#token=...) stripped immediately before any fetch.
+    const rawHash = location.hash || '';
+    const m = /^#token=([A-Za-z0-9._\-]{16,512})$/.exec(rawHash);
+    if (m) {
+      history.replaceState(null, '', location.pathname + location.search);
+      sessionStorage.setItem(TOKEN_KEY, m[1]);
+      return m[1];
+    }
+    return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || '';
+  }
+  function clearStoredBrowserToken() {
+    sessionStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(TOKEN_KEY);
+  }
   const initialRaw = document.body.dataset.initialView || 'studio';
   const state = {
-    token: desktop ? '' : (sessionStorage.getItem(TOKEN_KEY) || ''),
+    token: readInitialBrowserToken(),
+    approvalPublicKey: null,
     view: initialRaw === 'models' || initialRaw === 'providers' ? 'settings' : initialRaw,
     lastNonSettingsView: 'studio',
     settingsTab: initialRaw === 'models' ? 'models' : (initialRaw === 'providers' ? 'llm' : 'general'),
@@ -133,6 +162,10 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
     streamDoneReceived: false,
     optimisticUser: null,
     lastDurationByMsg: new Map(),
+    showScopes: false,
+    annotating: false,
+    lastTokPerSec: null,
+    streamLiveTokPerSec: null,
     lastError: null,
     lastNotice: null,
     projectSeq: 0,
@@ -297,24 +330,79 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
   }
   function renderMd(text) {
     const frag = document.createDocumentFragment();
-    let fence = false, fBuf = [], list = null;
-    const flush = () => { if (list) { frag.appendChild(list); list = null; } };
-    for (const line of String(text || '').split(/\r?\n/)) {
-      if (line.trim().startsWith('```')) {
-        flush();
-        if (fence) { frag.appendChild(el('pre', {}, el('code', { text: fBuf.join('\n') }))); fBuf = []; fence = false; }
-        else fence = true;
+    const lines = String(text || '').split(/\r?\n/);
+    let fence = false, fLang = '', fBuf = [], list = null, listTag = '';
+    const flushList = () => { if (list) { frag.appendChild(list); list = null; listTag = ''; } };
+    const appendCodeBlock = (lang, code) => {
+      const copyBtn = el('button', {
+        type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:1px 7px;border-radius:4px',
+        text: 'Copy',
+        onclick: e => {
+          copyText(code, 'Code copied.');
+          const b = e.currentTarget; b.textContent = 'Copied';
+          setTimeout(() => { if (b.isConnected) b.textContent = 'Copy'; }, 1200);
+        }
+      });
+      frag.appendChild(el('div', { class: 'ai-code-block' }, [
+        el('div', { class: 'ai-code-head' }, [el('span', { class: 'mono', text: lang || 'code' }), copyBtn]),
+        el('pre', {}, el('code', { text: code }))
+      ]));
+    };
+    const isTableSep = line => /^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$/.test(line);
+    const parseRow = line => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const fenceMatch = /^\s*```([\w+-]*)\s*$/.exec(line);
+      if (fenceMatch) {
+        flushList();
+        if (fence) { appendCodeBlock(fLang, fBuf.join('\n')); fBuf = []; fLang = ''; fence = false; }
+        else { fence = true; fLang = fenceMatch[1] || ''; }
         continue;
       }
       if (fence) { fBuf.push(line); continue; }
-      const b = /^\s*[-*]\s+(.+)$/.exec(line);
-      if (b) { if (!list) list = el('ul'); const li = el('li'); appendInlineMd(li, b[1]); list.appendChild(li); continue; }
-      flush();
+      if (/^\s*---+\s*$/.test(line)) { flushList(); frag.appendChild(el('hr')); continue; }
+      const hMatch = /^(#{1,4})\s+(.+)$/.exec(line);
+      if (hMatch) {
+        flushList();
+        const hd = el('h' + hMatch[1].length);
+        appendInlineMd(hd, hMatch[2]);
+        frag.appendChild(hd);
+        continue;
+      }
+      if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        flushList();
+        const headers = parseRow(line);
+        const thead = el('thead', {}, el('tr', {}, headers.map(c => { const th = el('th'); appendInlineMd(th, c); return th; })));
+        const tbody = el('tbody');
+        i += 2;
+        while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+          const cells = parseRow(lines[i]);
+          tbody.appendChild(el('tr', {}, headers.map((_, ci) => { const td = el('td'); appendInlineMd(td, cells[ci] || ''); return td; })));
+          i += 1;
+        }
+        i -= 1;
+        frag.appendChild(el('div', { class: 'ai-table-wrap' }, el('table', { class: 'ai-table' }, [thead, tbody])));
+        continue;
+      }
+      const bq = /^\s*>\s?(.*)$/.exec(line);
+      if (bq) { flushList(); const q = el('blockquote'); appendInlineMd(q, bq[1]); frag.appendChild(q); continue; }
+      const olMatch = /^\s*\d+[.)]\s+(.+)$/.exec(line);
+      if (olMatch) {
+        if (!list || listTag !== 'ol') { flushList(); list = el('ol'); listTag = 'ol'; }
+        const li = el('li'); appendInlineMd(li, olMatch[1]); list.appendChild(li); continue;
+      }
+      const ulMatch = /^\s*[-*]\s+(.+)$/.exec(line);
+      if (ulMatch) {
+        if (!list || listTag !== 'ul') { flushList(); list = el('ul'); listTag = 'ul'; }
+        const li = el('li'); appendInlineMd(li, ulMatch[1]); list.appendChild(li); continue;
+      }
+      flushList();
       if (!line.trim()) continue;
       const p = el('p'); appendInlineMd(p, line); frag.appendChild(p);
     }
-    if (fence && fBuf.length) frag.appendChild(el('pre', {}, el('code', { text: fBuf.join('\n') })));
-    flush();
+    if (fence && fBuf.length) appendCodeBlock(fLang, fBuf.join('\n'));
+    flushList();
     return frag;
   }
 
@@ -1352,7 +1440,7 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
       }).catch(() => {});
     } catch (err) {
       state.bootstrapError = err?.message || 'Unable to connect to the local Motion Studio runtime.';
-      if (!desktop) { sessionStorage.removeItem(TOKEN_KEY); state.token = ''; authStatusBtn.hidden = false; openDialog(unlockDialog); }
+      if (!desktop) { clearStoredBrowserToken(); state.token = ''; authStatusBtn.hidden = false; openDialog(unlockDialog); }
       toast(state.bootstrapError, 'err'); syncChrome(); render();
     }
   }
@@ -1641,6 +1729,9 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
     state.streamShown = '';
     state.streamReasoning = '';
     state.streamTools = [];
+    state.streamStatusNote = '';
+    state.streamContext = null;
+    state.streamLiveTokPerSec = null;
     state.thinkUserOpen = null;
     state.optimisticUser = optimisticText;
     state.lastError = null;
@@ -1670,12 +1761,29 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
         if (!line) return;
         let evt; try { evt = JSON.parse(line); } catch { return; }
         if (evt.type === 'turn_ack') { if (evt.sessionId) state.streamSessionId = evt.sessionId; }
-        else if (evt.type === 'assistant_delta') { state.streamText += evt.delta || ''; }
+        else if (evt.type === 'active_context') { state.streamContext = evt; updateLive(); }
+        else if (evt.type === 'retry_scheduled') { state.streamStatusNote = `Retrying (${evt.attempt}/${evt.maxRetries})…`; updateLive(); }
+        else if (evt.type === 'context_compacted') { state.streamStatusNote = evt.droppedCount ? `Compacted ${evt.droppedCount} older msgs…` : 'Compacted older tool output…'; updateLive(); }
+        else if (evt.type === 'steer_applied') { state.streamStatusNote = 'Applied mid-turn steer'; updateLive(); }
+        else if (evt.type === 'assistant_delta') {
+          state.streamStatusNote = '';
+          state.streamText += evt.delta || '';
+          const elapsedS = Math.max(0.2, (Date.now() - state.streamStartedAt) / 1000);
+          state.streamLiveTokPerSec = (state.streamText.length / 4) / elapsedS;
+          const tokEl = document.getElementById('ct-tok');
+          if (tokEl) tokEl.textContent = `⏱ ${state.streamLiveTokPerSec.toFixed(state.streamLiveTokPerSec >= 100 ? 0 : 1)} tok/s`;
+        }
         else if (evt.type === 'reasoning_delta') { state.streamReasoning += evt.delta || ''; updateLive(); }
-        else if (evt.type === 'tool_running') { state.streamTools.push({ id: evt.toolCallId, name: evt.name, status: 'running' }); updateLive(); }
-        else if (evt.type === 'tool_result') { const t = state.streamTools.find(x => x.id === evt.toolCallId); if (t) { t.status = evt.denied ? 'denied' : (evt.ok ? 'ok' : 'error'); t.durationMs = evt.durationMs; } updateLive(); }
+        else if (evt.type === 'tool_running') { state.streamStatusNote = ''; state.streamTools.push({ id: evt.toolCallId, name: evt.name, status: 'running' }); updateLive(); }
+        else if (evt.type === 'tool_result') { const t = state.streamTools.find(x => x.id === evt.toolCallId); if (t) { t.status = evt.loopBlocked ? 'loop-blocked' : (evt.denied ? 'denied' : (evt.ok ? 'ok' : 'error')); t.durationMs = evt.durationMs; } updateLive(); }
+        else if (evt.type === 'queued_input_ready') { state.lastNotice = `${evt.count} queued follow-up message(s) waiting in inbox.`; }
         else if (evt.type === 'error') { state.lastError = evt.error || 'Agent turn failed.'; }
-        else if (evt.type === 'snapshot') { snapshot = evt; }
+        else if (evt.type === 'snapshot') {
+          snapshot = evt;
+          const elapsedS = Math.max(0.2, (Date.now() - state.streamStartedAt) / 1000);
+          const estTokens = state.streamText.length > 0 ? state.streamText.length / 4 : 0;
+          if (estTokens > 0) state.lastTokPerSec = estTokens / elapsedS;
+        }
       };
       while (true) {
         const { done, value } = await reader.read(); if (done) break;
@@ -1766,7 +1874,8 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
     const reasoning = reasonOverride !== undefined ? reasonOverride : (state.streamReasoning || parsed.think);
     const elapsed = ((Date.now() - state.streamStartedAt) / 1000).toFixed(1) + 's';
     const runningTool = state.streamTools.find(t => t.status === 'running');
-    const statusLabel = state.streamCancelling ? 'Stopping…' : runningTool ? `Running ${runningTool.name}` : (state.streamShown ? 'Writing' : 'Thinking');
+    const baseLabel = state.streamCancelling ? 'Stopping…' : runningTool ? `Running ${runningTool.name}` : (state.streamShown ? 'Writing' : 'Thinking');
+    const statusLabel = state.streamStatusNote ? `${baseLabel} · ${state.streamStatusNote}` : baseLabel;
     const kids = [
       el('div', { class: 'live-status' }, [
         el('span', { class: 'think-pulse', 'aria-hidden': 'true' }),
@@ -1774,6 +1883,13 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
         el('span', { class: 'live-elapsed', id: 'live-elapsed', text: elapsed })
       ])
     ];
+    const ctx = state.streamContext;
+    if (ctx && (ctx.profileName || (ctx.skills && ctx.skills.length))) {
+      const ctxParts = [];
+      if (ctx.profileName) ctxParts.push(ctx.profileName);
+      if (ctx.skills?.length) ctxParts.push(`skills: ${ctx.skills.join(', ')}`);
+      kids.push(el('div', { class: 'msg-note mono', text: ctxParts.join(' · ') }));
+    }
     if (reasoning) {
       const thinkOpen = state.thinkUserOpen !== null ? state.thinkUserOpen : !state.streamShown;
       const thinkSummary = el('summary', { onclick: () => { state.thinkUserOpen = !thinkOpen; } }, [el('span', { text: state.streamShown ? 'Thought process' : 'Thinking…' })]);
@@ -1954,9 +2070,38 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
               state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { permissionMode: curPerm === 'allow-workspace' ? 'ask' : 'allow-workspace' })).session;
               syncChrome(); render();
             })
+          }),
+          ...[
+            ['motionStudio', 'Motion Studio', 'Toggle Motion Studio core renders in this chat'],
+            ['effectcraft', 'EffectCraft', 'Toggle EffectCraft VFX/compositing in this chat'],
+            ['filmcraft', 'FilmCraft', 'Toggle FilmCraft editorial/export in this chat'],
+            ['blender', 'Blender', 'Toggle Blender 3D / Grease Pencil character rigs in this chat'],
+            ['sculta', 'Sculta', 'Toggle optional Sculta CAD / hard-surface 3D props in this chat']
+          ].map(([engKey, engLabel, engTitle]) => {
+            const engOn = engKey === 'sculta' ? state.activeSession?.enabledEngines?.sculta === true : state.activeSession?.enabledEngines?.[engKey] !== false;
+            return el('button', {
+              type: 'button',
+              class: 'c-pill',
+              'aria-pressed': String(engOn),
+              'data-focus-key': 'composer-engine-' + engKey,
+              text: `${engLabel}: ${engOn ? 'ON' : 'OFF'}`,
+              title: engTitle,
+              onclick: e => withBusy(e.currentTarget, async () => {
+                const ss = await ensureSession();
+                const cur = ss.enabledEngines || { motionStudio: true, effectcraft: true, filmcraft: true, blender: true, sculta: false };
+                const next = { ...cur, [engKey]: !engOn };
+                state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { enabledEngines: next })).session;
+                syncChrome(); render();
+              })
+            });
           })
         ]),
         el('div', { class: 'composer-right' }, [
+          buildComposerTelemetry({
+            streaming: state.streaming,
+            tokPerSec: state.streaming ? state.streamLiveTokPerSec : state.lastTokPerSec,
+            ctxPct: estimateContextPercent(state.activeSession)
+          }),
           state.streaming
             ? el('button', {
               type: 'button', class: 'send-btn stop',
@@ -1994,6 +2139,15 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
         state.activeProject = proj;
         state.workbenchText = JSON.stringify(proj, null, 2);
         state.workbenchDirty = false;
+      },
+      onProviderChanged: async entryId => {
+        try {
+          const qs = entryId ? `?entryId=${encodeURIComponent(entryId)}` : '';
+          const r = await api('GET', '/api/chat/models' + qs);
+          state.llmModels = r.models || [];
+          syncModelDropdown();
+          render();
+        } catch {}
       }
     }));
 
@@ -2060,6 +2214,35 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
             ]));
           }
           if (splitRes.visible) { const p = el('div', { class: 'ai-prose' }); p.appendChild(renderMd(splitRes.visible)); kids.push(p); }
+          // Inline clickable media chips when reply mentions real active project artifacts.
+          const combinedRefText = (splitRes.visible || '') + ' ' + (m.toolCalls || []).map(tc => toolMap.get(tc.id)?.content || '').join(' ');
+          const matchedArts = (state.activeArtifacts || []).filter(a => {
+            if (!['video', 'image', 'audio'].includes(a.kind) || !a.relPath) return false;
+            const baseName = String(a.relPath).split('/').pop();
+            return baseName && baseName.length >= 5 && combinedRefText.includes(baseName);
+          }).slice(0, 6);
+          if (matchedArts.length) {
+            const gallery = buildInlineMediaGallery(matchedArts, {
+              onOpenPreview: a => { state.selectedMediaRel = a.relPath; state.drawerTab = 'preview'; syncChrome(); render(); }
+            });
+            if (gallery) kids.push(gallery);
+          }
+          if (splitRes.visible && !state.streaming) {
+            const toolCount = (m.toolCalls || []).length;
+            kids.push(el('div', { class: 'ai-msg-actions' }, [
+              el('button', {
+                type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:2px 7px;border-radius:4px',
+                text: 'Copy',
+                onclick: e => {
+                  copyText(splitRes.visible, 'Reply copied.');
+                  const b = e.currentTarget; b.textContent = 'Copied';
+                  setTimeout(() => { if (b.isConnected) b.textContent = 'Copy'; }, 1200);
+                }
+              }),
+              toolCount ? el('span', { text: `${toolCount} tool call${toolCount === 1 ? '' : 's'}` }) : null,
+              durMeta ? el('span', { text: `${durMeta.elapsedSec}s` }) : null
+            ]));
+          }
           if (m.localInterrupted) {
             kids.push(el('div', { class: 'msg-note', text: m.localInterrupted === 'cancelled' ? 'Stopped before completion. This partial reply is shown in this view only.' : 'Interrupted by an error. This partial reply is shown in this view only.' }));
           }
@@ -2339,7 +2522,9 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
           el('button', { type: 'button', id: 'tr-play-btn', class: 'tr-play', 'aria-label': state.playing ? 'Pause preview' : 'Play preview', title: state.playing ? 'Pause' : 'Play', onclick: togglePlayback }, svg(state.playing ? I.pause : I.play, 12)),
           el('span', { class: 'tr-tc' }, [el('span', { id: 'tr-tc-now', text: fmtTc(state.playFrame, meta.fpsNum, meta.fpsDen) }), ` / ${fmtTc(meta.totalFrames, meta.fpsNum, meta.fpsDen)}`]),
           scrub,
-          el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.safeGuides), 'data-focus-key': 'preview-guides', text: 'Guides', title: 'Toggle safe-area guides', onclick: () => { state.safeGuides = !state.safeGuides; render(); } })
+          el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.safeGuides), 'data-focus-key': 'preview-guides', text: 'Guides', title: 'Toggle safe-area guides', onclick: () => { state.safeGuides = !state.safeGuides; render(); } }),
+          el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.annotating), 'data-focus-key': 'preview-point', text: 'Point', title: 'Point-at-Frame box annotation (N)', onclick: () => { stopPlayback(); state.annotating = !state.annotating; render(); } }),
+          el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.showScopes), 'data-focus-key': 'preview-scopes', text: 'Scopes', title: 'Toggle Waveform, RGB Parade & Vectorscope', onclick: () => { state.showScopes = !state.showScopes; render(); } })
         ]),
         el('div', { class: 'tl-lane', 'aria-label': 'Scenes' }, [
           el('div', { class: 'tl-needle', id: 'tl-needle', 'aria-hidden': 'true', style: `left:${(startPct * 100).toFixed(3)}%` }),
@@ -2368,6 +2553,45 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
           })()
         ])
       );
+      const annotHost = el('div', { id: 'annot-popover-host' });
+      body.appendChild(annotHost);
+      if (state.annotating) {
+        requestAnimationFrame(() => {
+          if (!box.isConnected) return;
+          attachFrameAnnotator({
+            stageBox: box,
+            popoverHost: annotHost,
+            scene: meta.scenes[state.selectedSceneIdx] || null,
+            canvasW: cw,
+            canvasH: ch,
+            frame: state.playFrame,
+            fps: meta.fps,
+            mediaRel: state.selectedMediaRel,
+            onClose: () => { state.annotating = false; render(); },
+            onSendAnnotation: async ({ prompt, snapshotDataUrl, frame: fNum, timeSeconds }) => {
+              try {
+                const ss = await ensureSession();
+                if (snapshotDataUrl) {
+                  const nextAtt = [...(ss.attachments || []).slice(-7), { name: `frame-${fNum}@${timeSeconds}s.png`, kind: 'image', excerpt: prompt.slice(0, 300) }];
+                  await api('PATCH', `/api/chat/sessions/${encodeURIComponent(ss.id)}/context`, { attachments: nextAtt }).catch(() => {});
+                }
+                state.annotating = false;
+                await sendMessage(prompt);
+              } catch (err) { toast(err.message, 'err'); }
+            }
+          });
+        });
+      }
+      if (state.showScopes) {
+        const scopesObj = buildScopesPanel({
+          api,
+          projectId: state.activeProjectId,
+          mediaRel: state.selectedMediaRel,
+          playTimeSec: state.playFrame / Math.max(0.001, meta.fps),
+          stageBox: box
+        });
+        body.appendChild(scopesObj.panel);
+      }
       const sc = meta.scenes[state.selectedSceneIdx];
       if (sc) {
         body.appendChild(el('div', { class: 'list-card scene-card', id: 'scene-info-card' }, [
@@ -2613,7 +2837,10 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
   }
   function setTheme(next) {
     const t = next === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = t;
     document.body.dataset.theme = t;
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) themeMeta.setAttribute('content', t === 'light' ? '#fafafb' : '#0e0e10');
     localStorage.setItem(THEME_KEY, t);
   }
   function segControl(options, current, onPick, ariaLabel) {
@@ -2653,6 +2880,7 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
       el('div', {}, [
         el('div', { class: 'settings-lbl', text: 'System' }),
         navItem('integrations', 'integrations', [el('span', { text: 'Integrations' })]),
+        navItem('craft-software', 'craft-software', [el('span', { text: 'Craft Software' })]),
         navItem('skills-registry', 'skills-registry', [el('span', { text: 'Skills Manager' })]),
         navItem('agent-profiles', 'agent-profiles', [el('span', { text: 'Agent Profiles' })]),
         navItem('models', 'models', [el('span', { text: 'Audio & Music Models' }), el('span', { class: 'dim mono', text: String((state.models?.models || []).length) })]),
@@ -2665,6 +2893,7 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
     if (state.settingsTab === 'general') body.appendChild(buildGeneralPane());
     else if (state.settingsTab === 'shortcuts') body.appendChild(buildShortcutsPane());
     else if (state.settingsTab === 'integrations') body.appendChild(buildIntegrationsPane({ api, toast, getActiveProjectId: () => state.activeProjectId }));
+    else if (state.settingsTab === 'craft-software') body.appendChild(buildCraftSettingsPane({ api, toast }));
     else if (state.settingsTab === 'skills-registry') body.appendChild(buildSkillsRegistryPane({ api, toast, getActiveProjectId: () => state.activeProjectId }));
     else if (state.settingsTab === 'agent-profiles') body.appendChild(buildAgentProfilesPane({ api, toast }));
     else if (state.settingsTab === 'models') body.appendChild(buildModelsPane());
@@ -2833,28 +3062,27 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
           el('button', { type: 'button', class: 'btn small', text: 'Copy URL', onclick: () => copyText(endpoint, 'MCP URL copied.') })
         ]),
         el('div', { class: 'endpoint-bar' }, [
-          el('span', { class: 'tag mono', text: 'MCP Token' }),
-          el('code', { class: 'endpoint-url mono dim', text: info?.mcpTokenPersisted ? `Legacy global token in ${info.secretBackend || 'vault'} (reveal disabled by default)` : 'Session-only legacy token (reveal disabled by default)' }),
-          el('button', { type: 'button', class: 'btn small', text: 'Scoped Tokens', onclick: () => {
-            if (mgControl?.open) mgControl.open();
-          } }),
+          el('span', { class: 'tag mono', text: 'Global Token' }),
+          el('code', { class: 'endpoint-url mono dim', text: info?.mcpTokenPersisted ? `Legacy global token in ${info.secretBackend || 'vault'} (reveal/echo disabled; use Scoped Tokens below)` : 'Session-only legacy token (reveal/echo disabled; use Scoped Tokens below)' }),
           el('button', { type: 'button', class: 'btn small btn-danger', text: 'Rotate', onclick: e => withBusy(e.currentTarget, async () => {
             const ok = await confirmAction({
-              title: 'Rotate MCP access token?',
-              message: 'Immediately invalidates the previous MOTION_STUDIO_MCP_TOKEN for external agents. The open desktop app stays connected.',
-              confirmLabel: 'Rotate token'
+              title: 'Rotate legacy global MCP token?',
+              message: 'Immediately invalidates the previous global MOTION_STUDIO_MCP_TOKEN. For security, the legacy global token is never echoed — generate or rotate scoped mst_* tokens below instead.',
+              confirmLabel: 'Rotate legacy token'
             });
             if (!ok) return;
             const res = await api('POST', '/api/mcp/token/rotate', {});
             if (state.settingsInfo) state.settingsInfo.mcpTokenPersisted = Boolean(res.persisted);
             render();
-            toast('MCP access token rotated. Copy the new token for external agents.', 'ok');
+            toast('Legacy global MCP token rotated (never echoed). Use Scoped Tokens below for copyable mst_* tokens.', 'ok');
           }) })
         ]),
-        el('div', { class: 'dim', style: 'font-size:11.5px', text: 'Desktop defaults to http://127.0.0.1:47831/mcp (falling back to an ephemeral port only if busy). The scoped token stays stable across restarts and cannot access /api/* admin or secret routes.' }),
+        el('div', { class: 'dim', style: 'font-size:11.5px', text: 'Desktop defaults to http://127.0.0.1:47831/mcp (falling back to an ephemeral port only if busy). Use scoped mst_* tokens below for external agents.' }),
         segControl(clientLabels, state.mcpClientTab, v => { state.mcpClientTab = v; render(); }, 'External agent client format'),
         activeClient ? el('pre', { class: 'code-pre', text: activeClient }) : el('div', { class: 'empty-state', text: state.settingsInfoError || 'Loading MCP client configs…' })
       ]),
+
+      buildMcpTokensAndExposureSection({ api, toast, confirmAction, copyText, getActiveProjectId: () => state.activeProjectId }),
 
       el('div', { class: 'settings-section' }, [
         el('h2', { class: 'settings-section-title', text: `2. Connected Software & Engines (${servers.length})` }),
@@ -3011,9 +3239,9 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
       el('div', { class: 'settings-head' }, [
         el('div', {}, [el('h1', { text: 'About & Storage' }), el('p', { text: 'Runtime identity, local paths, and safety invariants.' })]),
         !desktop ? el('button', { type: 'button', class: 'btn small btn-danger', text: 'Disconnect token', onclick: runAction(async () => {
-          const ok = await confirmAction({ title: 'Disconnect browser session?', message: 'Clears the runtime token stored in this browser tab. Re-enter it to reconnect.', confirmLabel: 'Disconnect' });
+          const ok = await confirmAction({ title: 'Disconnect browser session?', message: 'Clears the runtime token stored in this browser (session and remembered). Re-enter it to reconnect.', confirmLabel: 'Disconnect' });
           if (!ok) return;
-          sessionStorage.removeItem(TOKEN_KEY); state.token = ''; authStatusBtn.hidden = false; syncChrome(); render(); openDialog(unlockDialog);
+          clearStoredBrowserToken(); state.token = ''; authStatusBtn.hidden = false; syncChrome(); render(); openDialog(unlockDialog);
         }) }) : null
       ]),
       el('div', { class: 'settings-section' }, [
@@ -3041,7 +3269,17 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
           pathRow('Specialist stack', pol.craftOnlyStack === false ? 'Mixed' : 'Craft-only (EffectCraft + FilmCraft)'),
           pathRow('Process execution', pol.fixedArgvZeroShell === false ? 'Unverified' : 'Fixed argv, shell: false'),
           pathRow('Craft mutations', pol.craftMutationsRequireApproval === false ? 'Unrestricted' : 'Digest-bound approval required'),
-          pathRow('Local concurrency', `${pol.maxRenderWorkersDefault ?? 1} render · Blender --threads ${pol.blenderThreads ?? 2}`)
+          pathRow('Local concurrency', `${pol.maxRenderWorkersDefault ?? 1} render · Blender --threads ${pol.blenderThreads ?? 2}`),
+          pathRow('Approval key (Ed25519)', state.approvalPublicKey ? state.approvalPublicKey.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s+/g, '').slice(0, 32) + '…' : 'Loading…')
+        ]),
+        !state.approvalPublicKey ? (() => {
+          api('GET', '/api/approvals/public-key').then(r => {
+            state.approvalPublicKey = r.publicKeyPem || null;
+            if (state.view === 'settings' && state.settingsTab === 'about') render();
+          }).catch(() => {});
+          return null;
+        })() : el('div', { class: 'row-actions' }, [
+          el('button', { type: 'button', class: 'btn small', text: 'Copy Ed25519 public key PEM', onclick: () => copyText(state.approvalPublicKey, 'Ed25519 public key copied.') })
         ])
       ])
     ]);
@@ -3190,6 +3428,22 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
         el('div', { class: 'field full' }, [el('label', { for: idp + '-mcp-url', text: 'MCP URL' }), mcpUrl])
       );
     }
+    let customHeadersIn = null, tempIn = null, maxTokIn = null;
+    if (slot.id === 'llm') {
+      tempIn = el('input', { id: idp + '-temp', type: 'number', min: '0', max: '2', step: '0.1', value: current.temperature ?? 0.2 });
+      maxTokIn = el('input', { id: idp + '-maxtok', type: 'number', min: '64', max: '65536', step: '256', value: current.maxTokens ?? 4096 });
+      customHeadersIn = el('textarea', {
+        id: idp + '-headers', class: 'mono', rows: '2',
+        placeholder: '{"HTTP-Referer":"https://example.com","X-Custom-Key":"..."}',
+        'aria-label': 'Custom HTTP headers JSON'
+      });
+      customHeadersIn.value = current.customHeaders && Object.keys(current.customHeaders).length ? JSON.stringify(current.customHeaders, null, 2) : '';
+      grid.append(
+        el('div', { class: 'field' }, [el('label', { for: idp + '-temp', text: 'Temperature (0–2)' }), tempIn]),
+        el('div', { class: 'field' }, [el('label', { for: idp + '-maxtok', text: 'Max tokens' }), maxTokIn]),
+        el('div', { class: 'field full' }, [el('label', { for: idp + '-headers', text: 'Custom HTTP headers (JSON, optional — secret names masked on reload)' }), customHeadersIn])
+      );
+    }
     if (slot.supportsVoice) {
       voiceIn = el('input', { id: idp + '-voice', type: 'text', class: 'mono', value: current.voiceId || '', placeholder: 'Voice ID (optional)' });
       grid.appendChild(el('div', { class: 'field full' }, [el('label', { for: idp + '-voice', text: 'Voice ID' }), voiceIn]));
@@ -3308,6 +3562,17 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
                 toast(`OK${r.modelCount !== undefined ? ` (${r.modelCount} models)` : ''}.`, 'ok');
               })
             }) : null,
+            !isNew && slot.id === 'llm' ? el('button', {
+              type: 'button', class: 'btn', text: 'Ping API', 'data-focus-key': 'slot-ping',
+              title: 'Send a tiny "Reply OK" prompt to verify custom endpoints without /models',
+              onclick: e => withBusy(e.currentTarget, async () => {
+                const url = current.persisted
+                  ? '/api/providers/' + encodeURIComponent(slot.id) + '/entries/' + encodeURIComponent(current.id) + '/test'
+                  : '/api/providers/' + encodeURIComponent(slot.id) + '/test';
+                const r = await api('POST', url, { ping: true });
+                toast(`Ping OK (${r.latencyMs}ms): "${r.sample || 'reply received'}"`, 'ok');
+              })
+            }) : null,
             !isNew ? el('button', {
               type: 'button', class: 'btn btn-danger', text: 'Clear secrets', 'data-focus-key': 'slot-clear', disabled: !hasVault,
               onclick: e => withBusy(e.currentTarget, async () => {
@@ -3337,6 +3602,19 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
                 if (slot.supportsOptIn) patch.enabled = optIn.checked;
                 if (slot.supportsTransport) { patch.transport = trSel.value; patch.mcpUrl = mcpUrl.value.trim(); patch.mcpTool = mcpTool.value.trim(); }
                 if (slot.supportsVoice) patch.voiceId = voiceIn.value.trim();
+                if (slot.id === 'llm') {
+                  if (tempIn && tempIn.value !== '') patch.temperature = Number(tempIn.value);
+                  if (maxTokIn && maxTokIn.value !== '') patch.maxTokens = Number(maxTokIn.value);
+                  if (customHeadersIn) {
+                    const rawH = customHeadersIn.value.trim();
+                    if (!rawH) patch.customHeaders = {};
+                    else {
+                      let parsedH;
+                      try { parsedH = JSON.parse(rawH); } catch { throw new Error('Custom headers must be valid JSON.'); }
+                      patch.customHeaders = parsedH;
+                    }
+                  }
+                }
                 if (key.value.trim()) patch.apiKey = key.value.trim();
                 if (tok.value.trim()) patch.authToken = tok.value.trim();
                 const res = isNew
@@ -3433,8 +3711,9 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
     const d = state.doctor; const rows = [];
     if (d) {
       for (const c of d.checks || []) rows.push({ name: c.name, ok: Boolean(c.available), ver: c.version || '—' });
-      if (d.npmPackages?.hyperframes) rows.push({ name: 'HyperFrames', ok: Boolean(d.npmPackages.hyperframes.installed), ver: d.npmPackages.hyperframes.version || '—' });
-      if (d.hyperframesBrowser) rows.push({ name: 'HyperFrames Browser', ok: Boolean(d.hyperframesBrowser.prepared), ver: d.hyperframesBrowser.source || 'not prepared' });
+      if (d.npmPackages?.motionRender) rows.push({ name: 'motion-render', ok: Boolean(d.npmPackages.motionRender.installed), ver: d.npmPackages.motionRender.version || '—' });
+      const mrBrowser = d.motionRenderBrowser || d.hyperframesBrowser;
+      if (mrBrowser) rows.push({ name: 'motion-render Browser', ok: Boolean(mrBrowser.prepared), ver: mrBrowser.source || 'not prepared' });
       if (d.craft?.effectcraft) rows.push({ name: 'EffectCraft CLI', ok: Boolean(d.craft.effectcraft.installed), ver: d.craft.effectcraft.version || '—' });
       if (d.craft?.filmcraft) rows.push({ name: 'FilmCraft CLI', ok: Boolean(d.craft.filmcraft.installed), ver: d.craft.filmcraft.version || '—' });
     }
@@ -3491,7 +3770,7 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
       { label: 'New thread', hint: 'Ctrl+N', run: () => createNewThread() },
       { label: 'New project', hint: 'Project', run: () => openDialog(npDialog) },
       { label: 'Toggle Preview drawer', hint: 'Ctrl+P', run: () => { state.view = 'studio'; setDrawerTab(state.drawerTab ? null : 'preview'); } },
-      { label: 'Toggle light / dark theme', hint: 'Theme', run: () => { const next = document.body.dataset.theme === 'dark' ? 'light' : 'dark'; document.body.dataset.theme = next; localStorage.setItem(THEME_KEY, next); } },
+      { label: 'Toggle light / dark theme', hint: 'Theme', run: () => { setTheme(document.body.dataset.theme === 'dark' ? 'light' : 'dark'); } },
       { label: 'Projects', hint: 'View', run: () => { state.view = 'projects'; syncChrome(); render(); } },
       { label: 'IR Editor', hint: 'View', run: () => { state.view = 'workbench'; syncChrome(); render(); } },
       { label: 'Settings: General', hint: 'Ctrl+,', run: () => openSettings('general') },
@@ -3653,7 +3932,11 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
   });
   unlockForm.addEventListener('submit', e => {
     e.preventDefault(); const t = unlockInput.value.trim(); if (!t) return;
-    sessionStorage.setItem(TOKEN_KEY, t); state.token = t; unlockInput.value = ''; unlockDialog.close(); bootstrap();
+    const remember = Boolean(document.getElementById('unlock-remember')?.checked);
+    clearStoredBrowserToken();
+    if (remember) localStorage.setItem(TOKEN_KEY, t);
+    else sessionStorage.setItem(TOKEN_KEY, t);
+    state.token = t; unlockInput.value = ''; unlockDialog.close(); bootstrap();
   });
   document.addEventListener('keydown', e => {
     const active = document.activeElement;
@@ -3667,6 +3950,9 @@ import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
     else if (mod && key === 'n') { e.preventDefault(); runAction(() => createNewThread())(); }
     else if (mod && key === 'b') { e.preventDefault(); state.sidebarOpen = !state.sidebarOpen; syncChrome(); }
     else if (mod && key === 'p' && state.view === 'studio' && !e.shiftKey && !e.altKey) { e.preventDefault(); setDrawerTab(state.drawerTab ? null : 'preview'); }
+    else if (key === 'n' && !typing && !e.repeat && !mod && !e.altKey && state.view === 'studio' && state.drawerTab === 'preview' && !document.querySelector('dialog[open]')) {
+      e.preventDefault(); stopPlayback(); state.annotating = !state.annotating; render();
+    }
     else if (e.code === 'Space' && !typing && !e.repeat && !mod && !e.altKey && state.view === 'studio' && state.drawerTab === 'preview' && !document.querySelector('dialog[open]')) {
       const interactive = ['button', 'a', 'summary', 'input', 'textarea', 'select'].includes(tag) || active?.getAttribute?.('role') === 'button';
       if (interactive) return;

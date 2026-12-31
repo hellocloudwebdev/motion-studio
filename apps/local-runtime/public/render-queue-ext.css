@@ -1,28 +1,34 @@
-/* Phase 9: Export & Render Queue modal styles */
+/* Export & Render Queue modal — unified darkroom & alabaster theme tokens */
 .rq-dialog {
   width: min(680px, 92vw);
   max-height: 82vh;
-  background: var(--bg-elevated, #121723);
-  color: var(--text, #e6edf7);
-  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
-  border-radius: 12px;
+  background: var(--elevated);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
   padding: 0;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--shadow-dialog);
+  overflow: hidden;
 }
+.rq-dialog:modal { overscroll-behavior: contain; }
 .rq-dialog::backdrop {
-  background: rgba(2, 6, 23, 0.65);
+  background: var(--backdrop);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 .rq-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 14px 18px;
-  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  border-bottom: 1px solid var(--line);
 }
 .rq-head h2 {
   margin: 0;
   font-size: 15px;
   font-weight: 600;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
 }
 .rq-body {
   padding: 14px 18px 18px;
@@ -30,6 +36,7 @@
   flex-direction: column;
   gap: 10px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   max-height: calc(82vh - 58px);
 }
 .rq-toolbar, .rq-cache-bar, .rq-job-actions {
@@ -40,52 +47,107 @@
 }
 .rq-cache-bar {
   justify-content: space-between;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--sidebar);
   font-size: 12px;
-  color: var(--muted, #94a3b8);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
 }
 .rq-select, .rq-btn {
   font: inherit;
-  font-size: 12.5px;
-  padding: 6px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
-  background: var(--bg-panel, #1b2232);
-  color: var(--text, #e6edf7);
+  font-size: 12.25px;
+  font-weight: 500;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+  background-color: var(--elevated);
+  color: var(--text);
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
-.rq-btn { cursor: pointer; }
-.rq-btn.primary { background: #0284c7; border-color: #38bdf8; color: #ffffff; }
-.rq-btn.danger { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
-.rq-status { font-size: 12px; color: #38bdf8; min-height: 16px; }
-.rq-empty { font-size: 12.5px; color: var(--muted, #94a3b8); margin: 10px 0; }
-.rq-list { display: flex; flex-direction: column; gap: 10px; }
+.rq-select { padding: 0 9px; }
+.rq-btn { cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.rq-btn:hover:not(:disabled) { background: var(--hover); border-color: color-mix(in srgb, var(--text) 18%, transparent); }
+.rq-btn.primary {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--canvas);
+  font-weight: 600;
+}
+.rq-btn.primary:hover:not(:disabled) { background: var(--text); opacity: 0.88; }
+.rq-btn.danger {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--err) 36%, transparent);
+  color: var(--err);
+}
+.rq-btn.danger:hover:not(:disabled) { background: var(--err-soft); }
+.rq-status { font-size: 12px; color: var(--accent); min-height: 16px; }
+.rq-empty { font-size: 12.5px; color: var(--text-3); margin: 8px 0; }
+.rq-list { display: flex; flex-direction: column; gap: 8px; }
 .rq-card {
-  background: var(--bg-panel, #182030);
-  border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
-  border-radius: 9px;
-  padding: 10px 12px;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  padding: 11px 12px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
 }
-.rq-card-top { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; }
+.rq-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
 .rq-badge {
   font-size: 11px;
+  font-weight: 500;
   padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(56, 189, 248, 0.15);
-  color: #7dd3fc;
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  white-space: nowrap;
 }
-.rq-status-completed .rq-badge { background: rgba(34, 197, 94, 0.16); color: #86efac; }
-.rq-status-failed .rq-badge, .rq-status-cancelled .rq-badge { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
-.rq-progress-track { height: 5px; background: rgba(255, 255, 255, 0.08); border-radius: 999px; overflow: hidden; }
-.rq-progress-fill { height: 100%; background: #38bdf8; transition: width 180ms ease; }
-.rq-meta { font-size: 11.5px; color: var(--muted, #94a3b8); }
-.rq-error { font-size: 11.5px; color: #fca5a5; }
+.rq-status-completed .rq-badge {
+  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.rq-status-failed .rq-badge, .rq-status-cancelled .rq-badge {
+  border-color: color-mix(in srgb, var(--err) 32%, transparent);
+  background: var(--err-soft);
+  color: var(--err);
+}
+.rq-progress-track {
+  height: 4px;
+  background: var(--surface-2);
+  border-radius: var(--r-pill);
+  overflow: hidden;
+}
+.rq-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 180ms ease;
+}
+.rq-meta {
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.rq-error { font-size: 11.75px; color: var(--err); }
+.rq-logs summary { font-size: 11.5px; color: var(--text-2); cursor: pointer; }
 .rq-logs pre {
   margin: 6px 0 0;
-  padding: 8px;
-  border-radius: 6px;
-  background: rgba(0, 0, 0, 0.35);
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--sidebar);
+  color: var(--text-2);
+  font-family: var(--font-mono);
   font-size: 11px;
   max-height: 140px;
   overflow: auto;

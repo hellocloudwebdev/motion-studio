@@ -20,6 +20,40 @@ import {
   classifyMcpToolCall,
   isReadOnlyMcpTool
 } from './policy.mjs';
+export {
+  CRAFT_MODES,
+  DEFAULT_CRAFT_CONFIG_DIR,
+  EFFECTCRAFT_AUDIO_MODES,
+  EFFECTCRAFT_CHANNELS,
+  EFFECTCRAFT_EXR_COMPRESSIONS,
+  EFFECTCRAFT_EXR_DEPTHS,
+  EFFECTCRAFT_FORMATS,
+  EFFECTCRAFT_OPUS_APPS,
+  EFFECTCRAFT_PROFILES,
+  EFFECTCRAFT_QUALITIES,
+  EFFECTCRAFT_RATE_CONTROLS,
+  EFFECTCRAFT_RESOLUTIONS,
+  EFFECTCRAFT_WEBM_CODECS,
+  EFFECTCRAFT_WHEN_CLOSED,
+  FILMCRAFT_FORMATS,
+  FILMCRAFT_GPU_MODES,
+  FILMCRAFT_RANGES,
+  SCULTA_FORMATS,
+  SCULTA_MODES,
+  craftSettingsPath,
+  defaultCraftSettings,
+  loadCraftSettings,
+  loadCraftSettingsSync,
+  saveCraftSettings,
+  validateAndNormalizeCraftSettings
+} from './settings.mjs';
+export {
+  SCULTA_DEFAULT_PACKAGE,
+  buildScultaMcpInvocation,
+  normalizeScultaNpmPackage,
+  resolveScultaCommand,
+  runScultaEval
+} from './sculta.mjs';
 
 export {
   argumentDigest,

@@ -173,6 +173,32 @@ export function createMcpGovernance({ configDir = null } = {}) {
     return sanitizeToken(rec);
   }
 
+  async function rotateToken(id) {
+    await load();
+    const rec = tokens.find(t => t.id === id);
+    if (!rec) return null;
+    if (rec.revoked) {
+      const err = new Error('Cannot rotate a revoked token. Create a new scoped token instead.');
+      err.status = 409;
+      throw err;
+    }
+    const plaintext = `mst_${randomBytes(24).toString('hex')}`;
+    rec.tokenPrefix = plaintext.slice(0, 10) + '…';
+    rec.tokenHash = sha256Hex(plaintext);
+    rec.rotatedAt = new Date().toISOString();
+    await saveTokens();
+    await recordAudit({
+      tokenId: rec.id,
+      clientName: 'local-admin',
+      toolName: 'mcp.token.rotate',
+      scope: 'admin',
+      projectId: null,
+      allowed: true,
+      reason: 'rotated'
+    });
+    return { token: plaintext, record: sanitizeToken(rec) };
+  }
+
   async function recordAudit(entry) {
     await load();
     audit.push({
@@ -244,7 +270,7 @@ export function createMcpGovernance({ configDir = null } = {}) {
     return { allowed: true, status: 200, reason: 'ok', token: sanitizeToken(rec) };
   }
 
-  return { createToken, listTokens, revokeToken, authorizeOperation, listAudit, recordAudit };
+  return { createToken, listTokens, revokeToken, rotateToken, authorizeOperation, listAudit, recordAudit };
 }
 
 export async function listMcpResources(projectsRoot) {

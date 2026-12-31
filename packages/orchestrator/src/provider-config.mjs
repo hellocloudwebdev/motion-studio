@@ -18,6 +18,9 @@ const AUTH_MODES = new Set(['auto', 'api-key', 'bearer', 'none']);
 const TRANSPORTS = new Set(['api', 'mcp']);
 const MCP_TOOL_NAME_PATTERN = /^[a-zA-Z0-9_.:-]{1,100}$/;
 const ENTRY_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const HEADER_NAME_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+const FORBIDDEN_CUSTOM_HEADERS = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'upgrade', 'keep-alive', 'te', 'trailer', 'proxy-authorization']);
+const SECRET_HEADER_HINT = /(auth|key|token|secret|cookie|signature|password)/i;
 
 export const PROVIDER_SLOTS = [
   {
@@ -25,7 +28,7 @@ export const PROVIDER_SLOTS = [
     group: 'ai',
     label: 'AI Planning, Chat & Agent Harness',
     description: 'Powers the built-in Motion Studio chat harness, brief/direction/script stages, and optional critique.',
-    providers: ['openrouter', 'anthropic', 'openai-compatible', 'ollama', 'lm-studio', 'custom'],
+    providers: ['openrouter', 'anthropic', 'gemini', 'openai-compatible', 'ollama', 'lm-studio', 'custom'],
     defaultProvider: 'openrouter',
     defaultBaseUrl: 'https://openrouter.ai/api/v1',
     defaultModel: 'openrouter/free',
@@ -220,6 +223,11 @@ function pickFlatFields(meta, obj = {}) {
   if (obj.model !== undefined) out.model = obj.model;
   if (obj.authMode !== undefined) out.authMode = obj.authMode;
   if (obj.enabled !== undefined) out.enabled = obj.enabled;
+  if (meta.id === 'llm') {
+    if (obj.customHeaders !== undefined) out.customHeaders = obj.customHeaders;
+    if (obj.temperature !== undefined) out.temperature = obj.temperature;
+    if (obj.maxTokens !== undefined) out.maxTokens = obj.maxTokens;
+  }
   if (meta.supportsTransport) {
     if (obj.transport !== undefined) out.transport = obj.transport;
     if (obj.mcpUrl !== undefined) out.mcpUrl = obj.mcpUrl;
@@ -354,7 +362,48 @@ export function normalizeSlotPatch(slotId, patch = {}, { existingBaseUrl } = {})
     if (voiceId.length > 160) throw new Error('voiceId must be at most 160 characters.');
     out.voiceId = voiceId;
   }
+  if (slot.id === 'llm') {
+    if (patch.customHeaders !== undefined) {
+      if (patch.customHeaders === null || patch.customHeaders === '') {
+        out.customHeaders = {};
+      } else if (typeof patch.customHeaders === 'object' && !Array.isArray(patch.customHeaders)) {
+        const entries = Object.entries(patch.customHeaders);
+        if (entries.length > 12) throw new Error('customHeaders supports at most 12 headers.');
+        const cleanHeaders = {};
+        for (const [rawName, rawVal] of entries) {
+          const name = String(rawName || '').trim();
+          const val = String(rawVal ?? '').trim();
+          if (!HEADER_NAME_PATTERN.test(name)) throw new Error(`Invalid custom header name: "${name}".`);
+          if (FORBIDDEN_CUSTOM_HEADERS.has(name.toLowerCase())) throw new Error(`Header "${name}" cannot be overridden.`);
+          if (/[\0\r\n]/.test(val) || val.length > 512) throw new Error(`Invalid value for custom header "${name}".`);
+          if (val) cleanHeaders[name] = val;
+        }
+        out.customHeaders = cleanHeaders;
+      } else {
+        throw new Error('customHeaders must be a JSON object of header names to values.');
+      }
+    }
+    if (patch.temperature !== undefined && patch.temperature !== '' && patch.temperature !== null) {
+      const temp = Number(patch.temperature);
+      if (!Number.isFinite(temp) || temp < 0 || temp > 2) throw new Error('temperature must be between 0 and 2.');
+      out.temperature = Number(temp.toFixed(2));
+    }
+    if (patch.maxTokens !== undefined && patch.maxTokens !== '' && patch.maxTokens !== null) {
+      const mt = Number(patch.maxTokens);
+      if (!Number.isInteger(mt) || mt < 64 || mt > 65536) throw new Error('maxTokens must be an integer between 64 and 65536.');
+      out.maxTokens = mt;
+    }
+  }
   return out;
+}
+
+function maskCustomHeaders(headers) {
+  if (!headers || typeof headers !== 'object') return {};
+  const masked = {};
+  for (const [k, v] of Object.entries(headers)) {
+    masked[k] = SECRET_HEADER_HINT.test(k) ? '••••••••' : String(v);
+  }
+  return masked;
 }
 
 async function resolveSecretPresence(secretNames, { env, secretStore, vaultFirst = true }) {
@@ -456,6 +505,12 @@ async function resolveEntrySummary(meta, entry, { activeEntryId, isSynthetic, en
       mcpTool: entry.mcpTool !== undefined ? entry.mcpTool : (isDefault ? (env.FISH_AUDIO_MCP_TOOL || 'text_to_speech') : 'text_to_speech')
     } : {}),
     ...(meta.supportsVoice ? { voiceId: entry.voiceId !== undefined ? entry.voiceId : (isDefault ? (env.FISH_AUDIO_VOICE_ID || '') : '') } : {}),
+    ...(meta.id === 'llm' ? {
+      customHeaders: maskCustomHeaders(entry.customHeaders),
+      customHeaderNames: entry.customHeaders && typeof entry.customHeaders === 'object' ? Object.keys(entry.customHeaders) : [],
+      temperature: entry.temperature ?? 0.2,
+      maxTokens: entry.maxTokens ?? 4096
+    } : {}),
     apiKeySecretName: keyMeta.apiKeySecret,
     authTokenSecretName: keyMeta.authTokenSecret,
     hasApiKey: apiKeyStatus.configured,
@@ -503,6 +558,12 @@ export async function getProviderSummary({ configDir = DEFAULT_CONFIG_DIR(), env
         mcpTool: active.mcpTool
       } : {}),
       ...(meta.supportsVoice ? { voiceId: active.voiceId } : {}),
+      ...(meta.id === 'llm' ? {
+        customHeaders: active.customHeaders || {},
+        customHeaderNames: active.customHeaderNames || [],
+        temperature: active.temperature ?? 0.2,
+        maxTokens: active.maxTokens ?? 4096
+      } : {}),
       apiKeySecretName: active.apiKeySecretName,
       authTokenSecretName: active.authTokenSecretName,
       hasApiKey: active.hasApiKey,
@@ -534,6 +595,11 @@ export async function saveProviderSettings(updates, { configDir = DEFAULT_CONFIG
     const existingIdx = state.entries.findIndex(e => e.id === targetId);
     const existing = existingIdx >= 0 ? state.entries[existingIdx] : { id: targetId, label: 'Default' };
     const cleaned = normalizeSlotPatch(slotId, rawPatch, { existingBaseUrl: existing.baseUrl });
+    if (meta.id === 'llm' && cleaned.customHeaders && existing.customHeaders) {
+      for (const [hk, hv] of Object.entries(cleaned.customHeaders)) {
+        if (hv === '••••••••' && existing.customHeaders[hk]) cleaned.customHeaders[hk] = existing.customHeaders[hk];
+      }
+    }
     const nextEntry = { ...existing, ...cleaned, id: targetId, label: cleaned.label || existing.label || 'Default' };
     if (existingIdx >= 0) state.entries[existingIdx] = nextEntry;
     else state.entries.push(nextEntry);
@@ -569,6 +635,11 @@ export async function saveProviderEntry(slotId, entryInput = {}, { configDir = D
   const existingIdx = state.entries.findIndex(e => e.id === entryId);
   const existing = existingIdx >= 0 ? state.entries[existingIdx] : { id: entryId };
   const cleaned = normalizeSlotPatch(slotId, entryInput, { existingBaseUrl: existing.baseUrl });
+  if (meta.id === 'llm' && cleaned.customHeaders && existing.customHeaders) {
+    for (const [hk, hv] of Object.entries(cleaned.customHeaders)) {
+      if (hv === '••••••••' && existing.customHeaders[hk]) cleaned.customHeaders[hk] = existing.customHeaders[hk];
+    }
+  }
   const nextProvider = cleaned.provider || existing.provider || meta.defaultProvider;
   const nextEntry = {
     ...existing,
@@ -711,6 +782,11 @@ export async function resolveProviderSlotRuntime(slotId, { configDir = DEFAULT_C
       mcpTool: saved.mcpTool !== undefined ? saved.mcpTool : (isDefault ? (env.FISH_AUDIO_MCP_TOOL || 'text_to_speech') : 'text_to_speech')
     } : {}),
     ...(meta.supportsVoice ? { voiceId: saved.voiceId !== undefined ? saved.voiceId : (isDefault ? (env.FISH_AUDIO_VOICE_ID || '') : '') } : {}),
+    ...(meta.id === 'llm' ? {
+      customHeaders: saved.customHeaders && typeof saved.customHeaders === 'object' ? { ...saved.customHeaders } : {},
+      temperature: saved.temperature ?? 0.2,
+      maxTokens: saved.maxTokens ?? 4096
+    } : {}),
     apiKey: apiKey || undefined,
     authToken: authToken || undefined
   };

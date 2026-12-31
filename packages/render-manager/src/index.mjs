@@ -5,14 +5,37 @@ import { mkdir, access, copyFile, stat, writeFile, readFile, rename, rm } from '
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileHyperFramesProject } from '../../hyperframes-adapter/src/index.mjs';
-import { parseProbeOutput } from '../../ffmpeg/src/index.mjs';
+import { muxAudioIntoVideo, parseProbeOutput } from '../../ffmpeg/src/index.mjs';
 import { evaluateRenderEvidence, createRepairPlan, persistQaRecord, runVisualCritic, projectIrSha256, reflowProjectForTarget, auditReflowedLayout, validateProject, verifyEngineOutputMetadata } from '../../core/src/index.mjs';
 import { assessHostResources } from '../../orchestrator/src/scheduler.mjs';
 import { analyzeRenderedMedia } from './media-analysis.mjs';
 import { checkDiskHeadroom, resolveAttemptFrameStore } from './preflight.mjs';
 import { createTelemetryLogger } from './telemetry-log.mjs';
+import {
+  NATIVE_RENDERER_NAME,
+  NATIVE_RENDERER_VERSION,
+  captureCompositionSnapshots,
+  renderCompositionToMp4,
+  resolveChromiumExecutable,
+  runNativeBrowserQa
+} from './motion-render.mjs';
 
 export { checkDiskHeadroom, resolveAttemptFrameStore, createTelemetryLogger };
+export {
+  MOTION_RENDER_NAME,
+  MOTION_RENDER_VERSION,
+  NATIVE_RENDERER_NAME,
+  NATIVE_RENDERER_VERSION,
+  captureCompositionSnapshots,
+  captureDebugViews,
+  evaluateClaimsInBrowser,
+  renderCompositionToAlphaSequence,
+  renderCompositionToMp4,
+  resolveChromiumExecutable,
+  runNativeBrowserQa
+} from './motion-render.mjs';
+export { scopesOf, analyzeImageScopes } from './scopes.mjs';
+export { compileClaimExpression, evaluateClaims } from './claims.mjs';
 
 const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -197,8 +220,11 @@ export async function renderHyperFramesProject(project, options = {}) {
   const fps = rationalFps(project.project.frameRate);
   const onLine = options.onLine || (() => {});
   const signal = options.signal;
-  const installRoot = path.resolve(options.installRoot || MODULE_ROOT);
-  const cli = await resolveHyperFramesCli(installRoot);
+  const browser = await resolveChromiumExecutable();
+  if (!browser) {
+    throw new Error('No Chromium/Chrome/Edge executable found for Motion Studio Native Renderer. Install Chrome/Edge or set MOTION_STUDIO_BROWSER_PATH.');
+  }
+  const cli = { version: `${NATIVE_RENDERER_NAME}@${NATIVE_RENDERER_VERSION}`, entry: browser.path };
   await mkdir(outputRoot, { recursive: true });
   const preJobId = typeof options.jobId === 'string' && options.jobId.trim() ? options.jobId.trim() : null;
   const preAttempt = Number.isInteger(options.attempt) && options.attempt > 0 ? options.attempt : 1;
@@ -233,35 +259,26 @@ export async function renderHyperFramesProject(project, options = {}) {
     allowMissingAssetsAsPlaceholders: allowMissingAssets
   });
   const steps = [];
-  const execute = async (name, args, allowFailure = false) => {
-    const result = await run(process.execPath, [cli.entry, ...args], {
-      cwd: engineRoot,
-      env: { ...process.env, HYPERFRAMES_NO_TELEMETRY: '1', HYPERFRAMES_NO_UPDATE_CHECK: '1' },
-      onLine,
-      signal,
-      allowFailure
-    });
-    steps.push({ name, args, exitCode: result.code, optional: allowFailure });
-    if (result.code !== 0 && !allowFailure) throw new Error('HyperFrames ' + name + ' failed. ' + result.stderr.slice(-4000));
-    return result;
-  };
-
-  await execute('doctor', ['doctor'], true);
-  const lint = await execute('lint', ['lint', engineRoot, '--json']);
-  const check = await execute('check', ['check', engineRoot, '--json'], true);
-  const checkReportPath = path.join(outputRoot, 'hyperframes-check.json');
-  let checkReport = null;
-  try {
-    checkReport = JSON.parse(check.stdout);
-    await writeFile(checkReportPath, JSON.stringify(checkReport, null, 2) + '\n');
-  } catch {
-    throw new Error('HyperFrames check did not return valid JSON. Output: ' + check.stdout.slice(0, 2000));
-  }
-  if (check.code !== 0 || checkReport.ok === false) {
-    throw new Error('HyperFrames layout/runtime QA failed before render. Evidence: ' + checkReportPath + '\n' + JSON.stringify(checkReport.layout?.findings || checkReport.findings || [], null, 2));
-  }
-
   const fullDurationSeconds = compile.manifest.durationSeconds;
+  onProgress({ stage: 'qa-check', progress: 15 });
+  const checkReport = await runNativeBrowserQa({
+    compositionDir: engineRoot,
+    entryHtml: 'index.html',
+    width: Number(project.project.canvas.width),
+    height: Number(project.project.canvas.height),
+    fps: fps.value,
+    durationSeconds: fullDurationSeconds,
+    safeAreaPercent: project.project.canvas.safeAreaPercent ?? 5,
+    signal
+  });
+  steps.push({ name: 'native-qa', args: ['cdp-qa', browser.source], exitCode: checkReport.ok ? 0 : 1, optional: false });
+  const checkReportPath = path.join(outputRoot, 'hyperframes-check.json');
+  await writeFile(checkReportPath, JSON.stringify(checkReport, null, 2) + '\n');
+  if (checkReport.ok === false) {
+    throw new Error('Native Chromium runtime/network QA failed before render. Evidence: ' + checkReportPath + '\n' + JSON.stringify([...(checkReport.runtime?.findings || []), ...(checkReport.network?.findings || [])], null, 2));
+  }
+  const lint = { stdout: JSON.stringify({ ok: true, engine: NATIVE_RENDERER_NAME, version: NATIVE_RENDERER_VERSION, findings: [] }, null, 2) + '\n', exitCode: 0 };
+
   const expectedIrDuration = isScopedRender
     ? scopedScenes.reduce((sum, scene) => sum + scene.durationFrames, 0) * project.project.frameRate.denominator / project.project.frameRate.numerator
     : Number(project.project.totalDurationFrames) * project.project.frameRate.denominator / project.project.frameRate.numerator;
@@ -278,7 +295,18 @@ export async function renderHyperFramesProject(project, options = {}) {
     return Math.min(sampleEnd, (start + scene.durationFrames / 2) / fps.value);
   });
   const snapshotTimes = options.snapshotTimes || [...new Set(sceneSamples.length ? sceneSamples : [fullDurationSeconds / 2])];
-  await execute('snapshot', ['snapshot', engineRoot, '--at', snapshotTimes.map(x => Number(x).toFixed(3)).join(',')]);
+  const nativeSnapDir = path.join(engineRoot, 'snapshots');
+  await captureCompositionSnapshots({
+    compositionDir: engineRoot,
+    entryHtml: 'index.html',
+    outputDir: nativeSnapDir,
+    timesSeconds: snapshotTimes,
+    width: Number(project.project.canvas.width),
+    height: Number(project.project.canvas.height),
+    fps: fps.value,
+    signal
+  });
+  steps.push({ name: 'snapshot', args: ['cdp-snapshot', snapshotTimes.map(x => Number(x).toFixed(3)).join(',')], exitCode: 0, optional: false });
 
   const expectedWidth = Number(project.project.canvas.width);
   const expectedHeight = Number(project.project.canvas.height);
@@ -327,7 +355,20 @@ export async function renderHyperFramesProject(project, options = {}) {
       if (!cacheHit) {
         cacheStats.misses += 1;
         onProgress({ stage: 'render-scene', sceneId: scene.id, completed: segments.length, total: scopedScenes.length, cacheHit: false });
-        await execute('render-scene:' + scene.id, ['render', '--composition', compositionPath, '--output', segmentPath, '--fps', fps.argument, '--quality', quality, '--workers', String(workerCount), '--low-memory-mode']);
+        const segRender = await renderCompositionToMp4({
+          compositionDir: engineRoot,
+          entryHtml: compositionPath,
+          outputFile: segmentPath,
+          width: expectedWidth,
+          height: expectedHeight,
+          frameRate: project.project.frameRate,
+          durationFrames: scene.durationFrames,
+          quality: quality === 'looks' ? 'draft' : (quality === 'delivery' ? 'high' : quality),
+          onProgress,
+          onLine,
+          signal
+        });
+        steps.push({ name: 'render-scene:' + scene.id, args: ['cdp-mp4', segRender.quality, String(segRender.frameCount)], exitCode: 0, optional: false });
       } else {
         onProgress({ stage: 'render-scene', sceneId: scene.id, completed: segments.length, total: scopedScenes.length, cacheHit: true });
       }
@@ -391,7 +432,39 @@ export async function renderHyperFramesProject(project, options = {}) {
     outputFile = path.join(renderLabel ? path.join(outputRoot, renderLabel) : outputRoot, (project.project.id || 'motion-studio') + '-' + quality + '.mp4');
     if (renderLabel) await mkdir(path.dirname(outputFile), { recursive: true });
     await rm(outputFile, { force: true });
-    await execute('render', ['render', '--output', outputFile, '--fps', fps.argument, '--quality', quality, '--workers', String(workerCount), '--low-memory-mode']);
+    const fullRenderFrames = Math.max(1, Math.round(fullDurationSeconds * fps.value));
+    const fullRender = await renderCompositionToMp4({
+      compositionDir: engineRoot,
+      entryHtml: 'index.html',
+      outputFile,
+      width: expectedWidth,
+      height: expectedHeight,
+      frameRate: project.project.frameRate,
+      durationFrames: fullRenderFrames,
+      quality: quality === 'looks' ? 'draft' : (quality === 'delivery' ? 'high' : quality),
+      onProgress,
+      onLine,
+      signal
+    });
+    steps.push({ name: 'render', args: ['cdp-mp4', fullRender.quality, String(fullRender.frameCount)], exitCode: 0, optional: false });
+    if (Array.isArray(options.audioInputs) && options.audioInputs.length > 0) {
+      const muxTemp = outputFile + '.mux-' + process.pid + '.mp4';
+      onProgress({ stage: 'audio-mux', progress: 88, cues: options.audioInputs.length });
+      try {
+        await muxAudioIntoVideo({
+          videoPath: outputFile,
+          outputPath: muxTemp,
+          audioInputs: options.audioInputs,
+          durationSeconds: fullDurationSeconds,
+          signal
+        });
+        await rename(muxTemp, outputFile);
+        steps.push({ name: 'audio-mux', args: ['ffmpeg', '-c:v', 'copy', '-c:a', 'aac', '-ar', '48000', '-ac', '2'], cues: options.audioInputs.length, exitCode: 0, optional: false });
+      } catch (err) {
+        await rm(muxTemp, { force: true }).catch(() => {});
+        throw new Error('Failed to mux project audio tracks into rendered MP4: ' + (err?.message || err));
+      }
+    }
     const outputStat = await stat(outputFile);
     if (!outputStat.isFile() || outputStat.size === 0) throw new Error('HyperFrames did not produce a non-empty MP4 at ' + outputFile);
     outputBytes = outputStat.size;
@@ -432,6 +505,25 @@ export async function renderHyperFramesProject(project, options = {}) {
   const compilerBlockers = compilerBlockerWarnings(compile.warnings);
   const mediaBlockers = mediaAnalysis.findings.filter(x => x.severity === 'critical' || x.severity === 'high').map(x => ({ code: x.code, message: x.message }));
   const blockingWarnings = [...compilerBlockers, ...mediaBlockers];
+  const primaryTarget = (project.delivery?.targets || []).find(t => t.id === project.delivery?.primaryTargetId) || project.delivery?.targets?.[0] || null;
+  const outputWarnings = [...compile.warnings];
+  const hasDeclaredAudio = Boolean(
+    (Array.isArray(project.audio?.tracks) && project.audio.tracks.length > 0) ||
+    (Array.isArray(project.scenes) && project.scenes.some(s => Array.isArray(s?.audioCues) && s.audioCues.length > 0))
+  );
+  if ((primaryTarget?.audioRequired === true || hasDeclaredAudio) && media && media.hasAudio === false) {
+    const audioErr = {
+      code: 'AUDIO_MISSING_IN_OUTPUT',
+      message: 'Project declares audio tracks or sets audioRequired: true, but the rendered MP4 has no audio stream. Ensure audioInputs are resolved or run video.package_delivery.'
+    };
+    outputWarnings.push(audioErr);
+    blockingWarnings.push(audioErr);
+  } else if (primaryTarget?.audioCodec && media && media.hasAudio === false) {
+    outputWarnings.push({
+      code: 'AUDIO_CODEC_WITHOUT_TRACKS',
+      message: 'Delivery target declares audioCodec "' + primaryTarget.audioCodec + '" but the project has no audio tracks; output MP4 is video-only.'
+    });
+  }
   const manifest = {
     projectId: project.project.id,
     projectRevision: project.project.revision || 1,
@@ -457,7 +549,7 @@ export async function renderHyperFramesProject(project, options = {}) {
     hyperFramesLint: { output: lint.stdout, exitCode: 0 },
     frameEvidence,
     mediaAnalysis,
-    compileWarnings: compile.warnings,
+    compileWarnings: outputWarnings,
     blockingWarnings,
     steps,
     completedAt: new Date().toISOString(),

@@ -26,7 +26,8 @@ export function buildAiWorkspaceBar({
   ensureSession,
   sendMessage,
   loadSessionById,
-  onProjectUpdated
+  onProjectUpdated,
+  onProviderChanged
 }) {
   const wrap = h('div');
   const bar = h('div', { class: 'aiw-bar' });
@@ -41,8 +42,8 @@ export function buildAiWorkspaceBar({
   const projectId = state.activeProjectId || null;
   const llmSlot = (state.providers?.slots || []).find(s => s.id === 'llm');
   const providerEntries = Array.isArray(llmSlot?.entries) && llmSlot.entries.length
-    ? llmSlot.entries.map(e => ({ id: e.provider, label: `${e.label || e.provider} (${e.model || ''})` }))
-    : [{ id: llmSlot?.provider || 'openrouter', label: llmSlot?.provider || 'openrouter' }];
+    ? llmSlot.entries.map(e => ({ id: e.id, provider: e.provider, label: `${e.label || e.provider} · ${e.provider}${e.model ? ` (${e.model})` : ''}` }))
+    : [{ id: llmSlot?.activeEntryId || 'default', provider: llmSlot?.provider || 'openrouter', label: llmSlot?.provider || 'openrouter' }];
 
   const togglePanel = name => {
     openPanel = openPanel === name ? null : name;
@@ -243,19 +244,25 @@ export function buildAiWorkspaceBar({
   };
 
   const updateBar = () => {
+    const activeEntryId = state.activeSession?.providerEntryId || llmSlot?.activeEntryId || providerEntries[0]?.id || 'default';
     const provSel = h('select', {
-      class: 'aiw-select', 'aria-label': 'Provider',
+      class: 'aiw-select', 'aria-label': 'Provider profile',
       onchange: async e => {
         try {
+          const picked = providerEntries.find(p => p.id === e.target.value) || providerEntries[0];
           const s = await ensureSession();
-          const res = await api('PATCH', `/api/chat/sessions/${encodeURIComponent(s.id)}`, { provider: e.target.value });
+          const res = await api('PATCH', `/api/chat/sessions/${encodeURIComponent(s.id)}`, {
+            provider: picked?.provider || 'openrouter',
+            providerEntryId: picked?.id || null
+          });
           state.activeSession = res.session;
-          toast(`Provider: ${e.target.value}`, 'ok');
+          if (typeof onProviderChanged === 'function') await onProviderChanged(picked?.id || null);
+          toast(`Provider profile: ${picked?.label || e.target.value}`, 'ok');
         } catch (err) { toast(err.message, 'err'); }
       }
     }, providerEntries.map(p => {
       const o = h('option', { value: p.id, text: p.label });
-      if ((state.activeSession?.provider || llmSlot?.provider) === p.id) o.selected = true;
+      if (activeEntryId === p.id) o.selected = true;
       return o;
     }));
 

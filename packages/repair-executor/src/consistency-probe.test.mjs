@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { renderHyperFramesProject, resolveHyperFramesCli } from '../../render-manager/src/index.mjs';
+import { renderHyperFramesProject } from '../../render-manager/src/index.mjs';
+import { resolveChromiumExecutable } from '../../render-manager/src/motion-render.mjs';
 
 // Segment/full consistency probe (design §8 + open question 1): render a tiny
 // two-scene fixture whole, render its second scene standalone through the
@@ -81,10 +82,10 @@ function crossStreamDifferences(rawA, rawB) {
 
 test('scene-2 rendered standalone matches the same range of the full master', { timeout: 300000 }, async t => {
   try {
-    await resolveHyperFramesCli(MODULE_ROOT);
+    if (!(await resolveChromiumExecutable())) throw new Error('chromium unavailable');
     const probe = await runFfmpeg(['-version']);
     if (probe.code !== 0) throw new Error('ffmpeg unavailable');
-  } catch { t.skip('HyperFrames CLI or FFmpeg is not available on this runner.'); return; }
+  } catch { t.skip('motion-render Chromium executable or FFmpeg is not available on this runner.'); return; }
   const root = await mkdtemp(path.join(os.tmpdir(), 'motion-consistency-probe-'));
   try {
     const project = probeFixture();

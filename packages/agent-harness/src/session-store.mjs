@@ -32,6 +32,8 @@ function sessionPath(id, sessionsDir = DEFAULT_SESSIONS_DIR()) {
 export function normalizeSession(raw) {
   const session = raw && typeof raw === 'object' ? raw : {};
   session.schemaVersion = '1.1';
+  session.provider = typeof session.provider === 'string' && session.provider.trim() ? session.provider.trim() : null;
+  session.providerEntryId = typeof session.providerEntryId === 'string' && session.providerEntryId.trim() ? session.providerEntryId.trim().slice(0, 40) : null;
   session.mode = session.mode === 'plan' ? 'plan' : 'build';
   session.permissionMode = session.permissionMode === 'allow-workspace' ? 'allow-workspace' : 'ask';
   session.messages = Array.isArray(session.messages) ? session.messages : [];
@@ -39,6 +41,17 @@ export function normalizeSession(raw) {
   session.pendingToolQueue = Array.isArray(session.pendingToolQueue) ? session.pendingToolQueue : [];
   session.inbox = Array.isArray(session.inbox) ? session.inbox : [];
   session.pendingApproval = session.pendingApproval && typeof session.pendingApproval === 'object' ? session.pendingApproval : null;
+  session.agentProfileId = typeof session.agentProfileId === 'string' && session.agentProfileId.trim() ? session.agentProfileId.trim().slice(0, 64) : null;
+  session.customInstructions = typeof session.customInstructions === 'string' ? session.customInstructions.slice(0, 4000) : '';
+  session.attachments = Array.isArray(session.attachments) ? session.attachments : [];
+  const rawEngines = session.enabledEngines && typeof session.enabledEngines === 'object' ? session.enabledEngines : {};
+  session.enabledEngines = {
+    motionStudio: rawEngines.motionStudio !== false,
+    effectcraft: rawEngines.effectcraft !== false,
+    filmcraft: rawEngines.filmcraft !== false,
+    blender: rawEngines.blender !== false,
+    sculta: rawEngines.sculta === true
+  };
   session.usage = session.usage || { inputTokens: 0, outputTokens: 0, turns: 0, toolCalls: 0 };
   return session;
 }
@@ -91,6 +104,7 @@ export async function createSession({
   permissionMode = 'ask',
   projectId = null,
   provider = null,
+  providerEntryId = null,
   model = null,
   sessionsDir = DEFAULT_SESSIONS_DIR()
 } = {}) {
@@ -103,6 +117,7 @@ export async function createSession({
     permissionMode: permissionMode === 'allow-workspace' ? 'allow-workspace' : 'ask',
     projectId: typeof projectId === 'string' && projectId.trim() ? projectId.trim() : null,
     provider: typeof provider === 'string' ? provider : null,
+    providerEntryId: typeof providerEntryId === 'string' ? providerEntryId : null,
     model: typeof model === 'string' ? model : null,
     messages: [],
     pendingApproval: null,
@@ -201,28 +216,126 @@ export async function enqueueInbox(id, { text, delivery = 'steer', sessionsDir =
   return { entry, count: session.inbox.length };
 }
 
-// Cache-aware progressive compaction: first clips oversized older tool outputs
-// while keeping recent messages intact, then drops middle turns without ever
-// splitting an assistant toolCalls message from its matching tool results.
-export function compactSessionMessages(messages, maxMessages = 40, { clipOlderToolChars = 1600 } = {}) {
-  if (!Array.isArray(messages) || !messages.length) return [];
-  const totalChars = messages.reduce((sum, m) => sum + String(m?.content || '').length, 0);
-  if (messages.length <= maxMessages && totalChars < 60_000) return messages;
+export function buildCompactionSummary(droppedMessages) {
+  const list = Array.isArray(droppedMessages) ? droppedMessages : [];
+  if (!list.length) return '';
+  const userTopics = [];
+  const toolCounts = new Map();
+  let errorCount = 0;
 
-  const recentCut = Math.max(1, messages.length - 10);
+  for (const msg of list) {
+    if (msg?.role === 'user' && !msg?.meta?.compacted) {
+      const text = String(msg.content || '').replace(/\s+/g, ' ').trim();
+      if (text) userTopics.push(text.length > 88 ? text.slice(0, 87) + '…' : text);
+    } else if (msg?.role === 'tool') {
+      const name = String(msg.name || 'tool');
+      const entry = toolCounts.get(name) || { ok: 0, err: 0 };
+      if (msg.meta?.ok === false) { entry.err += 1; errorCount += 1; }
+      else entry.ok += 1;
+      toolCounts.set(name, entry);
+    }
+  }
+
+  const parts = [`[context-compacted] Summarized ${list.length} earlier message(s) to preserve context budget.`];
+  if (userTopics.length) {
+    const shown = userTopics.slice(-6);
+    parts.push(`Earlier requests: ${shown.map(t => `"${t}"`).join('; ')}${userTopics.length > shown.length ? ` (+${userTopics.length - shown.length} older)` : ''}.`);
+  }
+  if (toolCounts.size) {
+    const summaryTools = [...toolCounts.entries()]
+      .sort((a, b) => (b[1].ok + b[1].err) - (a[1].ok + a[1].err))
+      .slice(0, 10)
+      .map(([name, c]) => c.err ? `${name}(${c.ok} ok/${c.err} err)` : `${name}(${c.ok})`);
+    parts.push(`Tools run earlier: ${summaryTools.join(', ')}.`);
+  }
+  if (errorCount) {
+    parts.push(`Earlier tool errors/denials seen: ${errorCount}. Re-verify state before claiming completion.`);
+  }
+  return parts.join(' ');
+}
+
+// Cache-aware progressive compaction (OpenCode split-context pattern):
+// 1. Clips oversized older tool outputs while keeping recent messages intact.
+// 2. Enforces both maxMessages and maxChars budgets by dropping middle turns.
+// 3. Keeps assistant.toolCalls <-> tool pairs intact at both head and tail.
+// 4. Optionally emits a grounded [context-compacted] summary of dropped turns.
+export function compactSessionWithMeta(
+  messages,
+  maxMessages = 40,
+  { clipOlderToolChars = 1600, maxChars = 60_000, keepRecent = 10, includeSummary = false } = {}
+) {
+  if (!Array.isArray(messages) || !messages.length) {
+    return { messages: [], beforeCount: 0, afterCount: 0, droppedCount: 0, clippedToolCount: 0, compacted: false, summary: '' };
+  }
+  const msgChars = m => String(m?.content || '').length + (Array.isArray(m?.toolCalls) ? JSON.stringify(m.toolCalls).length : 0);
+  const totalChars = messages.reduce((sum, m) => sum + msgChars(m), 0);
+  if (messages.length <= maxMessages && totalChars < maxChars) {
+    return { messages, beforeCount: messages.length, afterCount: messages.length, droppedCount: 0, clippedToolCount: 0, compacted: false, summary: '' };
+  }
+
+  let headEnd = 1;
+  if (messages[0]?.role === 'assistant' && Array.isArray(messages[0].toolCalls) && messages[0].toolCalls.length) {
+    while (headEnd < messages.length && messages[headEnd]?.role === 'tool') headEnd += 1;
+  }
+  const recentCut = Math.max(headEnd, messages.length - Math.max(2, keepRecent));
+  let clippedToolCount = 0;
   const clipped = messages.map((msg, idx) => {
-    if (idx === 0 || idx >= recentCut || msg?.role !== 'tool') return msg;
+    if (idx < headEnd || idx >= recentCut || msg?.role !== 'tool') return msg;
     const text = String(msg.content || '');
     if (text.length <= clipOlderToolChars) return msg;
+    clippedToolCount += 1;
     return {
       ...msg,
-      content: text.slice(0, clipOlderToolChars) + '\n... [compacted earlier tool output]'
+      content: text.slice(0, clipOlderToolChars) + '\n… [compacted earlier tool output]'
     };
   });
 
-  if (clipped.length <= maxMessages) return clipped;
-  const head = clipped.slice(0, 1);
-  let start = clipped.length - (maxMessages - 1);
+  const clippedTotal = clipped.reduce((sum, m) => sum + msgChars(m), 0);
+  if (clipped.length <= maxMessages && clippedTotal < maxChars) {
+    return {
+      messages: clipped,
+      beforeCount: messages.length,
+      afterCount: clipped.length,
+      droppedCount: 0,
+      clippedToolCount,
+      compacted: clippedToolCount > 0,
+      summary: ''
+    };
+  }
+
+  const head = clipped.slice(0, headEnd);
+  let start = Math.max(headEnd, clipped.length - Math.max(2, maxMessages - headEnd - (includeSummary ? 1 : 0)));
   while (start < clipped.length && clipped[start]?.role === 'tool') start += 1;
-  return [...head, ...clipped.slice(start)];
+
+  // If still over maxChars budget, advance tail start safely without splitting tool pairs.
+  const headChars = head.reduce((sum, m) => sum + msgChars(m), 0);
+  let tailChars = clipped.slice(start).reduce((sum, m) => sum + msgChars(m), 0);
+  while (start < clipped.length - 1 && headChars + tailChars > maxChars) {
+    let next = start + 1;
+    while (next < clipped.length && clipped[next]?.role === 'tool') next += 1;
+    if (next >= clipped.length) break;
+    tailChars = clipped.slice(next).reduce((sum, m) => sum + msgChars(m), 0);
+    start = next;
+  }
+
+  const dropped = clipped.slice(headEnd, start);
+  const tail = clipped.slice(start);
+  const summary = includeSummary && dropped.length > 0 ? buildCompactionSummary(dropped) : '';
+  const compactedMessages = summary
+    ? [...head, { role: 'user', content: summary, meta: { compacted: true, droppedCount: dropped.length } }, ...tail]
+    : [...head, ...tail];
+
+  return {
+    messages: compactedMessages,
+    beforeCount: messages.length,
+    afterCount: compactedMessages.length,
+    droppedCount: dropped.length,
+    clippedToolCount,
+    compacted: dropped.length > 0 || clippedToolCount > 0,
+    summary
+  };
+}
+
+export function compactSessionMessages(messages, maxMessages = 40, opts = {}) {
+  return compactSessionWithMeta(messages, maxMessages, opts).messages;
 }

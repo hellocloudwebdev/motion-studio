@@ -113,6 +113,10 @@ export function validateProject(project) {
         else targetIds.add(target.id);
       } else if (target && typeof target.id === 'string' && target.id.trim()) targetIds.add(target.id);
       if (target?.fit !== undefined && !DELIVERY_FITS.has(target.fit)) issues.push(issue('INVALID_DELIVERY_FIT', `${tp}.fit`, 'Delivery fit must be one of contain, cover or stretch when provided.'));
+      const rawFmt = target?.format ?? target?.container;
+      if (rawFmt !== undefined && !['mp4', 'mov', 'prores', 'webm'].includes(String(rawFmt).toLowerCase())) {
+        issues.push(issue('INVALID_DELIVERY_FORMAT', `${tp}.${target?.format !== undefined ? 'format' : 'container'}`, `Unsupported delivery format "${rawFmt}"; expected mp4, mov, prores, or webm.`));
+      }
       if (target?.preset !== undefined && (typeof target.preset !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(target.preset))) issues.push(issue('INVALID_DELIVERY_PRESET', `${tp}.preset`, 'Delivery preset must be a lowercase kebab-case identifier.'));
       for (const rateField of ['videoBitrate', 'maxrate', 'bufsize', 'audioBitrate']) {
         if (target?.[rateField] !== undefined && (typeof target[rateField] !== 'string' || !/^\d{1,6}[kKmM]$/.test(target[rateField]))) issues.push(issue('INVALID_DELIVERY_BITRATE', `${tp}.${rateField}`, `${rateField} must match <digits>k or <digits>M.`));
@@ -155,6 +159,12 @@ function validateLayer(layer, lp, parentDurationFrames, layerIds, issues) {
   const layerStart = layer.startFrame ?? 0, layerDuration = layer.durationFrames ?? parentDurationFrames;
   if (Number.isInteger(layerStart) && layerStart >= 0 && Number.isInteger(layerDuration) && Number.isInteger(parentDurationFrames) && layerStart + layerDuration > parentDurationFrames) issues.push(issue('LAYER_EXCEEDS_SCENE_DURATION', lp, 'Layer end frame exceeds its containing duration.'));
   if (layer.kind === 'text' && (!layer.typography || typeof layer.typography.family !== 'string' || !layer.typography.family.trim() || !(Number(layer.typography.sizePx) > 0))) issues.push(issue('TEXT_TYPOGRAPHY_INCOMPLETE', `${lp}.typography`, 'Text layers need a font family and positive sizePx.', 'warning'));
+  // Catch common wrong-key mistakes that HyperFrames silently ignores.
+  if (layer.bounds !== undefined) issues.push(issue('UNKNOWN_LAYER_KEY_BOUNDS', `${lp}.bounds`, 'Unsupported key "bounds". Use "transform: { x, y, width, height }" so renderers position and size the layer.'));
+  if (layer.style && typeof layer.style === 'object' && !Array.isArray(layer.style)) {
+    if (layer.style.fill !== undefined) issues.push(issue('UNKNOWN_STYLE_KEY_FILL', `${lp}.style.fill`, 'Unsupported key "style.fill". Use "style.backgroundColor" for shapes/containers or "style.color" for text.'));
+    if (layer.style.fontSize !== undefined) issues.push(issue('UNKNOWN_STYLE_KEY_FONT_SIZE', `${lp}.style.fontSize`, 'Unsupported key "style.fontSize". Use "typography.sizePx" on text layers.'));
+  }
   if (layer.typography?.splitText !== undefined) validateSplitText(layer.typography.splitText, `${lp}.typography.splitText`, issues);
   if (layer.typography?.variationSettings !== undefined) validateVariationSettings(layer.typography.variationSettings, `${lp}.typography.variationSettings`, issues);
   if (layer.motion?.path !== undefined) validateMotionPath(layer.motion.path, `${lp}.motion.path`, issues);

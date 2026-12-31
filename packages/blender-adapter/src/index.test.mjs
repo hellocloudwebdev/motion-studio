@@ -17,7 +17,7 @@ const scene = {
 };
 const build = (animatedScene, extra = {}) => buildBlenderSceneSpec(project, animatedScene, { outputDirectory: 'frames', metadataPath: 'scene.json', ...extra });
 const buildAsset = (assetSceneVariant, extra = {}) => buildBlenderSceneSpec(assetProject, assetSceneVariant, { outputDirectory: 'frames', metadataPath: 'scene.json', ...extra });
-const FIXTURE_ROOT = fileURLToPath(new URL('../../../projects/blender-contract-fixtures', import.meta.url));
+const FIXTURE_ROOT = fileURLToPath(new URL('../test/fixtures/blender-contract-fixtures', import.meta.url));
 
 test('Blender scene contract preserves rational fps, explicit geometry, materials, and integer keyframes', () => {
   const spec = build(scene);

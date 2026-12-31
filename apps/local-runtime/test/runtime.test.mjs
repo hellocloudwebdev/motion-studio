@@ -592,8 +592,8 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
 
     // ---- MCP Hub CRUD & client configs ----
     const mcpList = await (await fetch(origin + '/api/mcp/servers', { headers: auth })).json();
-    assert.ok(mcpList.servers.some(s => s.id === 'effectcraft'));
-    assert.ok(mcpList.servers.some(s => s.id === 'filmcraft'));
+    assert.ok(mcpList.servers.some(s => s.id === 'motion-studio-effectcraft'));
+    assert.ok(mcpList.servers.some(s => s.id === 'motion-studio-filmcraft'));
     const mcpAdd = await fetch(origin + '/api/mcp/servers', {
       method: 'POST', headers: authJson,
       body: JSON.stringify({ id: 'ext-demo', name: 'External Demo', transport: 'http', url: 'https://mcp.example.test/mcp', authToken: 'secret-mcp-tok' })

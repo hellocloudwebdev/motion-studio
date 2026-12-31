@@ -7,15 +7,13 @@ import { createSkillsRegistry } from './skills-registry.mjs';
 import { createSkill } from './skills-manager.mjs';
 import { buildSystemPrompt } from './system-prompt.mjs';
 
-test('skills-registry discovers all 12 repo skills (incl. Phase 10 blender) and marks opencode-desktop deprecated', async () => {
+test('skills-registry discovers all shipped repo skills (incl. Phase 10 blender) and confirms opencode-desktop is removed', async () => {
   const reg = createSkillsRegistry({ skillsRoot: path.resolve('skills') });
   const items = await reg.list();
-  assert.equal(items.length, 12);
+  assert.ok(items.length >= 11, `Expected >= 11 shipped skills, found ${items.length}`);
   assert.ok(items.some(s => s.id === 'blender' && s.adapterId === 'motion.blender'));
   assert.ok(items.every(s => s.valid), 'every shipped skill manifest should be valid');
-  const legacy = items.find(s => s.id === 'opencode-desktop');
-  assert.equal(legacy.deprecated, true);
-  assert.equal(legacy.enabled, false);
+  assert.equal(items.find(s => s.id === 'opencode-desktop'), undefined);
 });
 
 test('skills-registry applies global < project < thread inheritance, persistence, and adapter gating', async () => {

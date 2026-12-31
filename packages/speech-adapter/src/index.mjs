@@ -131,5 +131,14 @@ export function narrationSegmentsFromProject(project) {
       if (segments.length) return segments;
     }
   }
-  throw new Error('Canonical Video IR does not contain narration text in production.script, planning.script or script.');
+  // Fallback: read per-scene `narration: { text }` or `narration: "..."` directly.
+  if (Array.isArray(project?.scenes)) {
+    const sceneSegs = project.scenes.map(scene => {
+      const raw = typeof scene?.narration === 'string' ? scene.narration : scene?.narration?.text;
+      if (typeof raw !== 'string' || !raw.trim()) return null;
+      return segment(raw, typeof scene.narration === 'object' ? scene.narration : {});
+    }).filter(Boolean);
+    if (sceneSegs.length) return sceneSegs;
+  }
+  throw new Error('Canonical Video IR does not contain narration text. Provide script: [{ narration: "..." }] at top level, production.script, planning.script, or scene.narration.');
 }

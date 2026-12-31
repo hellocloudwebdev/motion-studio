@@ -7,9 +7,9 @@ import path from 'node:path';
 import { buildSfxPlan, generateSfx, SFX_KIND_NAMES, SFX_TERMS } from '../src/generate-sfx.mjs';
 import { ffmpegAvailable } from './helpers.mjs';
 
-const KINDS = ['whoosh', 'shimmer', 'pop', 'riser', 'impact', 'thud'];
+const KINDS = ['whoosh', 'shimmer', 'pop', 'riser', 'impact', 'thud', 'ding', 'boing', 'record_scratch', 'clock_tick', 'keyboard', 'party_horn', 'camera_click'];
 
-test('exposes the six P3.1 SFX kinds', () => {
+test('exposes all 13 deterministic SFX kinds', () => {
   assert.deepEqual([...SFX_KIND_NAMES].sort(), [...KINDS].sort());
 });
 

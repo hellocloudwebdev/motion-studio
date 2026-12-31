@@ -32,9 +32,9 @@ export const BUILTIN_AGENT_PROFILES = Object.freeze([
   Object.freeze({
     id: 'motion-designer',
     name: 'Motion Designer',
-    description: 'Builds polished 2D compositions, layouts, transitions, stagger choreography, and charts with HyperFrames + GSAP.',
+    description: 'Builds polished 2D compositions, layouts, transitions, stagger choreography, and charts with motion-render + GSAP.',
     defaultMode: 'build',
-    preferredSkills: ['hyperframes-gsap', 'typography-system'],
+    preferredSkills: ['motion-render', 'hyperframes-gsap', 'typography-system'],
     capabilities: ['2d-motion', 'kinetic-typography', 'charts', 'shapes', 'web-layout'],
     instructions: 'Design balanced compositions inside safe areas using integer frames, deliberate easing curves, clean visual hierarchy, and reusable composite components.',
     builtin: true

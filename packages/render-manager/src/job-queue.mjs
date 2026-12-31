@@ -42,7 +42,7 @@ function makeJobId() {
 export function createRenderJobQueue({
   storeFile = null,
   maxConcurrency = 1,
-  staleTimeoutMs = 5 * 60 * 1000,
+  staleTimeoutMs = 0,
   sweepIntervalMs = 0,
   runner = null,
   onEvent = () => {},
@@ -362,6 +362,8 @@ export function createRenderJobQueue({
 
   async function sweepStaleJobs({ maxIdleMs = staleTimeoutMs, nowMs = Date.now() } = {}) {
     await load();
+    // 0 / negative disables automatic timeout kills (agent watchdog inspects health instead).
+    if (!(Number(maxIdleMs) > 0)) return [];
     const stale = [];
     for (const job of jobs) {
       if (!ACTIVE_STATES.has(job.status)) continue;

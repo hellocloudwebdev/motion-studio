@@ -74,8 +74,8 @@ test('all 7 render.* tools operate against the single in-process RenderJobQueue 
     await withServer({ projectsRoot, renderJobQueue: queue, renderSupportedEngines: ['hyperframes', 'threejs', 'blender', 'effectcraft', 'mixed'] }, async client => {
       const { tools } = await client.listTools();
       assert.equal(tools.filter(t => t.name.startsWith('video.')).length, 56);
-      assert.equal(tools.filter(t => t.name.startsWith('render.')).length, 7);
-      assert.equal(tools.length, 63);
+      assert.equal(tools.filter(t => t.name.startsWith('render.')).length, 8);
+      assert.equal(tools.length, 64);
 
       // 1. render.validate
       const valRes = await client.callTool({ name: 'render.validate', arguments: { projectId: 'mcp-render-demo' } });

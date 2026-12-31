@@ -355,7 +355,7 @@ test('local runtime server exposes auth-protected /api/render-jobs and /mcp on e
     assert.equal((await fetch(`${origin}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 401);
     assert.equal((await fetch(`${origin}/mcp`, { method: 'GET', headers: auth })).status, 405);
 
-    // /mcp admin client lists all 56 video.* + 7 render.* tools (63 total) and calls read tools
+    // /mcp admin client lists all 56 video.* + 8 render.* tools (64 total) and calls read tools
     const client = new Client({ name: 'baseline-mcp-client', version: '1.0.0' });
     const transport = new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
       requestInit: { headers: auth }
@@ -363,9 +363,9 @@ test('local runtime server exposes auth-protected /api/render-jobs and /mcp on e
     try {
       await client.connect(transport);
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 63);
+      assert.equal(tools.length, 64);
       assert.equal(tools.filter(t => t.name.startsWith('video.')).length, 56);
-      assert.equal(tools.filter(t => t.name.startsWith('render.')).length, 7);
+      assert.equal(tools.filter(t => t.name.startsWith('render.')).length, 8);
       const projRes = await client.callTool({ name: 'video.list_projects', arguments: {} });
       const projBody = JSON.parse(projRes.content[0].text);
       assert.ok(projBody.projects.some(p => p.id === 'baseline-demo'));

@@ -3,6 +3,7 @@
 // apps/local-runtime, or forwards to MOTION_STUDIO_RUNTIME_URL in stdio mode
 // (returning RUNTIME_REQUIRED when offline). Never creates a second queue.
 
+import os from 'node:os';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -266,6 +267,54 @@ export function registerRenderTools(server, {
         qaReport,
         repairPlan
       }, !(qaReport || repairPlan));
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  // 8. render.check_health (read) — Agent watchdog for unlimited-duration renders.
+  server.tool('render.check_health', 'Inspect health, elapsed time, idle time since last heartbeat, error patterns, and host memory for an active render job. Long renders are never auto-killed by timeout; the agent inspects periodically and decides whether to continue or cancel.', {
+    jobId: z.string().regex(ID_RE).describe('Render job ID to inspect.'),
+    stallWarningSeconds: z.number().int().min(10).default(180).describe('Flag recommendation "inspect-errors" if no heartbeat arrives for this many seconds (never auto-kills).')
+  }, async ({ jobId, stallWarningSeconds }, extra) => {
+    try {
+      const job = await getJob(jobId, extra);
+      const nowMs = Date.now();
+      const createdMs = Date.parse(job.createdAt || job.updatedAt || '');
+      const lastBeatMs = Date.parse(job.lastHeartbeatAt || job.updatedAt || job.createdAt || '');
+      const elapsedSeconds = Number.isFinite(createdMs) ? Math.max(0, Math.round((nowMs - createdMs) / 1000)) : null;
+      const idleSeconds = Number.isFinite(lastBeatMs) ? Math.max(0, Math.round((nowMs - lastBeatMs) / 1000)) : null;
+      const recentLogs = Array.isArray(job.logs) ? job.logs.slice(-40) : [];
+      const errorPattern = /\b(error|exception|failed|fatal|enomem|out of memory|killed|segfault|enoent|eaccess|sigkill|crash)\b/i;
+      const errorLines = recentLogs
+        .map(entry => (typeof entry === 'string' ? entry : entry?.message || entry?.text || ''))
+        .filter(line => errorPattern.test(line));
+      const freeBytes = os.freemem();
+      const totalBytes = os.totalmem();
+      const lowMemory = freeBytes < 512 * 1024 * 1024;
+      const active = ['queued', 'preparing', 'rendering', 'verifying', 'running'].includes(job.status);
+      const stalled = Boolean(active && idleSeconds !== null && idleSeconds >= stallWarningSeconds);
+      let recommendation = 'continue';
+      if (stalled && errorLines.length >= 3) recommendation = 'consider-cancel';
+      else if (job.status === 'failed' || job.status === 'cancelled' || errorLines.length > 0 || (stalled && lowMemory)) recommendation = 'inspect-errors';
+      return jsonResponse({
+        ok: true,
+        jobId: job.id,
+        projectId: job.projectId,
+        status: job.status,
+        currentStage: job.currentStage,
+        progress: job.progress,
+        elapsedSeconds,
+        idleSeconds,
+        stallWarningSeconds,
+        stalled,
+        lowMemory,
+        hostMemory: { freeBytes, totalBytes, freeMb: Math.round(freeBytes / (1024 * 1024)) },
+        errorLineCount: errorLines.length,
+        errorLines: errorLines.slice(-10),
+        timeoutPolicy: 'unlimited-agent-watchdog',
+        recommendation
+      });
     } catch (err) {
       return errorResponse(err);
     }

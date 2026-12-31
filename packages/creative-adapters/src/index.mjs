@@ -18,6 +18,7 @@ export {
 export {
   REMOTION_ADAPTER_MANIFEST,
   REMOTION_LICENSE_NOTICE,
+  buildRemotionReelScaffold,
   createRemotionAdapter
 } from './remotion.mjs';
 

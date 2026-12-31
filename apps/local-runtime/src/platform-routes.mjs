@@ -5,6 +5,7 @@ import { createAgentProfileStore, createSkillsRegistry } from '../../../packages
 import { resolveCraftCommand } from '../../../packages/craft-mcp-client/src/index.mjs';
 import { resolveBlenderCommand } from '../../../scripts/software-detect.mjs';
 import { probeMediaExecutableVersion } from '../../../packages/ffmpeg/src/resolve.mjs';
+import { MOTION_RENDER_NAME, MOTION_RENDER_VERSION, resolveChromiumExecutable } from '../../../packages/render-manager/src/motion-render.mjs';
 
 // Phase 5 modular route handler for Integrations, Scoped Skills Registry, and
 // Agent Profiles. Extracted from server.mjs to avoid bloating the runtime file.
@@ -17,7 +18,12 @@ function probeBinaryVersion(executable, args = ['-version']) {
 
 function makeHealthProbes() {
   return {
-    'motion.hyperframes': async () => ({ healthy: true, details: 'HyperFrames npm package bundled in workspace.' }),
+    'motion.hyperframes': async () => {
+      const browser = await resolveChromiumExecutable();
+      return browser
+        ? { healthy: true, version: `${MOTION_RENDER_NAME}@${MOTION_RENDER_VERSION}`, details: `${browser.source}: ${browser.path}` }
+        : { healthy: false, missingDependency: true, details: 'No Chromium/Chrome/Edge executable found for motion-render.' };
+    },
     'motion.gsap': async () => ({ healthy: true, details: 'GSAP npm package bundled in workspace.' }),
     'motion.threejs': async () => ({ healthy: true, details: 'Three.js npm package bundled in workspace.' }),
     'motion.ffmpeg': async () => {

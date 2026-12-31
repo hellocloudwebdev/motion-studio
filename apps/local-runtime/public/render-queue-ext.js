@@ -54,7 +54,7 @@ export function mountRenderQueueButton({ api, getProjectId = () => '', isUnlocke
       el('option', { value: 'delivery', text: 'Delivery' })
     ]);
     const engineSel = el('select', { class: 'rq-select', 'aria-label': 'Render engine' }, [
-      el('option', { value: 'hyperframes', text: 'HyperFrames' }),
+      el('option', { value: 'hyperframes', text: 'motion-render (2D/IR)' }),
       el('option', { value: 'threejs', text: 'Three.js (specialist)' }),
       el('option', { value: 'blender', text: 'Blender (specialist)' })
     ]);
@@ -64,16 +64,30 @@ export function mountRenderQueueButton({ api, getProjectId = () => '', isUnlocke
         const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
         const data = await api('GET', `/api/render-jobs${q}`);
         cacheBar.replaceChildren(
-          el('span', { text: `Concurrency: ${data.maxConcurrency}  ·  Cache: ${data.cache.count} items (${formatBytes(data.cache.totalBytes)})` }),
-          el('button', {
-            type: 'button', class: 'rq-btn', text: 'Prune Cache',
-            onclick: async () => {
-              const out = await api('POST', '/api/render-cache/prune', { targetBytes: 0 });
-              statusMsg.textContent = `Pruned ${out.removed} cache items (${formatBytes(out.freedBytes)} freed).`;
-              toast(statusMsg.textContent, 'ok');
-              await refresh();
-            }
-          })
+          el('span', { text: `Concurrency: ${data.maxConcurrency} · Cache: ${data.cache.count} items (${formatBytes(data.cache.totalBytes)}${data.cache.maxBytes ? ` / ${formatBytes(data.cache.maxBytes)}` : ''})` }),
+          el('div', { class: 'row-actions' }, [
+            el('button', {
+              type: 'button', class: 'rq-btn', text: 'Sweep Stale',
+              onclick: async () => {
+                try {
+                  const out = await api('POST', '/api/render-jobs/sweep', {});
+                  const count = Array.isArray(out.stale) ? out.stale.length : Number(out.stale || 0);
+                  statusMsg.textContent = count ? `Swept ${count} stale render job(s).` : 'No stale render jobs found.';
+                  toast(statusMsg.textContent, 'ok');
+                  await refresh();
+                } catch (err) { statusMsg.textContent = err.message; }
+              }
+            }),
+            el('button', {
+              type: 'button', class: 'rq-btn', text: 'Prune Cache',
+              onclick: async () => {
+                const out = await api('POST', '/api/render-cache/prune', { targetBytes: 0 });
+                statusMsg.textContent = `Pruned ${out.removed} cache items (${formatBytes(out.freedBytes)} freed).`;
+                toast(statusMsg.textContent, 'ok');
+                await refresh();
+              }
+            })
+          ])
         );
         if (!data.jobs.length) {
           listWrap.replaceChildren(el('p', { class: 'rq-empty', text: 'No render jobs queued yet.' }));

@@ -18,6 +18,7 @@ import { validateProviderUrl } from '../../orchestrator/src/provider-config.mjs'
 
 export const PROVIDER_DEFAULTS = {
   openrouter: { baseUrl: 'https://openrouter.ai/api/v1', model: 'openrouter/free', wire: 'openai' },
+  gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash', wire: 'openai' },
   'openai-compatible': { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', wire: 'openai' },
   ollama: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3.2', wire: 'openai', allowNoAuth: true },
   'lm-studio': { baseUrl: 'http://127.0.0.1:1234/v1', model: 'local-model', wire: 'openai', allowNoAuth: true },
@@ -25,8 +26,28 @@ export const PROVIDER_DEFAULTS = {
   anthropic: { baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514', wire: 'anthropic' }
 };
 
+const BLOCKED_CUSTOM_HEADERS = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'upgrade', 'keep-alive', 'te', 'trailer']);
+
+function applyCustomHeaders(target, customHeaders) {
+  if (!customHeaders || typeof customHeaders !== 'object') return target;
+  for (const [k, v] of Object.entries(customHeaders)) {
+    const name = String(k || '').trim();
+    const val = String(v ?? '').trim();
+    if (!name || !val || /[\0\r\n]/.test(name + val) || BLOCKED_CUSTOM_HEADERS.has(name.toLowerCase())) continue;
+    target[name] = val;
+  }
+  return target;
+}
+
 const RETRYABLE_HTTP = new Set([429, 500, 502, 503, 504]);
 const RETRYABLE_NET_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH']);
+
+export function isContextOverflowError(error) {
+  if (!error) return false;
+  if (error.httpStatus === 413 || error.status === 413) return true;
+  const msg = String(error.message || error);
+  return /context[_ ]length[_ ]exceeded|maximum context length|prompt is too long|input is too long|exceeds the context window|too many tokens/i.test(msg);
+}
 
 function normalizeChatEndpoint(baseUrl, wire) {
   const clean = validateProviderUrl(baseUrl, { label: 'LLM baseUrl' });
@@ -36,7 +57,7 @@ function normalizeChatEndpoint(baseUrl, wire) {
   return clean.endsWith('/chat/completions') ? clean : clean + '/chat/completions';
 }
 
-function buildHeaders({ provider, wire, authMode = 'auto', apiKey, authToken, allowNoAuth = false }) {
+function buildHeaders({ provider, wire, authMode = 'auto', apiKey, authToken, allowNoAuth = false, customHeaders = null }) {
   const headers = { 'Content-Type': 'application/json' };
   if (provider === 'openrouter') headers['X-OpenRouter-Title'] = 'Motion Studio';
   if (wire === 'anthropic') headers['anthropic-version'] = '2023-06-01';
@@ -49,18 +70,18 @@ function buildHeaders({ provider, wire, authMode = 'auto', apiKey, authToken, al
     if (!allowNoAuth && (provider === 'openrouter' || provider === 'anthropic')) {
       throw new Error('authMode "none" is not allowed for ' + provider + '.');
     }
-    return headers;
+    return applyCustomHeaders(headers, customHeaders);
   }
   if (mode === 'bearer') {
     if (!tok) throw new Error('Bearer auth token is required when authMode is "bearer".');
     headers.Authorization = 'Bearer ' + tok;
-    return headers;
+    return applyCustomHeaders(headers, customHeaders);
   }
   if (mode === 'api-key') {
     if (!key) throw new Error('API key is required for LLM provider "' + provider + '". Configure it in Providers & Keys or set the env var.');
     if (wire === 'anthropic') headers['x-api-key'] = key;
     else headers.Authorization = 'Bearer ' + key;
-    return headers;
+    return applyCustomHeaders(headers, customHeaders);
   }
   if (tok) headers.Authorization = 'Bearer ' + tok;
   else if (key) {
@@ -69,7 +90,7 @@ function buildHeaders({ provider, wire, authMode = 'auto', apiKey, authToken, al
   } else if (!allowNoAuth) {
     throw new Error('Credentials are required for LLM provider "' + provider + '". Configure an API key/token in Providers & Keys, or switch to Ollama / LM Studio / a local custom endpoint.');
   }
-  return headers;
+  return applyCustomHeaders(headers, customHeaders);
 }
 
 function toOpenAiMessages(system, messages) {
@@ -153,52 +174,57 @@ async function parseOpenAiSse(response, onEvent) {
   const usage = { inputTokens: 0, outputTokens: 0 };
   const toolAcc = new Map();
 
+  const processFrame = frame => {
+    for (const line of frame.split(/\r?\n/)) {
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      let json;
+      try { json = JSON.parse(payload); } catch { continue; }
+      if (json.usage) {
+        usage.inputTokens = Number(json.usage.prompt_tokens) || usage.inputTokens;
+        usage.outputTokens = Number(json.usage.completion_tokens) || usage.outputTokens;
+      }
+      const choice = json.choices?.[0];
+      if (!choice) continue;
+      if (choice.finish_reason) stopReason = choice.finish_reason;
+      const delta = choice.delta || {};
+      const thinkDelta = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : (typeof delta.reasoning === 'string' ? delta.reasoning : '');
+      if (thinkDelta) {
+        outputStarted = true;
+        reasoning += thinkDelta;
+        onEvent?.({ type: 'reasoning_delta', delta: thinkDelta });
+      }
+      if (typeof delta.content === 'string' && delta.content) {
+        outputStarted = true;
+        text += delta.content;
+        onEvent?.({ type: 'assistant_delta', delta: delta.content });
+      }
+      if (Array.isArray(delta.tool_calls)) {
+        outputStarted = true;
+        for (const tc of delta.tool_calls) {
+          const slot = toolAcc.get(tc.index ?? 0) || { id: tc.id || 'call-' + (tc.index ?? 0), name: '', arguments: '' };
+          if (tc.id) slot.id = tc.id;
+          if (tc.function?.name) slot.name += tc.function.name;
+          if (tc.function?.arguments) slot.arguments += tc.function.arguments;
+          toolAcc.set(tc.index ?? 0, slot);
+        }
+      }
+    }
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     let idx;
     while ((idx = buffer.indexOf('\n\n')) >= 0) {
-      const frame = buffer.slice(0, idx);
+      processFrame(buffer.slice(0, idx));
       buffer = buffer.slice(idx + 2);
-      for (const line of frame.split(/\r?\n/)) {
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        let json;
-        try { json = JSON.parse(payload); } catch { continue; }
-        if (json.usage) {
-          usage.inputTokens = Number(json.usage.prompt_tokens) || usage.inputTokens;
-          usage.outputTokens = Number(json.usage.completion_tokens) || usage.outputTokens;
-        }
-        const choice = json.choices?.[0];
-        if (!choice) continue;
-        if (choice.finish_reason) stopReason = choice.finish_reason;
-        const delta = choice.delta || {};
-        const thinkDelta = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : (typeof delta.reasoning === 'string' ? delta.reasoning : '');
-        if (thinkDelta) {
-          outputStarted = true;
-          reasoning += thinkDelta;
-          onEvent?.({ type: 'reasoning_delta', delta: thinkDelta });
-        }
-        if (typeof delta.content === 'string' && delta.content) {
-          outputStarted = true;
-          text += delta.content;
-          onEvent?.({ type: 'assistant_delta', delta: delta.content });
-        }
-        if (Array.isArray(delta.tool_calls)) {
-          outputStarted = true;
-          for (const tc of delta.tool_calls) {
-            const slot = toolAcc.get(tc.index ?? 0) || { id: tc.id || 'call-' + (tc.index ?? 0), name: '', arguments: '' };
-            if (tc.id) slot.id = tc.id;
-            if (tc.function?.name) slot.name += tc.function.name;
-            if (tc.function?.arguments) slot.arguments += tc.function.arguments;
-            toolAcc.set(tc.index ?? 0, slot);
-          }
-        }
-      }
     }
   }
+  buffer += decoder.decode();
+  if (buffer.trim()) processFrame(buffer);
 
   const toolCalls = [...toolAcc.entries()]
     .sort((a, b) => a[0] - b[0])
@@ -218,48 +244,53 @@ async function parseAnthropicSse(response, onEvent) {
   const usage = { inputTokens: 0, outputTokens: 0 };
   const blocks = new Map();
 
+  const processFrame = frame => {
+    for (const line of frame.split(/\r?\n/)) {
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      let evt;
+      try { evt = JSON.parse(payload); } catch { continue; }
+      if (evt.type === 'message_start' && evt.message?.usage) {
+        usage.inputTokens = Number(evt.message.usage.input_tokens) || usage.inputTokens;
+      } else if (evt.type === 'message_delta') {
+        if (evt.delta?.stop_reason) stopReason = evt.delta.stop_reason;
+        if (evt.usage) usage.outputTokens = Number(evt.usage.output_tokens) || usage.outputTokens;
+      } else if (evt.type === 'content_block_start' && evt.content_block) {
+        const cb = evt.content_block;
+        if (cb.type === 'tool_use') {
+          outputStarted = true;
+          blocks.set(evt.index ?? blocks.size, { id: cb.id || 'call-' + blocks.size, name: cb.name || '', json: '' });
+        }
+      } else if (evt.type === 'content_block_delta' && evt.delta) {
+        if (evt.delta.type === 'text_delta' && evt.delta.text) {
+          outputStarted = true;
+          text += evt.delta.text;
+          onEvent?.({ type: 'assistant_delta', delta: evt.delta.text });
+        } else if (evt.delta.type === 'thinking_delta' && evt.delta.thinking) {
+          outputStarted = true;
+          reasoning += evt.delta.thinking;
+          onEvent?.({ type: 'reasoning_delta', delta: evt.delta.thinking });
+        } else if (evt.delta.type === 'input_json_delta' && evt.delta.partial_json) {
+          const slot = blocks.get(evt.index ?? 0);
+          if (slot) slot.json += evt.delta.partial_json;
+        }
+      }
+    }
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     let idx;
     while ((idx = buffer.indexOf('\n\n')) >= 0) {
-      const frame = buffer.slice(0, idx);
+      processFrame(buffer.slice(0, idx));
       buffer = buffer.slice(idx + 2);
-      for (const line of frame.split(/\r?\n/)) {
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        let evt;
-        try { evt = JSON.parse(payload); } catch { continue; }
-        if (evt.type === 'message_start' && evt.message?.usage) {
-          usage.inputTokens = Number(evt.message.usage.input_tokens) || usage.inputTokens;
-        } else if (evt.type === 'message_delta') {
-          if (evt.delta?.stop_reason) stopReason = evt.delta.stop_reason;
-          if (evt.usage) usage.outputTokens = Number(evt.usage.output_tokens) || usage.outputTokens;
-        } else if (evt.type === 'content_block_start' && evt.content_block) {
-          const cb = evt.content_block;
-          if (cb.type === 'tool_use') {
-            outputStarted = true;
-            blocks.set(evt.index ?? blocks.size, { id: cb.id || 'call-' + blocks.size, name: cb.name || '', json: '' });
-          }
-        } else if (evt.type === 'content_block_delta' && evt.delta) {
-          if (evt.delta.type === 'text_delta' && evt.delta.text) {
-            outputStarted = true;
-            text += evt.delta.text;
-            onEvent?.({ type: 'assistant_delta', delta: evt.delta.text });
-          } else if (evt.delta.type === 'thinking_delta' && evt.delta.thinking) {
-            outputStarted = true;
-            reasoning += evt.delta.thinking;
-            onEvent?.({ type: 'reasoning_delta', delta: evt.delta.thinking });
-          } else if (evt.delta.type === 'input_json_delta' && evt.delta.partial_json) {
-            const slot = blocks.get(evt.index ?? 0);
-            if (slot) slot.json += evt.delta.partial_json;
-          }
-        }
-      }
     }
   }
+  buffer += decoder.decode();
+  if (buffer.trim()) processFrame(buffer);
 
   const toolCalls = [...blocks.entries()]
     .sort((a, b) => a[0] - b[0])
@@ -274,6 +305,7 @@ export async function listProviderModels({
   authMode = 'auto',
   apiKey,
   authToken,
+  customHeaders = null,
   modality = null,
   timeoutMs = 8_000,
   fetchImpl = fetch
@@ -293,6 +325,7 @@ export async function listProviderModels({
     } else if (tok) headers.Authorization = 'Bearer ' + tok;
     else if (key) headers.Authorization = 'Bearer ' + key;
   }
+  applyCustomHeaders(headers, customHeaders);
 
   const baseNoEndpoint = clean.replace(/\/(chat\/completions|responses|messages|images\/generations|videos\/generations)$/, '');
   const candidateUrl = provider === 'ollama'
@@ -338,6 +371,7 @@ export async function chatTurn({
   authMode = 'auto',
   apiKey,
   authToken,
+  customHeaders = null,
   system = '',
   messages = [],
   tools = [],
@@ -358,7 +392,7 @@ export async function chatTurn({
   if (!resolvedModel) throw new Error('LLM provider "' + provider + '" requires a model name.');
 
   const endpoint = normalizeChatEndpoint(resolvedBase, wire);
-  const headers = buildHeaders({ provider, wire, authMode, apiKey, authToken, allowNoAuth: Boolean(defaults.allowNoAuth) });
+  const headers = buildHeaders({ provider, wire, authMode, apiKey, authToken, allowNoAuth: Boolean(defaults.allowNoAuth), customHeaders });
 
   const body = wire === 'anthropic'
     ? {
@@ -430,10 +464,14 @@ export async function chatTurn({
         const delayMs = retryAfter ?? Math.min(10_000, 1000 * (2 ** (attempt - 1)));
         onEvent?.({ type: 'retry_scheduled', attempt, maxRetries, delayMs, reason: detail });
         await sleep(delayMs, signal);
-        lastError = new Error('LLM provider "' + provider + '" failed (' + detail + ').');
+        const retryErr = new Error('LLM provider "' + provider + '" failed (' + detail + ').');
+        retryErr.httpStatus = response.status;
+        lastError = retryErr;
         continue;
       }
-      throw new Error('LLM provider "' + provider + '" failed (' + detail + ').');
+      const httpErr = new Error('LLM provider "' + provider + '" failed (' + detail + ').');
+      httpErr.httpStatus = response.status;
+      throw httpErr;
     }
 
     const contentType = response.headers.get('content-type') || '';

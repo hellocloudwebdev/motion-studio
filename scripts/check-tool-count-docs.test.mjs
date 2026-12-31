@@ -23,7 +23,7 @@ test('documented MCP tool counts, package counts, and creative-adapter statuses 
 
   assert.equal(videoTools.length, 56, `Expected 56 video.* tools, found ${videoTools.length}`);
   assert.ok(videoTools.every(name => name.startsWith('video.')), 'All register-tools.mjs tools must use video.* prefix');
-  assert.equal(renderTools.length, 7, `Expected 7 render.* tools, found ${renderTools.length}`);
+  assert.equal(renderTools.length, 8, `Expected 8 render.* tools, found ${renderTools.length}`);
   assert.ok(renderTools.every(name => name.startsWith('render.')), 'All register-render-tools.mjs tools must use render.* prefix');
   assert.equal(effectcraftTools.length, 25, `Expected 25 effectcraft.* tools, found ${effectcraftTools.length}`);
   assert.ok(effectcraftTools.every(name => name.startsWith('effectcraft.')), 'All effectcraft tools must use effectcraft.* prefix');
@@ -31,7 +31,7 @@ test('documented MCP tool counts, package counts, and creative-adapter statuses 
   assert.ok(filmcraftTools.every(name => name.startsWith('filmcraft.')), 'All filmcraft tools must use filmcraft.* prefix');
 
   const totalTools = videoTools.length + renderTools.length + effectcraftTools.length + filmcraftTools.length;
-  assert.equal(totalTools, 116);
+  assert.equal(totalTools, 117);
 
   const packageCount = readdirSync(path.join(REPO_ROOT, 'packages'), { withFileTypes: true })
     .filter(entry => entry.isDirectory()).length;
