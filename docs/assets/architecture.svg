@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-labelledby="ms-arch-title ms-arch-desc">
+  <title id="ms-arch-title">Motion Studio Layered Architecture</title>
+  <desc id="ms-arch-desc">Architecture diagram connecting clients, governance core, 5 MCP services with 117 tools, rendering and craft engines, and evidence-driven delivery.</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#5cb8eb" fill-opacity="0.75"/>
+    </marker>
+    <marker id="arr-mint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#48c796" fill-opacity="0.8"/>
+    </marker>
+    <linearGradient id="arch-bg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0d0d10"/>
+      <stop offset="100%" stop-color="#111216"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="580" rx="16" fill="url(#arch-bg)" stroke="#2c2c33" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="38" fill="#f2f2f3" font-family="Segoe UI Variable Display, Segoe UI, system-ui, sans-serif" font-size="18" font-weight="700">System Architecture</text>
+  <text x="234" y="38" fill="#95959f" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="11.5">Canonical Video IR  ·  Loopback-only runtime  ·  Craft-only stack</text>
+  <line x1="36" y1="54" x2="1164" y2="54" stroke="#2c2c33" stroke-width="1"/>
+
+  <!-- Row 1: Clients & Hosts -->
+  <text x="36" y="78" fill="#95959f" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10.5" letter-spacing="0.8">CLIENTS &amp; HOSTS</text>
+  <g transform="translate(36, 88)" font-family="Segoe UI, system-ui, sans-serif">
+    <rect x="0" y="0" width="272" height="68" rx="10" fill="#18181b" stroke="#5cb8eb" stroke-opacity="0.45"/>
+    <text x="16" y="25" fill="#f2f2f3" font-size="13.5" font-weight="600">Motion Studio Desktop</text>
+    <text x="16" y="43" fill="#95959f" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10.5">apps/desktop · Electron 44</text>
+    <text x="16" y="58" fill="#5cb8eb" font-size="10">sandbox + contextIsolation + IPC token</text>
+
+    <rect x="288" y="0" width="272" height="68" rx="10" fill="#18181b" stroke="#2c2c33"/>
+    <text x="304" y="25" fill="#f2f2f3" font-size="13.5" font-weight="600">Local Studio Web UI</text>
+    <text x="304" y="43" fill="#95959f" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10.5">apps/local-runtime · 127.0.0.1:0</text>
+    <text x="304" y="58" fill="#a8a8b2" font-size="10">Inline media · Point-at-Frame · Scopes</text>
+
+    <rect x="576" y="0" width="268" height="68" rx="10" fill="#18181b" stroke="#2c2c33"/>
+    <text x="592" y="25" fill="#f2f2f3" font-size="13.5" font-weight="600">Motion Studio CLI</text>
+    <text x="592" y="43" fill="#95959f" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10.5">apps/cli · produce / render / repair</text>
+    <text x="592" y="58" fill="#a8a8b2" font-size="10">doctor · assets · editorial · interchange</text>
+
+    <rect x="860" y="0" width="268" height="68" rx="10" fill="#18181b" stroke="#2c2c33" stroke-dasharray="5 3"/>
+    <text x="876" y="25" fill="#f2f2f3" font-size="13.5" font-weight="600">External MCP Hosts</text>
+    <text x="876" y="43" fill="#95959f" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10.5">adapters/opencode · stdio / HTTP</text>
+    <text x="876" y="58" fill="#a8a8b2" font-size="10">Optional OpenCode V2 or MCP clients</text>
+  </g>
+
+  <!-- Band label 2 + clear connector rail -->
+  <g stroke="#5cb8eb" stroke-opacity="0.55" stroke-width="1.4" marker-end="url(#arr)">
+    <line x1="172" y1="156" x2="172" y2="184"/>
+    <line x1="460" y1="156" x2="460" y2="184"/>
+    <line x1="746" y1="156" x2="746" y2="184"/>
+    <line x1="1030" y1="156" x2="1030" y2="184"/>
+  </g>
+  <rect x="36" y="186" width="1128" height="22" rx="5" fill="#131316"/>
+  <text x="48" y="201" fill="#95959f" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10.5" letter-spacing="0.8">CORE GOVERNANCE &amp; FIRST-PARTY HARNESS</text>
+
+  <!-- Row 2: Core Plane -->
+  <g transform="translate(36, 212)" font-family="Segoe UI, system-ui, sans-serif">
+    <rect x="0" y="0" width="1128" height="72" rx="12" fill="#131316" stroke="#5cb8eb" stroke-opacity="0.4" stroke-width="1.3"/>
+
+    <rect x="14" y="12" width="268" height="48" rx="8" fill="#1d2a33" stroke="#5cb8eb" stroke-opacity="0.55"/>
+    <text x="148" y="33" text-anchor="middle" fill="#e6f5fd" font-size="12.5" font-weight="700">Canonical Video IR</text>
+    <text x="148" y="49" text-anchor="middle" fill="#9cd3f2" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10">schemaVersion · int frames · SHA-256</text>
+
+    <rect x="296" y="12" width="268" height="48" rx="8" fill="#18181b" stroke="#2c2c33"/>
+    <text x="430" y="33" text-anchor="middle" fill="#f2f2f3" font-size="12.5" font-weight="600">Agent Harness</text>
+    <text x="430" y="49" text-anchor="middle" fill="#a8a8b2" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10">15 agent roles · 16 skills · custom APIs</text>
+
+    <rect x="578" y="12" width="268" height="48" rx="8" fill="#18181b" stroke="#2c2c33"/>
+    <text x="712" y="33" text-anchor="middle" fill="#f2f2f3" font-size="12.5" font-weight="600">Approval &amp; Security Gate</text>
+    <text x="712" y="49" text-anchor="middle" fill="#48c796" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10">Ed25519 digest-bound · secret store</text>
+
+    <rect x="860" y="12" width="254" height="48" rx="8" fill="#18181b" stroke="#2c2c33"/>
+    <text x="987" y="33" text-anchor="middle" fill="#f2f2f3" font-size="12.5" font-weight="600">Orchestrator &amp; Router</text>
+    <text x="987" y="49" text-anchor="middle" fill="#eab346" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10">per-layer routing · selective undo</text>
+  </g>
+
+  <!-- Band label 3 + clear connector rail -->
+  <g stroke="#5cb8eb" stroke-opacity="0.55" stroke-width="1.4" marker-end="url(#arr)">
+    <line x1="143" y1="284" x2="143" y2="310"/>
+    <line x1="371" y1="284" x2="371" y2="310"/>
+    <line x1="600" y1="284" x2="600" y2="310"/>
+    <line x1="829" y1="284" x2="829" y2="310"/>
+    <line x1="1057" y1="284" x2="1057" y2="310"/>
+  </g>
+  <rect x="36" y="312" width="1128" height="22" rx="5" fill="#131316"/>
+  <text x="48" y="327" fill="#95959f" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10.5" letter-spacing="0.8">5 STDIO MCP SERVICES + HTTP /MCP  (117 GOVERNED STUDIO TOOLS)</text>
+
+  <!-- Row 3: 5 MCP Servers -->
+  <g transform="translate(36, 338)" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace">
+    <rect x="0" y="0" width="214" height="58" rx="9" fill="#18181b" stroke="#5cb8eb" stroke-opacity="0.5"/>
+    <text x="107" y="24" text-anchor="middle" fill="#5cb8eb" font-size="11.5" font-weight="700">motion-studio</text>
+    <text x="107" y="43" text-anchor="middle" fill="#a8a8b2" font-size="10">56 video.* + 8 render.*</text>
+
+    <rect x="228" y="0" width="214" height="58" rx="9" fill="#18181b" stroke="#2c2c33"/>
+    <text x="335" y="24" text-anchor="middle" fill="#f2f2f3" font-size="11.5" font-weight="600">effectcraft</text>
+    <text x="335" y="43" text-anchor="middle" fill="#95959f" font-size="10">Official Storytold CLI</text>
+
+    <rect x="456" y="0" width="216" height="58" rx="9" fill="#18181b" stroke="#eab346" stroke-opacity="0.5"/>
+    <text x="564" y="24" text-anchor="middle" fill="#eab346" font-size="10.8" font-weight="700">motion-studio-effectcraft</text>
+    <text x="564" y="43" text-anchor="middle" fill="#a8a8b2" font-size="10">25 effectcraft.* tools</text>
+
+    <rect x="686" y="0" width="214" height="58" rx="9" fill="#18181b" stroke="#2c2c33"/>
+    <text x="793" y="24" text-anchor="middle" fill="#f2f2f3" font-size="11.5" font-weight="600">filmcraft</text>
+    <text x="793" y="43" text-anchor="middle" fill="#95959f" font-size="10">Official Storytold CLI</text>
+
+    <rect x="914" y="0" width="214" height="58" rx="9" fill="#18181b" stroke="#48c796" stroke-opacity="0.5"/>
+    <text x="1021" y="24" text-anchor="middle" fill="#48c796" font-size="10.8" font-weight="700">motion-studio-filmcraft</text>
+    <text x="1021" y="43" text-anchor="middle" fill="#a8a8b2" font-size="10">28 filmcraft.* tools</text>
+  </g>
+
+  <!-- Band label 4 + clear connector rail -->
+  <g stroke="#48c796" stroke-opacity="0.55" stroke-width="1.4" marker-end="url(#arr-mint)">
+    <line x1="200" y1="396" x2="200" y2="422"/>
+    <line x1="600" y1="396" x2="600" y2="422"/>
+    <line x1="1000" y1="396" x2="1000" y2="422"/>
+  </g>
+  <rect x="36" y="424" width="1128" height="22" rx="5" fill="#131316"/>
+  <text x="48" y="439" fill="#95959f" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="10.5" letter-spacing="0.8">RENDER, 3D, COMPOSITING &amp; EDITORIAL ENGINES  (FIXED ARGV · SHELL: FALSE)</text>
+
+  <!-- Row 4: Render & Craft Engines -->
+  <g transform="translate(36, 450)" font-family="Segoe UI, system-ui, sans-serif">
+    <rect x="0" y="0" width="180" height="54" rx="8" fill="#18181b" stroke="#5cb8eb" stroke-opacity="0.4"/>
+    <text x="90" y="24" text-anchor="middle" fill="#f2f2f3" font-size="12" font-weight="600">motion-render@1.1</text>
+    <text x="90" y="41" text-anchor="middle" fill="#5cb8eb" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="9.5">CDP · GSAP · Canvas</text>
+
+    <rect x="190" y="0" width="180" height="54" rx="8" fill="#18181b" stroke="#eab346" stroke-opacity="0.4"/>
+    <text x="280" y="24" text-anchor="middle" fill="#f2f2f3" font-size="12" font-weight="600">EffectCraft</text>
+    <text x="280" y="41" text-anchor="middle" fill="#eab346" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="9.5">VFX · Comps · Templates</text>
+
+    <rect x="380" y="0" width="180" height="54" rx="8" fill="#18181b" stroke="#48c796" stroke-opacity="0.4"/>
+    <text x="470" y="24" text-anchor="middle" fill="#f2f2f3" font-size="12" font-weight="600">FilmCraft</text>
+    <text x="470" y="41" text-anchor="middle" fill="#48c796" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="9.5">Editorial · Color · Mix</text>
+
+    <rect x="570" y="0" width="180" height="54" rx="8" fill="#18181b" stroke="#2c2c33"/>
+    <text x="660" y="24" text-anchor="middle" fill="#f2f2f3" font-size="12" font-weight="600">Blender + Three.js</text>
+    <text x="660" y="41" text-anchor="middle" fill="#a8a8b2" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="9.5">3D · GP Rigs · WebGL</text>
+
+    <rect x="760" y="0" width="180" height="54" rx="8" fill="#18181b" stroke="#2c2c33" stroke-dasharray="4 3"/>
+    <text x="850" y="24" text-anchor="middle" fill="#f2f2f3" font-size="12" font-weight="600">Sculta (opt-in)</text>
+    <text x="850" y="41" text-anchor="middle" fill="#95959f" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="9.5">sculta-3d@0.6.0 · CAD</text>
+
+    <rect x="950" y="0" width="178" height="54" rx="8" fill="#18181b" stroke="#2c2c33"/>
+    <text x="1039" y="24" text-anchor="middle" fill="#f2f2f3" font-size="12" font-weight="600">FFmpeg / FFprobe</text>
+    <text x="1039" y="41" text-anchor="middle" fill="#a8a8b2" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="9.5">Encode · Mux · Probe</text>
+  </g>
+
+  <!-- Row 5: QA, Scopes & Delivery Footer Bar -->
+  <g transform="translate(36, 518)" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="11">
+    <rect width="1128" height="44" rx="9" fill="#13221c" stroke="#48c796" stroke-opacity="0.4"/>
+    <circle cx="24" cy="22" r="5" fill="#48c796"/>
+    <text x="40" y="26" fill="#cff6e7" font-weight="600">EVIDENCE &amp; DELIVERY</text>
+    <text x="218" y="26" fill="#a8a8b2">Claims Assertions   ·   Waveform / RGB Parade / Vectorscope   ·   Bounded Repair   ·   FCPXML 1.10   ·   SHA-256 Receipts</text>
+  </g>
+</svg>

@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 210" width="1200" height="210" role="img" aria-labelledby="ms-pipe-title ms-pipe-desc">
+  <title id="ms-pipe-title">Motion Studio Production Workflow</title>
+  <desc id="ms-pipe-desc">Six-stage deterministic production pipeline from Brief and Doctor check through Final Delivery with SHA-256 receipts.</desc>
+  <defs>
+    <marker id="pa" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#5cb8eb" fill-opacity="0.8"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="210" rx="16" fill="#0d0d10" stroke="#2c2c33" stroke-width="1.5"/>
+  <text x="32" y="34" fill="#f2f2f3" font-family="Segoe UI Variable Display, Segoe UI, system-ui, sans-serif" font-size="16.5" font-weight="700">End-to-End Production Workflow</text>
+  <text x="312" y="34" fill="#95959f" font-family="Cascadia Code, ui-monospace, Menlo, Consolas, monospace" font-size="11">implemented  →  CI verified  →  runtime verified  →  production accepted</text>
+
+  <g transform="translate(32, 56)" font-family="Segoe UI, system-ui, sans-serif">
+    <!-- Step 1 -->
+    <rect x="0" y="0" width="170" height="122" rx="10" fill="#18181b" stroke="#2c2c33"/>
+    <rect x="14" y="14" width="32" height="20" rx="5" fill="#5cb8eb" fill-opacity="0.18"/>
+    <text x="30" y="28" text-anchor="middle" fill="#5cb8eb" font-family="Cascadia Code, ui-monospace, monospace" font-size="11" font-weight="700">01</text>
+    <text x="14" y="58" fill="#f2f2f3" font-size="13.5" font-weight="700">Brief &amp; Preflight</text>
+    <text x="14" y="78" fill="#a8a8b2" font-size="11">Inspect specs, fonts,</text>
+    <text x="14" y="94" fill="#a8a8b2" font-size="11">installed CLIs &amp; tools</text>
+    <text x="14" y="111" fill="#5cb8eb" font-family="Cascadia Code, ui-monospace, monospace" font-size="10">doctor.mjs</text>
+
+    <line x1="172" y1="61" x2="190" y2="61" stroke="#5cb8eb" stroke-opacity="0.7" stroke-width="1.5" marker-end="url(#pa)"/>
+
+    <!-- Step 2 -->
+    <rect x="193" y="0" width="170" height="122" rx="10" fill="#18181b" stroke="#2c2c33"/>
+    <rect x="207" y="14" width="32" height="20" rx="5" fill="#5cb8eb" fill-opacity="0.18"/>
+    <text x="223" y="28" text-anchor="middle" fill="#5cb8eb" font-family="Cascadia Code, ui-monospace, monospace" font-size="11" font-weight="700">02</text>
+    <text x="207" y="58" fill="#f2f2f3" font-size="13.5" font-weight="700">Canonical IR</text>
+    <text x="207" y="78" fill="#a8a8b2" font-size="11">Build &amp; validate scenes,</text>
+    <text x="207" y="94" fill="#a8a8b2" font-size="11">integer frames &amp; safe zones</text>
+    <text x="207" y="111" fill="#5cb8eb" font-family="Cascadia Code, ui-monospace, monospace" font-size="10">validate-project</text>
+
+    <line x1="365" y1="61" x2="383" y2="61" stroke="#5cb8eb" stroke-opacity="0.7" stroke-width="1.5" marker-end="url(#pa)"/>
+
+    <!-- Step 3 -->
+    <rect x="386" y="0" width="170" height="122" rx="10" fill="#18181b" stroke="#2c2c33"/>
+    <rect x="400" y="14" width="32" height="20" rx="5" fill="#eab346" fill-opacity="0.18"/>
+    <text x="416" y="28" text-anchor="middle" fill="#eab346" font-family="Cascadia Code, ui-monospace, monospace" font-size="11" font-weight="700">03</text>
+    <text x="400" y="58" fill="#f2f2f3" font-size="13.5" font-weight="700">Route Engines</text>
+    <text x="400" y="78" fill="#a8a8b2" font-size="11">Assign layers to 2D CDP,</text>
+    <text x="400" y="94" fill="#a8a8b2" font-size="11">EffectCraft, Blender or 3D</text>
+    <text x="400" y="111" fill="#eab346" font-family="Cascadia Code, ui-monospace, monospace" font-size="10">engine-router</text>
+
+    <line x1="558" y1="61" x2="576" y2="61" stroke="#5cb8eb" stroke-opacity="0.7" stroke-width="1.5" marker-end="url(#pa)"/>
+
+    <!-- Step 4 -->
+    <rect x="579" y="0" width="170" height="122" rx="10" fill="#18181b" stroke="#2c2c33"/>
+    <rect x="593" y="14" width="32" height="20" rx="5" fill="#f07b7b" fill-opacity="0.18"/>
+    <text x="609" y="28" text-anchor="middle" fill="#f07b7b" font-family="Cascadia Code, ui-monospace, monospace" font-size="11" font-weight="700">04</text>
+    <text x="593" y="58" fill="#f2f2f3" font-size="13.5" font-weight="700">Assets &amp; Audio</text>
+    <text x="593" y="78" fill="#a8a8b2" font-size="11">Rights scan, narration,</text>
+    <text x="593" y="94" fill="#a8a8b2" font-size="11">13 SFX presets &amp; beds</text>
+    <text x="593" y="111" fill="#f07b7b" font-family="Cascadia Code, ui-monospace, monospace" font-size="10">Fish / local VO</text>
+
+    <line x1="751" y1="61" x2="769" y2="61" stroke="#5cb8eb" stroke-opacity="0.7" stroke-width="1.5" marker-end="url(#pa)"/>
+
+    <!-- Step 5 -->
+    <rect x="772" y="0" width="170" height="122" rx="10" fill="#18181b" stroke="#2c2c33"/>
+    <rect x="786" y="14" width="32" height="20" rx="5" fill="#48c796" fill-opacity="0.18"/>
+    <text x="802" y="28" text-anchor="middle" fill="#48c796" font-family="Cascadia Code, ui-monospace, monospace" font-size="11" font-weight="700">05</text>
+    <text x="786" y="58" fill="#f2f2f3" font-size="13.5" font-weight="700">Render &amp; QA</text>
+    <text x="786" y="78" fill="#a8a8b2" font-size="11">No timeout cap, scopes,</text>
+    <text x="786" y="94" fill="#a8a8b2" font-size="11">claims &amp; bounded repair</text>
+    <text x="786" y="111" fill="#48c796" font-family="Cascadia Code, ui-monospace, monospace" font-size="10">render.check_health</text>
+
+    <line x1="944" y1="61" x2="962" y2="61" stroke="#5cb8eb" stroke-opacity="0.7" stroke-width="1.5" marker-end="url(#pa)"/>
+
+    <!-- Step 6 -->
+    <rect x="965" y="0" width="171" height="122" rx="10" fill="#13221c" stroke="#48c796" stroke-opacity="0.5"/>
+    <rect x="979" y="14" width="32" height="20" rx="5" fill="#48c796" fill-opacity="0.22"/>
+    <text x="995" y="28" text-anchor="middle" fill="#48c796" font-family="Cascadia Code, ui-monospace, monospace" font-size="11" font-weight="700">06</text>
+    <text x="979" y="58" fill="#f2f2f3" font-size="13.5" font-weight="700">Craft &amp; Deliver</text>
+    <text x="979" y="78" fill="#cff6e7" font-size="11">EffectCraft → FilmCraft</text>
+    <text x="979" y="94" fill="#cff6e7" font-size="11">master, stems &amp; FCPXML</text>
+    <text x="979" y="111" fill="#48c796" font-family="Cascadia Code, ui-monospace, monospace" font-size="10">SHA-256 receipts</text>
+  </g>
+</svg>
