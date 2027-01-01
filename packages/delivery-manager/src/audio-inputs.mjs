@@ -60,6 +60,7 @@ async function toAudioInputs(project, projectFile, clip = null) {
         kind: cue.kind || cue.role || 'audio',
         offsetSeconds: cueStart * secondsPerFrame,
         volume: cue.volume ?? 1,
+        ...(Number.isInteger(cue.sourceInFrames) && cue.sourceInFrames > 0 ? { sourceInSeconds: cue.sourceInFrames * secondsPerFrame } : {}),
         ...(cue.durationFrames === undefined ? {} : { durationSeconds: cue.durationFrames * secondsPerFrame }),
         ...(cue.fadeInFrames === undefined ? {} : { fadeInSeconds: cue.fadeInFrames * secondsPerFrame }),
         ...(cue.fadeOutFrames === undefined ? {} : { fadeOutSeconds: cue.fadeOutFrames * secondsPerFrame }),
@@ -76,11 +77,13 @@ async function toAudioInputs(project, projectFile, clip = null) {
     const playedFrames = fromFrame - cueStart;
     const fadeInFrames = Math.max(0, Math.min(Number(cue.fadeInFrames ?? 0) - playedFrames, clippedFrames));
     const fadeOutFrames = Math.max(0, Math.min(Number(cue.fadeOutFrames ?? 0) - Math.max(0, cueEnd - toFrame), clippedFrames - fadeInFrames));
+    const baseSourceIn = Number.isInteger(cue.sourceInFrames) && cue.sourceInFrames > 0 ? cue.sourceInFrames : 0;
     result.push({
       path: file,
       kind: cue.kind || cue.role || 'audio',
       offsetSeconds: (fromFrame - clip.startFrame) * secondsPerFrame,
       volume: cue.volume ?? 1,
+      ...(baseSourceIn + playedFrames > 0 ? { sourceInSeconds: (baseSourceIn + playedFrames) * secondsPerFrame } : {}),
       durationSeconds: clippedFrames * secondsPerFrame,
       ...(fadeInFrames > 0 ? { fadeInSeconds: fadeInFrames * secondsPerFrame } : {}),
       ...(fadeOutFrames > 0 ? { fadeOutSeconds: fadeOutFrames * secondsPerFrame } : {}),

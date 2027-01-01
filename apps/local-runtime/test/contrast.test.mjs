@@ -50,12 +50,12 @@ function contrast(a, b) {
 
 test('Studio dark and light CSS tokens meet WCAG AA (4.5:1) across all surfaces and soft status tags', async () => {
   const css = await readFile(cssPath, 'utf8');
-  const dark = parseBlockVars(css, ':root');
-  const light = parseBlockVars(css, 'body[data-theme="light"]');
+  const light = parseBlockVars(css, ':root');
+  const dark = parseBlockVars(css, 'body[data-theme="dark"]');
   const surfaces = ['--canvas', '--sidebar', '--elevated', '--surface-2', '--hover'];
   const textTokens = ['--text', '--text-2', '--text-3', '--accent', '--ok', '--warn', '--err'];
 
-  for (const [themeName, tokens] of [['dark', dark], ['light', light]]) {
+  for (const [themeName, tokens] of [['light', light], ['dark', dark]]) {
     for (const fgKey of textTokens) {
       const fg = hexToRgb(tokens[fgKey]);
       for (const bgKey of surfaces) {

@@ -69,7 +69,7 @@ function startLocalRuntime() {
     let output = '';
     const timer = setTimeout(() => {
       reject(new Error('Motion Studio local runtime timed out starting.\n' + output.slice(-600)));
-    }, 15_000);
+    }, 45_000);
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
@@ -151,11 +151,11 @@ function createWindow(origin) {
     height: 900,
     minWidth: 920,
     minHeight: 620,
-    backgroundColor: '#0d0d0f',
+    backgroundColor: '#ffffff',
     show: false,
     ...(existsSync(ICON_PATH) ? { icon: ICON_PATH } : {}),
     ...(process.platform === 'win32'
-      ? { titleBarStyle: 'hidden', titleBarOverlay: { color: '#0d0d0f', symbolColor: '#a1a1aa', height: 40 } }
+      ? { titleBarStyle: 'hidden', titleBarOverlay: { color: '#ffffff', symbolColor: '#141413', height: 48 } }
       : process.platform === 'darwin'
         ? { titleBarStyle: 'hiddenInset' }
         : {}),
@@ -216,6 +216,20 @@ function registerIpc() {
     });
     return result.canceled ? null : (result.filePaths[0] || null);
   });
+  ipcMain.handle('ms:pick-model-file', async event => {
+    const senderUrl = event.senderFrame?.url || '';
+    if (!runtimeOrigin || !senderUrl.startsWith(runtimeOrigin)) {
+      throw new Error('Unauthorized IPC origin.');
+    }
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select local model file',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Model Weights & Archives', extensions: ['onnx', 'safetensors', 'bin', 'gguf', 'pt', 'pth', 'ckpt', 'npz', 'zip', 'tar', 'gz', 'tgz', 'model'] }
+      ]
+    });
+    return result.canceled ? null : (result.filePaths[0] || null);
+  });
   ipcMain.handle('ms:app-info', () => ({
     name: APP_NAME,
     version: app.getVersion(),
@@ -223,6 +237,21 @@ function registerIpc() {
     arch: process.arch,
     isPackaged: app.isPackaged
   }));
+  ipcMain.handle('ms:set-titlebar-theme', (event, theme) => {
+    const senderUrl = event.senderFrame?.url || '';
+    if (!runtimeOrigin || !senderUrl.startsWith(runtimeOrigin)) {
+      throw new Error('Unauthorized IPC origin.');
+    }
+    if (process.platform === 'win32' && mainWindow && typeof mainWindow.setTitleBarOverlay === 'function') {
+      const dark = theme === 'dark';
+      mainWindow.setTitleBarOverlay({
+        color: dark ? '#111110' : '#ffffff',
+        symbolColor: dark ? '#d4d4ce' : '#141413',
+        height: 48
+      });
+    }
+    return { ok: true };
+  });
 }
 
 const gotLock = app.requestSingleInstanceLock();

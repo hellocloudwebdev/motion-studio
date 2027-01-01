@@ -3,7 +3,7 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os';
 import path from 'node:path';
 
-// Phase 5: Configurable Agent Profiles (7 built-in specialist roles + custom
+// Phase 5: Configurable Agent Profiles (11 built-in specialist roles incl. 4 voice/audio + custom
 // user-defined profiles persisted atomically to agent-profiles.json, mode 0600).
 // Profiles never override platform security or secret handling rules.
 
@@ -15,7 +15,8 @@ const ALLOWED_CAPABILITIES = new Set([
   'compositing', 'vfx', 'tracking', 'roto', 'advanced-typography',
   '3d', 'simulation', 'product-visualization', 'camera-animation', 'lighting',
   'webgl', 'shader', 'procedural-3d', 'timeline-editing', 'audio-assembly',
-  'captions', 'color', 'export', 'media-probe', 'qa', 'planning'
+  'captions', 'color', 'export', 'media-probe', 'qa', 'planning',
+  'voice-directing', 'voice-casting', 'narration', 'pronunciation', 'local-tts', 'audio-qa'
 ]);
 
 export const BUILTIN_AGENT_PROFILES = Object.freeze([
@@ -87,6 +88,46 @@ export const BUILTIN_AGENT_PROFILES = Object.freeze([
     preferredSkills: ['qa-and-repair'],
     capabilities: ['qa', 'media-probe', 'captions'],
     instructions: 'Distinguish hard deterministic failures from advisory creative notes. Never waive rights review, checksums, timing mismatches, or missing media checks.',
+    builtin: true
+  }),
+  Object.freeze({
+    id: 'voice-director',
+    name: 'Voice Director',
+    description: 'Directs expressive voice delivery, pacing, pauses, emotion cues, and EN/HI/Hinglish code-switching.',
+    defaultMode: 'plan',
+    preferredSkills: ['voice-direction', 'video-production'],
+    capabilities: ['planning', 'voice-directing', 'narration', 'captions'],
+    instructions: 'Assign canonical emotions and pauses per beat while preserving original author script verbatim for captions. Flag unsupported provider controls explicitly.',
+    builtin: true
+  }),
+  Object.freeze({
+    id: 'voice-casting',
+    name: 'Voice Casting',
+    description: 'Searches the unified Voice Library, checks language compatibility, and manages locked character voice profiles.',
+    defaultMode: 'plan',
+    preferredSkills: ['voice-direction', 'providers-and-models'],
+    capabilities: ['voice-casting', 'planning', 'local-tts'],
+    instructions: 'Cast compatible voices across cloud and local providers. Always require digest-bound producer approval before changing a locked character voice.',
+    builtin: true
+  }),
+  Object.freeze({
+    id: 'narration',
+    name: 'Narration Producer',
+    description: 'Manages pronunciation dictionaries, multilingual segmentation, and idempotent TTS jobs.',
+    defaultMode: 'build',
+    preferredSkills: ['voice-direction', 'local-tts', 'providers-and-models'],
+    capabilities: ['narration', 'pronunciation', 'local-tts', 'audio-assembly'],
+    instructions: 'Apply layered pronunciation dictionaries without mutating original scripts, avoid duplicate billing via idempotency keys, and regenerate only changed segments.',
+    builtin: true
+  }),
+  Object.freeze({
+    id: 'audio-qa',
+    name: 'Audio QA Reviewer',
+    description: 'Audits loudness, true peak, clipping, silence gaps, WPM pace, truncation, and voice continuity.',
+    defaultMode: 'plan',
+    preferredSkills: ['qa-and-repair', 'voice-direction'],
+    capabilities: ['audio-qa', 'qa', 'media-probe'],
+    instructions: 'Verify -24 to -12 LUFS, <= -1.0 dBTP, zero clipping, 90-225 WPM speaking pace, and zero VOICE_IDENTITY_DRIFT across scenes.',
     builtin: true
   })
 ]);

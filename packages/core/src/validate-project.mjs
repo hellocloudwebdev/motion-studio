@@ -349,4 +349,6 @@ function validateAudioCue(cue, at, issues, durationFrames, assets) {
   for (const field of ['fadeInFrames', 'fadeOutFrames']) if (cue[field] !== undefined && (!Number.isInteger(cue[field]) || cue[field] < 0 || cue.durationFrames !== undefined && cue[field] > cue.durationFrames)) issues.push(issue('INVALID_AUDIO_FADE', at + '.' + field, field + ' must be a non-negative integer no longer than the cue duration.'));
   if (Number.isInteger(cue.durationFrames) && (cue.fadeInFrames || 0) + (cue.fadeOutFrames || 0) > cue.durationFrames) issues.push(issue('AUDIO_FADES_OVERLAP', at, 'fadeInFrames and fadeOutFrames cannot exceed the cue duration when combined.'));
   if (cue.duckAgainstNarration !== undefined && typeof cue.duckAgainstNarration !== 'boolean') issues.push(issue('INVALID_AUDIO_DUCKING', at + '.duckAgainstNarration', 'duckAgainstNarration must be boolean.'));
+  if (cue.sourceInFrames !== undefined && (!Number.isInteger(cue.sourceInFrames) || cue.sourceInFrames < 0)) issues.push(issue('INVALID_AUDIO_SOURCE_IN', at + '.sourceInFrames', 'sourceInFrames must be a non-negative integer frame count.'));
+  if (cue.characterId !== undefined && (typeof cue.characterId !== 'string' || !cue.characterId.trim())) issues.push(issue('INVALID_AUDIO_CHARACTER_ID', at + '.characterId', 'characterId must be a non-empty string when provided.'));
 }

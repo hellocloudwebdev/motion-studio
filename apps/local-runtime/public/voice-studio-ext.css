@@ -1,0 +1,23 @@
+/* Modular Voice & Audio Studio modal/panel (pure DOM, zero innerHTML). */
+.vs-dialog {
+  width: min(760px, 94vw);
+  max-height: 85vh;
+  background: var(--elevated);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  padding: 0;
+  box-shadow: var(--shadow-dialog);
+  overflow: hidden;
+}
+.vs-dialog::backdrop { background: var(--backdrop); }
+.vs-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--line); }
+.vs-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.vs-body { padding: 14px 18px 18px; overflow-y: auto; max-height: calc(85vh - 58px); display: flex; flex-direction: column; gap: 12px; }
+.vs-tabs { display: inline-flex; gap: 3px; padding: 3px; border-radius: var(--r-md); background: var(--sidebar); border: 1px solid var(--line); align-self: flex-start; }
+.vs-tab { height: 26px; padding: 0 11px; border-radius: var(--r-sm); font-size: 12.25px; color: var(--text-2); }
+.vs-tab.active { background: var(--hover); color: var(--text); font-weight: 600; }
+.vs-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.vs-row input, .vs-row select { height: 30px; font-size: 12.25px; }
+.vs-card { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--sidebar); display: flex; flex-direction: column; gap: 4px; font-size: 12.25px; }
+.vs-meta { font-family: var(--font-mono); font-size: 11px; color: var(--text-3); }

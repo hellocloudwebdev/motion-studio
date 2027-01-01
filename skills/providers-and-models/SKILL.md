@@ -12,7 +12,7 @@ Configured via the loopback Studio UI (`/settings` with `MOTION_STUDIO_TOKEN`) o
 - `image-search` (Pexels opt-in or custom endpoint)
 - `video-gen` (local animated-gradient MP4/WebM default or custom HTTPS/loopback endpoint)
 - `video-search` (Pexels opt-in behind `MOTION_STUDIO_ENABLE_STOCK_SEARCH=true` + `PEXELS_API_KEY`)
-- `audio` (default Fish Audio direct `https://api.fish.audio`, `--speech-provider local` offline fallback, custom `baseUrl`, `api` or Streamable HTTP `mcp` transport, `auto`/`api-key`/`bearer`/local-only `none` auth)
+- `audio` (default Fish Audio `s3-pro-free` direct `https://api.fish.audio`, supports `s3-pro`, `drama-3`, `s2.1-pro`, voice library search via `list_voices` / `GET /model`, inline `[emotion]` cues, `prosody.speed`/`volume`, `temperature`/`topP`, `--speech-provider local` offline fallback, custom `baseUrl`, `api` or Streamable HTTP `mcp` transport, `auto`/`api-key`/`bearer`/local-only `none` auth)
 - `web-search` (opt-in custom endpoint; never leaks credentials on override)
 
 ## Security Rules
@@ -20,7 +20,7 @@ Configured via the loopback Studio UI (`/settings` with `MOTION_STUDIO_TOKEN`) o
 - All custom URLs must pass `validateProviderUrl()` (HTTPS or loopback `127.0.0.1`/`localhost`/`::1`; cloud metadata SSRF blocked).
 - Paid providers stay opt-in; never incur spend without explicit producer approval.
 
-## Optional Audio, Music & Voice Models (`/models`)
+## Optional Audio & Voice Models (`/models`)
 Managed by `packages/orchestrator/src/model-catalog.mjs` — **zero large models installed by default**:
-- Built-in local synth (`local-synth-builtin`) is always ready offline.
-- Opt-in downloads: `musicgen-small`, `musicgen-medium`, `ace-step-1-5`, `stable-audio-open-1-0`, `kokoro-82m-filmcraft` (`installedByDefault: false`), plus user-added custom HTTPS models (SHA-256 verified).
+- Single default opt-in download: `kokoro-82m-filmcraft` (`335 MB`, `Apache-2.0`, `installedByDefault: false`).
+- Custom models can be uploaded or imported directly from the user's PC (`.onnx`, `.safetensors`, `.bin`, `.gguf`, `.pt`, `.pth`, `.ckpt`, `.npz`, `.zip`, `.tar`, `.gz`, `.tgz`, `.model`; streamed with SHA-256 verification and `0600` atomic copy under `~/.motion-studio-models/<id>/`), or registered via a custom HTTPS download URL.

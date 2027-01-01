@@ -7,12 +7,14 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   generateFishAudioSpeech,
+  listFishAudioVoices,
   resolveFishAudioOptions,
   resolveFishAudioConfig,
   normalizeFishAudioEndpointUrl,
   extractMcpAudioBytes,
   FISH_AUDIO_DEFAULT_BASE_URL,
   FISH_AUDIO_DEFAULT_MODEL,
+  FISH_AUDIO_MODELS,
   FISH_AUDIO_DEFAULT_MCP_TOOL,
   FISH_AUDIO_TERMS_NOTE
 } from './fish-audio.mjs';
@@ -57,6 +59,8 @@ function errorResponse(status, message) {
 }
 
 test('resolves Fish Audio credentials from the environment and requires a key', () => {
+  assert.equal(FISH_AUDIO_DEFAULT_MODEL, 's3-pro-free');
+  assert.ok(FISH_AUDIO_MODELS.includes('s3-pro') && FISH_AUDIO_MODELS.includes('drama-3'));
   assert.throws(() => resolveFishAudioOptions({}), /FISH_AUDIO_API_KEY \(or FISH_API_KEY\) is required/);
   assert.throws(() => resolveFishAudioOptions({ FISH_API_KEY: ' ' }), /FISH_AUDIO_API_KEY \(or FISH_API_KEY\) is required/);
   assert.deepEqual(resolveFishAudioOptions({ FISH_AUDIO_API_KEY: TEST_API_KEY }), { apiKey: TEST_API_KEY, model: FISH_AUDIO_DEFAULT_MODEL, voiceId: undefined });
@@ -254,4 +258,94 @@ test('supports custom baseUrl with authMode none, secretStore bearer fallback, a
     assert.equal(generated.project.assets[0].metadata.authMode, 'none');
     assert.equal(generated.project.assets[0].metadata.providerFreeTier, false);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('supports expressive emotion tags, prosody volume, temperature, and topP with bounds checks', async t => {
+  if (!ffmpegAvailable()) { t.skip('This runner does not have its platform FFmpeg tools installed.'); return; }
+  const root = await mkdtemp(path.join(os.tmpdir(), 'motion-speech-fish-expr-'));
+  try {
+    const out = path.join(root, 'assets', 'narration', 'expr.wav');
+    await assert.rejects(generateFishAudioSpeech('Bad.', { projectRoot: root, outputPath: out, apiKey: TEST_API_KEY, volume: 25, fetchImpl: async () => audioResponse(wavBytes()) }), /prosody volume/);
+    await assert.rejects(generateFishAudioSpeech('Bad.', { projectRoot: root, outputPath: out, apiKey: TEST_API_KEY, temperature: 1.5, fetchImpl: async () => audioResponse(wavBytes()) }), /temperature/);
+    await assert.rejects(generateFishAudioSpeech('Bad.', { projectRoot: root, outputPath: out, apiKey: TEST_API_KEY, topP: -0.1, fetchImpl: async () => audioResponse(wavBytes()) }), /topP/);
+    await assert.rejects(generateFishAudioSpeech('Bad.', { projectRoot: root, outputPath: out, apiKey: TEST_API_KEY, emotion: 'bad\n[script]', fetchImpl: async () => audioResponse(wavBytes()) }), /emotion tag/);
+
+    const sent = [];
+    const receipt = await generateFishAudioSpeech('Look at this!', {
+      projectRoot: root,
+      outputPath: out,
+      apiKey: TEST_API_KEY,
+      model: 'drama-3',
+      voiceId: 'voice-abc-123',
+      speed: 1.1,
+      volume: 2,
+      emotion: 'excited',
+      temperature: 0.7,
+      topP: 0.85,
+      fetchImpl: async (url, options) => { sent.push({ url, options }); return audioResponse(wavBytes()); }
+    });
+    assert.equal(sent[0].options.headers.model, 'drama-3');
+    assert.deepEqual(JSON.parse(sent[0].options.body), {
+      text: '[excited] Look at this!',
+      format: 'wav',
+      sample_rate: 44100,
+      reference_id: 'voice-abc-123',
+      prosody: { speed: 1.1, volume: 2 },
+      temperature: 0.7,
+      top_p: 0.85
+    });
+    assert.equal(receipt.emotion, 'excited');
+    assert.equal(receipt.volume, 2);
+    assert.equal(receipt.temperature, 0.7);
+    assert.equal(receipt.topP, 0.85);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('listFishAudioVoices queries GET /model cleanly and sanitizes voice records', async () => {
+  await assert.rejects(listFishAudioVoices({ env: {}, fetchImpl: async () => { throw new Error('must not call'); } }), /FISH_AUDIO_API_KEY/);
+  const calls = [];
+  const res = await listFishAudioVoices({
+    query: 'Hindi narrator',
+    language: 'hi',
+    self: true,
+    sortBy: 'task_count',
+    pageSize: 5,
+    apiKey: TEST_API_KEY,
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      return new Response(JSON.stringify({
+        total: 1,
+        items: [{
+          _id: 'abc123',
+          title: 'Warm Hindi Storyteller',
+          languages: ['hi', 'en'],
+          tags: ['narration', 'warm'],
+          author: { nickname: 'Creator' },
+          like_count: 42,
+          task_count: 900,
+          visibility: 'private'
+        }]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+  const parsed = new URL(calls[0].url);
+  assert.equal(parsed.origin + parsed.pathname, 'https://api.fish.audio/model');
+  assert.equal(parsed.searchParams.get('title'), 'Hindi narrator');
+  assert.equal(parsed.searchParams.get('language'), 'hi');
+  assert.equal(parsed.searchParams.get('self'), 'true');
+  assert.equal(parsed.searchParams.get('sort_by'), 'task_count');
+  assert.equal(parsed.searchParams.get('page_size'), '5');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer ' + TEST_API_KEY);
+  assert.equal(res.voices.length, 1);
+  assert.deepEqual(res.voices[0], {
+    id: 'abc123',
+    title: 'Warm Hindi Storyteller',
+    languages: ['hi', 'en'],
+    tags: ['narration', 'warm'],
+    author: 'Creator',
+    likeCount: 42,
+    taskCount: 900,
+    isPrivate: true
+  });
+  assert.ok(res.recommendedModels.includes('s3-pro-free'));
 });

@@ -9,6 +9,7 @@ import { buildVisualEditor } from './editor.js';
 import { buildAiWorkspaceBar } from './ai-workspace-ext.js';
 import { mountRenderQueueButton } from './render-queue-ext.js';
 import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
+import { mountVoiceStudioButton } from './voice-studio-ext.js';
 import {
   attachFrameAnnotator,
   buildComposerTelemetry,
@@ -23,12 +24,13 @@ import {
   const desktop = window.motionStudioDesktop || null;
   if (desktop) document.body.classList.add('desktop', desktop.platform === 'darwin' ? 'desktop-mac' : 'desktop-win');
 
-  const savedTheme = localStorage.getItem(THEME_KEY) || 'dark';
-  const initialTheme = savedTheme === 'light' ? 'light' : 'dark';
+  const savedTheme = localStorage.getItem(THEME_KEY) || 'light';
+  const initialTheme = savedTheme === 'dark' ? 'dark' : 'light';
   document.documentElement.dataset.theme = initialTheme;
   document.body.dataset.theme = initialTheme;
   const themeMetaInit = document.querySelector('meta[name="theme-color"]');
-  if (themeMetaInit) themeMetaInit.setAttribute('content', initialTheme === 'light' ? '#fafafb' : '#0e0e10');
+  if (themeMetaInit) themeMetaInit.setAttribute('content', initialTheme === 'dark' ? '#111110' : '#ffffff');
+  try { desktop?.setTitlebarTheme?.(initialTheme); } catch {}
 
   if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
     const outside = (e, d) => { const r = d.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
@@ -164,6 +166,8 @@ import {
     lastDurationByMsg: new Map(),
     showScopes: false,
     annotating: false,
+    enginesMenuOpen: false,
+    heroStripDismissed: false,
     lastTokPerSec: null,
     streamLiveTokPerSec: null,
     lastError: null,
@@ -184,6 +188,11 @@ import {
   const sbOpenBtn = document.getElementById('sb-open-btn');
   const headerTitle = document.getElementById('header-title');
   const headerProjPill = document.getElementById('header-proj-pill');
+  const headerProjSep = document.getElementById('header-proj-sep');
+  const headerStatusPill = document.getElementById('header-status-pill');
+  const headerStatusDot = document.getElementById('header-status-dot');
+  const headerStatusText = document.getElementById('header-status-text');
+  const sbProjSelect = document.getElementById('sb-proj-select');
   const drawerPills = document.getElementById('drawer-pills');
   const authStatusBtn = document.getElementById('auth-status-btn');
   const settingsCloseBtn = document.getElementById('settings-close-btn');
@@ -1107,6 +1116,7 @@ import {
 
   let rqControl = null;
   let mgControl = null;
+  let vsControl = null;
 
   function syncChrome() {
     shell.classList.toggle('sb-closed', !state.sidebarOpen);
@@ -1115,6 +1125,7 @@ import {
     syncMobileChrome();
     rqControl?.setUnlocked(Boolean(state.token));
     mgControl?.setUnlocked(Boolean(state.token));
+    vsControl?.setUnlocked(Boolean(state.token));
 
     for (const b of document.querySelectorAll('[data-nav]')) {
       b.setAttribute('aria-current', b.dataset.nav === state.view ? 'page' : 'false');
@@ -1129,15 +1140,31 @@ import {
     if (state.view === 'studio') {
       headerTitle.textContent = state.activeSession?.title || 'New thread';
       const activeP = (state.overview?.projects || []).find(p => p.id === state.activeProjectId);
-      headerProjPill.hidden = !activeP || !state.activeSession?.messages?.length;
+      const showProj = Boolean(activeP);
+      headerProjPill.hidden = !showProj;
+      if (headerProjSep) headerProjSep.hidden = !showProj;
       headerProjPill.textContent = activeP ? activeP.name || activeP.id : '';
     } else if (state.view === 'projects') {
       headerTitle.textContent = 'Projects'; headerProjPill.hidden = true;
+      if (headerProjSep) headerProjSep.hidden = true;
     } else if (state.view === 'workbench') {
       headerTitle.textContent = state.activeProjectId ? `${state.activeProjectId} / project.json` : 'IR Editor';
       headerProjPill.hidden = true;
+      if (headerProjSep) headerProjSep.hidden = true;
     } else if (state.view === 'settings') {
       headerTitle.textContent = 'Settings'; headerProjPill.hidden = true;
+      if (headerProjSep) headerProjSep.hidden = true;
+    }
+
+    if (sbProjSelect) {
+      const projects = state.overview?.projects || [];
+      const curVal = state.activeProjectId || '';
+      const desired = [
+        el('option', { value: '', text: projects.length ? 'All projects' : 'No projects yet' }),
+        ...projects.map(p => el('option', { value: p.id, text: p.name || p.id, selected: p.id === curVal }))
+      ];
+      sbProjSelect.replaceChildren(...desired);
+      sbProjSelect.value = curVal;
     }
 
     if (state.doctor) {
@@ -1145,6 +1172,16 @@ import {
       const miss = (state.doctor.missing || []).length;
       sbStatusDot.className = 'dot ' + (miss ? '' : 'ok');
       sbStatusText.textContent = miss ? `${ok} ready · ${miss} missing` : `${ok} engines ready`;
+      if (headerStatusPill) {
+        headerStatusPill.hidden = false;
+        headerStatusPill.className = 'wh-status-pill' + (miss ? ' is-warn' : '');
+        if (headerStatusDot) headerStatusDot.className = 'dot ' + (miss ? '' : 'ok');
+        if (headerStatusText) headerStatusText.textContent = miss ? `${ok} ready · ${miss} missing` : `${ok} ready`;
+      }
+    } else if (headerStatusPill) {
+      headerStatusPill.hidden = !state.token;
+      headerStatusPill.className = 'wh-status-pill';
+      if (headerStatusText) headerStatusText.textContent = 'Local Ready';
     }
     renderSidebarTree();
   }
@@ -1210,9 +1247,14 @@ import {
   }
   document.addEventListener('pointerdown', e => {
     if (activeCtxMenu && !activeCtxMenu.contains(e.target)) closeContextMenu();
+    if (state.enginesMenuOpen && !e.target.closest?.('.engines-wrap')) {
+      state.enginesMenuOpen = false;
+      render();
+    }
   });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && activeCtxMenu) { e.stopPropagation(); closeContextMenu(); }
+    if (e.key === 'Escape' && state.enginesMenuOpen) { e.stopPropagation(); state.enginesMenuOpen = false; render(); }
   }, true);
   function openContextMenu(anchorEl, items) {
     closeContextMenu();
@@ -1942,8 +1984,8 @@ import {
     const savedDraft = state.composerDrafts.get(draftKey()) || '';
     const slashPop = el('div', { class: 'slash-pop', id: 'slash-pop', role: 'listbox', 'aria-label': 'Slash commands', hidden: true });
     const ta = el('textarea', {
-      id: 'composer-input', rows: centered ? 3 : 2,
-      placeholder: state.streaming ? 'Steer the agent…' : 'Ask Motion Studio to plan, edit IR, render, or run QA…',
+      id: 'composer-input', rows: centered ? 2 : 2,
+      placeholder: state.streaming ? 'Steer the agent…' : 'Plan, direct, render or / for commands',
       'aria-label': 'Prompt', role: 'combobox', 'aria-autocomplete': 'list',
       'aria-controls': 'slash-pop', 'aria-expanded': 'false'
     });
@@ -2071,30 +2113,53 @@ import {
               syncChrome(); render();
             })
           }),
-          ...[
-            ['motionStudio', 'Motion Studio', 'Toggle Motion Studio core renders in this chat'],
-            ['effectcraft', 'EffectCraft', 'Toggle EffectCraft VFX/compositing in this chat'],
-            ['filmcraft', 'FilmCraft', 'Toggle FilmCraft editorial/export in this chat'],
-            ['blender', 'Blender', 'Toggle Blender 3D / Grease Pencil character rigs in this chat'],
-            ['sculta', 'Sculta', 'Toggle optional Sculta CAD / hard-surface 3D props in this chat']
-          ].map(([engKey, engLabel, engTitle]) => {
-            const engOn = engKey === 'sculta' ? state.activeSession?.enabledEngines?.sculta === true : state.activeSession?.enabledEngines?.[engKey] !== false;
-            return el('button', {
-              type: 'button',
-              class: 'c-pill',
-              'aria-pressed': String(engOn),
-              'data-focus-key': 'composer-engine-' + engKey,
-              text: `${engLabel}: ${engOn ? 'ON' : 'OFF'}`,
-              title: engTitle,
-              onclick: e => withBusy(e.currentTarget, async () => {
-                const ss = await ensureSession();
-                const cur = ss.enabledEngines || { motionStudio: true, effectcraft: true, filmcraft: true, blender: true, sculta: false };
-                const next = { ...cur, [engKey]: !engOn };
-                state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { enabledEngines: next })).session;
-                syncChrome(); render();
-              })
-            });
-          })
+          (() => {
+            const engineDefs = [
+              ['motionStudio', 'Motion Studio', 'Toggle Motion Studio core renders in this chat'],
+              ['effectcraft', 'EffectCraft', 'Toggle EffectCraft VFX/compositing in this chat'],
+              ['filmcraft', 'FilmCraft', 'Toggle FilmCraft editorial/export in this chat'],
+              ['blender', 'Blender', 'Toggle Blender 3D / Grease Pencil character rigs in this chat'],
+              ['sculta', 'Sculta', 'Toggle optional Sculta CAD / hard-surface 3D props in this chat']
+            ];
+            const activeCount = engineDefs.filter(([k]) => k === 'sculta'
+              ? state.activeSession?.enabledEngines?.sculta === true
+              : state.activeSession?.enabledEngines?.[k] !== false).length;
+            return el('div', { class: 'engines-wrap' }, [
+              el('button', {
+                type: 'button',
+                class: 'c-pill',
+                'aria-expanded': String(state.enginesMenuOpen),
+                'data-focus-key': 'composer-engines-toggle',
+                text: `Engines (${activeCount})`,
+                title: 'Configure active render & craft engines for this chat',
+                onclick: () => { state.enginesMenuOpen = !state.enginesMenuOpen; render(); }
+              }),
+              state.enginesMenuOpen ? el('div', { class: 'engines-popover', role: 'group', 'aria-label': 'Active engines' },
+                engineDefs.map(([engKey, engLabel, engTitle]) => {
+                  const engOn = engKey === 'sculta'
+                    ? state.activeSession?.enabledEngines?.sculta === true
+                    : state.activeSession?.enabledEngines?.[engKey] !== false;
+                  return el('button', {
+                    type: 'button',
+                    class: 'c-pill',
+                    'aria-pressed': String(engOn),
+                    'data-focus-key': 'composer-engine-' + engKey,
+                    title: engTitle,
+                    onclick: e => withBusy(e.currentTarget, async () => {
+                      const ss = await ensureSession();
+                      const cur = ss.enabledEngines || { motionStudio: true, effectcraft: true, filmcraft: true, blender: true, sculta: false };
+                      const next = { ...cur, [engKey]: !engOn };
+                      state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { enabledEngines: next })).session;
+                      syncChrome(); render();
+                    })
+                  }, [
+                    el('span', { text: engLabel }),
+                    el('span', { class: 'mono', text: engOn ? 'ON' : 'OFF' })
+                  ]);
+                })
+              ) : null
+            ]);
+          })()
         ]),
         el('div', { class: 'composer-right' }, [
           buildComposerTelemetry({
@@ -2155,32 +2220,61 @@ import {
     const msgs = s?.messages || [];
 
     if (!msgs.length && !state.streaming) {
-      const projects = state.overview?.projects || [];
+      const heroMark = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      heroMark.setAttribute('width', '28'); heroMark.setAttribute('height', '28');
+      heroMark.setAttribute('viewBox', '0 0 24 24'); heroMark.setAttribute('fill', 'none');
+      heroMark.setAttribute('aria-hidden', 'true');
+      const hc = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      hc.setAttribute('cx', '12'); hc.setAttribute('cy', '12'); hc.setAttribute('r', '2.3'); hc.setAttribute('fill', 'currentColor');
+      const hp = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      hp.setAttribute('d', 'M12 2.5v5.5M12 16v5.5M2.5 12H8M16 12h5.5M5.28 5.28l3.9 3.9M14.82 14.82l3.9 3.9M18.72 5.28l-3.9 3.9M9.18 14.82l-3.9 3.9');
+      hp.setAttribute('stroke', 'currentColor'); hp.setAttribute('stroke-width', '2.1'); hp.setAttribute('stroke-linecap', 'round');
+      heroMark.append(hc, hp);
+
+      const okCount = state.doctor ? (state.doctor.checks || []).filter(c => c.available).length : null;
+      const missCount = state.doctor ? (state.doctor.missing || []).length : 0;
+      const stripSummary = okCount !== null
+        ? (missCount ? `${okCount} engines ready · ${missCount} missing` : `${okCount} local engines ready`)
+        : 'Local motion-render@1.1.0 & craft stack';
+
+      const suggestions = [
+        [I.play, 'Direct', 'a 30-second vertical Reel with kinetic captions and warm Sanzo Wada tones', 'Direct a 30-second vertical Reel with kinetic captions and a cohesive Sanzo Wada palette.'],
+        [I.shield, 'Audit', 'the active project for QA defects, safe-area violations, and audio issues', '/qa'],
+        [I.grid, 'Route', 'every scene across motion-render, EffectCraft, Blender, and FilmCraft', '/route'],
+        [I.list, 'Inspect', 'live video scopes, EffectCraft effects, and local engine readiness', '/doctor']
+      ];
+
       const hero = el('div', { class: 'hero-wrap' }, [
-        el('div', { class: 'hero-head' }, [
-          el('h1', { class: 'hero-title', text: 'What shall we build?' }),
-          el('div', { class: 'hero-proj-row' }, [
-            el('span', { text: 'in' }),
-            el('select', {
-              class: 'hero-proj-select', 'aria-label': 'Active project',
-              onchange: e => { const value = e.target.value; runAction(async () => { await switchProjectContext(value); syncChrome(); render(); })(); }
-            }, [
-              el('option', { value: '', text: 'No project' }),
-              ...projects.map(p => el('option', { value: p.id, text: p.name || p.id, selected: p.id === state.activeProjectId }))
+        el('div', { class: 'hero-inner' }, [
+          el('div', { class: 'hero-head' }, [
+            el('span', { class: 'hero-mark' }, heroMark),
+            el('h1', { class: 'hero-title', text: 'Create Videos Worth Watching' })
+          ]),
+          el('div', { class: 'hero-composer-slot' }, buildComposer({ centered: true })),
+          !state.heroStripDismissed ? el('div', { class: 'hero-status-strip' }, [
+            el('div', { class: 'hero-status-copy' }, [
+              el('strong', { text: stripSummary + '.' }),
+              el('button', { type: 'button', class: 'hero-status-link', text: 'Configure Craft stack', onclick: () => openSettings('craft') })
+            ]),
+            el('div', { class: 'hero-status-actions' }, [
+              el('button', { type: 'button', class: 'hero-status-btn', text: 'Preview Stage', onclick: () => { state.view = 'studio'; setDrawerTab('preview'); } }),
+              el('button', { type: 'button', class: 'hero-status-dismiss', title: 'Dismiss status bar', 'aria-label': 'Dismiss status bar', onclick: () => { state.heroStripDismissed = true; render(); } }, svg(I.x, 14))
             ])
+          ]) : null,
+          el('div', { class: 'hero-suggest' }, [
+            el('div', { class: 'hero-suggest-lbl', text: 'Suggested for today' }),
+            ...suggestions.map(([iconPath, verb, desc, cmd]) => el('button', {
+              type: 'button', class: 'hero-suggest-row',
+              onclick: () => runAction(() => sendMessage(cmd))()
+            }, [
+              svg(iconPath, 15),
+              el('span', { class: 'hero-suggest-text' }, [
+                el('strong', { text: verb + ' ' }),
+                el('span', { text: desc })
+              ])
+            ]))
           ])
-        ]),
-        el('div', { class: 'hero-composer-slot' }, buildComposer({ centered: true })),
-        el('div', { class: 'hero-chips' }, [
-          ['Audit QA defects', '/qa'],
-          ['Route scenes', '/route'],
-          ['Open video preview', '__preview'],
-          ['Search EffectCraft fx', '/effects glow'],
-          ['Check engines', '/doctor']
-        ].map(([label, cmd]) => el('button', { type: 'button', class: 'hero-chip', text: label, onclick: () => {
-          if (cmd === '__preview') { state.view = 'studio'; setDrawerTab('preview'); }
-          else runAction(() => sendMessage(cmd))();
-        } })))
+        ])
       ]);
       pane.appendChild(hero);
     } else {
@@ -2836,11 +2930,12 @@ import {
     else openSettings(tab);
   }
   function setTheme(next) {
-    const t = next === 'light' ? 'light' : 'dark';
+    const t = next === 'dark' ? 'dark' : 'light';
     document.documentElement.dataset.theme = t;
     document.body.dataset.theme = t;
     const themeMeta = document.querySelector('meta[name="theme-color"]');
-    if (themeMeta) themeMeta.setAttribute('content', t === 'light' ? '#fafafb' : '#0e0e10');
+    if (themeMeta) themeMeta.setAttribute('content', t === 'dark' ? '#111110' : '#ffffff');
+    try { desktop?.setTitlebarTheme?.(t); } catch {}
     localStorage.setItem(THEME_KEY, t);
   }
   function segControl(options, current, onPick, ariaLabel) {
@@ -3637,19 +3732,73 @@ import {
 
   function buildModelsPane() {
     const models = state.models?.models || [];
-    const vis = state.modelCategory === 'all' ? models : models.filter(m => m.category === state.modelCategory);
-    const idIn = el('input', { id: 'model-reg-id', type: 'text', class: 'mono', placeholder: 'my-music-model' });
+    const effectiveCategory = models.length > 1 ? state.modelCategory : 'all';
+    const vis = effectiveCategory === 'all' ? models : models.filter(m => m.category === effectiveCategory);
+    const localIdIn = el('input', { id: 'model-local-id', type: 'text', class: 'mono', placeholder: 'Auto-generated from file name' });
+    const localNameIn = el('input', { id: 'model-local-name', type: 'text', placeholder: 'Display name (optional)' });
+    const localCatIn = el('select', { id: 'model-local-category' }, ['voice', 'music', 'sfx'].map(c => el('option', { value: c, text: c })));
+    const localLicIn = el('input', { id: 'model-local-license', type: 'text', placeholder: 'Apache-2.0 / Custom local' });
+    const localFileIn = el('input', {
+      id: 'model-local-file',
+      type: 'file',
+      accept: '.onnx,.safetensors,.bin,.gguf,.pt,.pth,.ckpt,.npz,.zip,.tar,.gz,.tgz,.model',
+      'aria-label': 'Upload model file from PC'
+    });
+    const localPickedLabel = el('span', { class: 'dim mono', style: 'font-size:11.5px', text: 'No file selected yet.' });
+    let pickedLocalPath = null;
+    let pickedUploadFile = null;
+    const slugFromFile = raw => {
+      const base = String(raw || '').split(/[\\/]/).pop().replace(/\.[^.]+$/, '');
+      return {
+        id: base.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64),
+        name: base.replace(/[_-]+/g, ' ').trim().slice(0, 120)
+      };
+    };
+    const formatSize = bytes => {
+      const n = Number(bytes) || 0;
+      if (n < 1024) return `${n} B`;
+      if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+      if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+      return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    };
+    const applySelectedMeta = rawName => {
+      const s = slugFromFile(rawName);
+      if (!localIdIn.value.trim() && s.id) localIdIn.value = s.id;
+      if (!localNameIn.value.trim() && s.name) localNameIn.value = s.name;
+    };
+    localFileIn.addEventListener('change', () => {
+      const f = localFileIn.files?.[0] || null;
+      pickedUploadFile = f;
+      pickedLocalPath = null;
+      if (f) {
+        applySelectedMeta(f.name);
+        localPickedLabel.textContent = `Upload: ${f.name} (${formatSize(f.size)})`;
+      } else {
+        localPickedLabel.textContent = 'No file selected yet.';
+      }
+    });
+
+    const idIn = el('input', { id: 'model-reg-id', type: 'text', class: 'mono', placeholder: 'my-voice-model' });
     const nameIn = el('input', { id: 'model-reg-name', type: 'text', placeholder: 'Display name' });
-    const catIn = el('select', { id: 'model-reg-category' }, ['music', 'sfx', 'voice'].map(c => el('option', { value: c, text: c })));
-    const urlIn = el('input', { id: 'model-reg-url', type: 'url', class: 'mono', placeholder: 'https://.../model.safetensors' });
+    const catIn = el('select', { id: 'model-reg-category' }, ['voice', 'music', 'sfx'].map(c => el('option', { value: c, text: c })));
+    const urlIn = el('input', { id: 'model-reg-url', type: 'url', class: 'mono', placeholder: 'https://.../model.onnx' });
     const licIn = el('input', { id: 'model-reg-license', type: 'text', placeholder: 'Apache-2.0' });
+
     return el('div', { class: 'settings-card' }, [
       el('div', { class: 'settings-head' }, [
-        el('div', {}, [el('h1', { text: 'Audio & Music Models' }), el('p', { text: 'Opt-in only — Kokoro and large music models are not installed by default.' })]),
-        el('div', { class: 'toolbar-row', role: 'group', 'aria-label': 'Filter models by category' }, [['all', 'All'], ['music', 'Music'], ['sfx', 'SFX'], ['voice', 'Voice']].map(([id, lbl]) => el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.modelCategory === id), 'data-focus-key': 'model-cat-' + id, text: lbl, onclick: () => { state.modelCategory = id; render(); } })))
+        el('div', {}, [
+          el('h1', { text: 'Audio & Voice Models' }),
+          el('p', { text: 'Only Kokoro-82M is built into the catalog (opt-in). Upload or add any custom model file directly from your PC.' })
+        ]),
+        models.length > 1
+          ? el('div', { class: 'toolbar-row', role: 'group', 'aria-label': 'Filter models by category' }, [['all', 'All'], ['voice', 'Voice'], ['music', 'Music'], ['sfx', 'SFX']].map(([id, lbl]) => el('button', { type: 'button', class: 'c-pill', 'aria-pressed': String(state.modelCategory === id), 'data-focus-key': 'model-cat-' + id, text: lbl, onclick: () => { state.modelCategory = id; render(); } })))
+          : null
       ]),
-      el('div', { class: 'model-list' }, vis.map(m => {
+      el('div', { class: 'model-list' }, vis.length ? vis.map(m => {
         const directIn = m.downloadKind === 'external-repo' ? el('input', { type: 'url', class: 'mono', placeholder: 'Direct HTTPS file URL (optional)', 'aria-label': `Direct download URL for ${m.name}` }) : null;
+        const metaText = m.downloadKind === 'local-file'
+          ? `Added from PC${m.originalFileName ? ' · ' + m.originalFileName : ''}`
+          : (m.downloadKind === 'filmcraft-tts' ? 'Optional FilmCraft Kokoro-82M pack' : 'Opt-in download');
         return el('div', { class: 'model-row' }, [
           el('div', { class: 'model-top' }, [
             el('div', {}, [el('div', { style: 'font-weight:600', text: m.name }), el('div', { class: 'muted', style: 'font-size:12px', text: m.usage })]),
@@ -3657,22 +3806,23 @@ import {
           ]),
           el('div', { class: 'dim', style: 'font-size:11.5px', text: `${m.vramHint} · ${m.license}` }),
           m.downloadKind !== 'builtin' ? el('div', { class: 'model-ops' }, [
-            directIn || el('span', { class: 'dim mono', style: 'flex:1', text: m.downloadKind === 'filmcraft-tts' ? 'Optional FilmCraft package' : 'Opt-in download' }),
+            directIn || el('span', { class: 'dim mono', style: 'flex:1', text: metaText }),
             (m.installed || !m.builtin) ? el('button', {
-              type: 'button', class: 'btn small btn-danger', 'data-focus-key': 'model-del-' + m.id, text: m.installed ? 'Remove' : 'Delete',
+              type: 'button', class: 'btn small btn-danger', 'data-focus-key': 'model-del-' + m.id, text: m.installed && m.builtin ? 'Remove' : 'Delete',
               onclick: e => withBusy(e.currentTarget, async () => {
                 const ok = await confirmAction({
-                  title: m.installed ? `Remove ${m.name}?` : `Delete ${m.name}?`,
-                  message: m.installed ? `Deletes the downloaded model files for ${m.name}. You can download them again later.` : 'Removes this custom model entry and any downloaded files.',
-                  confirmLabel: m.installed ? 'Remove' : 'Delete'
+                  title: m.installed && m.builtin ? `Remove ${m.name}?` : `Delete ${m.name}?`,
+                  message: m.installed && m.builtin ? `Deletes the downloaded model files for ${m.name}. You can download them again later.` : 'Removes this custom model entry and any copied or downloaded files.',
+                  confirmLabel: m.installed && m.builtin ? 'Remove' : 'Delete'
                 });
                 if (!ok) return;
                 state.models = await api('DELETE', '/api/models/' + encodeURIComponent(m.id) + (!m.builtin ? '?entry=true' : ''));
+                if ((state.models?.models?.length || 0) <= 1) state.modelCategory = 'all';
                 render();
-                toast(m.installed ? 'Removed.' : 'Deleted.', 'ok');
+                toast(m.installed && m.builtin ? 'Removed.' : 'Deleted.', 'ok');
               })
             }) : null,
-            !m.installed ? el('button', {
+            !m.installed && m.downloadKind !== 'local-file' ? el('button', {
               type: 'button', class: 'btn small btn-primary', 'data-focus-key': 'model-download-' + m.id, text: 'Download',
               onclick: e => withBusy(e.currentTarget, async () => {
                 await api('POST', '/api/models/' + encodeURIComponent(m.id) + '/download', directIn?.value.trim() ? { downloadUrl: directIn.value.trim() } : {});
@@ -3683,9 +3833,85 @@ import {
             }) : null
           ]) : null
         ]);
-      })),
-      el('details', { class: 'trace-row', style: 'margin-top:16px' }, [
-        el('summary', { style: 'color:var(--text-2);font-weight:500', text: '+ Register custom model download URL' }),
+      }) : [el('div', { class: 'model-row' }, el('span', { class: 'dim', text: 'No models in this category yet.' }))]),
+      el('div', { class: 'settings-section', style: 'margin-top:16px' }, [
+        el('div', {}, [
+          el('h2', { class: 'settings-section-title', text: 'Add Custom Model from PC' }),
+          el('p', { class: 'muted', style: 'font-size:12px;margin:4px 0 0', text: 'Supported weights & archives: .onnx, .safetensors, .bin, .gguf, .pt, .pth, .ckpt, .npz, .zip, .tar, .gz, .tgz, .model (up to 2 GiB).' })
+        ]),
+        el('div', { class: 'form-grid' }, [
+          el('div', { class: 'field' }, [el('label', { for: 'model-local-id', text: 'Model ID' }), localIdIn]),
+          el('div', { class: 'field' }, [el('label', { for: 'model-local-name', text: 'Display name' }), localNameIn]),
+          el('div', { class: 'field' }, [el('label', { for: 'model-local-category', text: 'Category' }), localCatIn]),
+          el('div', { class: 'field' }, [el('label', { for: 'model-local-license', text: 'License' }), localLicIn]),
+          el('div', { class: 'field full' }, [
+            el('label', { for: 'model-local-file', text: 'Model file from PC' }),
+            el('div', { class: 'model-ops' }, [
+              localFileIn,
+              desktop?.pickModelFile ? el('button', {
+                type: 'button',
+                class: 'btn small',
+                text: 'Browse PC file…',
+                'data-focus-key': 'model-local-browse',
+                onclick: e => withBusy(e.currentTarget, async () => {
+                  const chosen = await desktop.pickModelFile();
+                  if (!chosen) return;
+                  pickedLocalPath = chosen;
+                  pickedUploadFile = null;
+                  localFileIn.value = '';
+                  const base = chosen.split(/[\\/]/).pop();
+                  applySelectedMeta(base);
+                  localPickedLabel.textContent = `Local file: ${base}`;
+                })
+              }) : null
+            ]),
+            localPickedLabel
+          ])
+        ]),
+        el('div', { style: 'display:flex;justify-content:flex-end;margin-top:8px' }, el('button', {
+          type: 'button',
+          class: 'btn btn-primary small',
+          text: 'Add custom model',
+          'data-focus-key': 'model-local-add',
+          onclick: e => withBusy(e.currentTarget, async () => {
+            if (pickedLocalPath) {
+              state.models = await api('POST', '/api/models/import-file', {
+                id: localIdIn.value.trim(),
+                name: localNameIn.value.trim(),
+                category: localCatIn.value,
+                license: localLicIn.value.trim(),
+                filePath: pickedLocalPath
+              });
+              render();
+              toast('Custom model imported from PC.', 'ok');
+              return;
+            }
+            if (pickedUploadFile) {
+              const qs = new URLSearchParams({
+                id: localIdIn.value.trim(),
+                name: localNameIn.value.trim(),
+                filename: pickedUploadFile.name,
+                category: localCatIn.value,
+                license: localLicIn.value.trim()
+              });
+              const res = await fetch('/api/models/upload?' + qs.toString(), {
+                method: 'POST',
+                headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/octet-stream' },
+                body: pickedUploadFile
+              });
+              const data = await res.json().catch(() => ({}));
+              if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
+              state.models = data;
+              render();
+              toast('Custom model uploaded.', 'ok');
+              return;
+            }
+            throw new Error('Select or browse a model file from your PC first.');
+          })
+        }))
+      ]),
+      el('details', { class: 'trace-row', style: 'margin-top:12px' }, [
+        el('summary', { style: 'color:var(--text-2);font-weight:500', text: '+ Or register custom HTTPS download URL' }),
         el('div', { class: 'trace-body', style: 'font-family:var(--font-ui);white-space:normal' }, [
           el('div', { class: 'form-grid' }, [
             el('div', { class: 'field' }, [el('label', { for: 'model-reg-id', text: 'ID' }), idIn]),
@@ -3695,7 +3921,7 @@ import {
             el('div', { class: 'field full' }, [el('label', { for: 'model-reg-url', text: 'Direct HTTPS URL' }), urlIn])
           ]),
           el('div', { style: 'display:flex;justify-content:flex-end;margin-top:12px' }, el('button', {
-            type: 'button', class: 'btn btn-primary small', text: 'Add model', 'data-focus-key': 'model-reg-add',
+            type: 'button', class: 'btn btn-primary small', text: 'Add URL model', 'data-focus-key': 'model-reg-add',
             onclick: e => withBusy(e.currentTarget, async () => {
               state.models = await api('POST', '/api/models', { id: idIn.value.trim(), name: nameIn.value.trim(), category: catIn.value, downloadUrl: urlIn.value.trim(), license: licIn.value.trim() });
               render();
@@ -3867,6 +4093,16 @@ import {
     setTheme(document.body.dataset.theme === 'dark' ? 'light' : 'dark');
     if (state.view === 'settings' && state.settingsTab === 'general') render();
   });
+  if (sbProjSelect) {
+    sbProjSelect.addEventListener('change', e => {
+      const value = e.target.value;
+      runAction(async () => {
+        await switchProjectContext(value);
+        syncChrome();
+        render();
+      })();
+    });
+  }
   if (settingsCloseBtn) settingsCloseBtn.addEventListener('click', closeSettings);
   for (const b of document.querySelectorAll('[data-nav]')) {
     b.addEventListener('click', () => {
@@ -3973,5 +4209,6 @@ import {
   }
   rqControl = mountRenderQueueButton({ api, getProjectId: () => state.activeProjectId || '', isUnlocked: () => Boolean(state.token), toast });
   mgControl = mountMcpGovernanceButton({ api, getProjectId: () => state.activeProjectId || '', isUnlocked: () => Boolean(state.token), toast });
+  vsControl = mountVoiceStudioButton({ api, getProjectId: () => state.activeProjectId || '', isUnlocked: () => Boolean(state.token) });
   bootstrap();
 })();

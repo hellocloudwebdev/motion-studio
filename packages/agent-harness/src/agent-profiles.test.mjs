@@ -5,13 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { BUILTIN_AGENT_PROFILES, createAgentProfileStore } from './agent-profiles.mjs';
 
-test('agent-profile store exposes 7 built-ins, persists custom profiles, overrides & resets built-ins', async () => {
+test('agent-profile store exposes 11 built-ins (incl. 4 voice/audio), persists custom profiles, overrides & resets built-ins', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ms-profiles-'));
   try {
     const store = createAgentProfileStore({ configDir: dir });
     const initial = await store.list();
     assert.equal(initial.length, BUILTIN_AGENT_PROFILES.length);
-    assert.equal(initial.length, 7);
+    assert.equal(initial.length, 11);
+    for (const id of ['voice-director', 'voice-casting', 'narration', 'audio-qa']) {
+      assert.ok(initial.some(p => p.id === id), `Expected built-in profile "${id}"`);
+    }
 
     const created = await store.save({
       id: 'social-shorts',

@@ -1,10 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_MODEL_CATALOG, addCustomModel, downloadModel, listModels, removeModel } from './model-catalog.mjs';
+import {
+  DEFAULT_MODEL_CATALOG,
+  addCustomModel,
+  downloadModel,
+  importLocalModelFile,
+  listModels,
+  removeModel,
+  saveUploadedModelStream
+} from './model-catalog.mjs';
 
 function streamOf(chunks) {
   const enc = new TextEncoder();
@@ -16,17 +24,112 @@ function streamOf(chunks) {
   });
 }
 
-test('default model catalog keeps Kokoro and large music models opt-in (not installed by default)', async () => {
+test('default model catalog lists only Kokoro-82M (opt-in, not installed by default)', async () => {
   const cfg = await mkdtemp(path.join(os.tmpdir(), 'ms-models-cfg-'));
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ms-models-dir-'));
   try {
-    const kokoro = DEFAULT_MODEL_CATALOG.find(m => m.id === 'kokoro-82m-filmcraft');
-    assert.ok(kokoro);
+    assert.equal(DEFAULT_MODEL_CATALOG.length, 1);
+    const kokoro = DEFAULT_MODEL_CATALOG[0];
+    assert.equal(kokoro.id, 'kokoro-82m-filmcraft');
     assert.equal(kokoro.installedByDefault, false);
     const listed = await listModels({ configDir: cfg, modelsDir: dir });
-    assert.equal(listed.models.find(m => m.id === 'local-synth-builtin').installed, true);
-    assert.equal(listed.models.find(m => m.id === 'kokoro-82m-filmcraft').installed, false);
-    assert.equal(listed.models.find(m => m.id === 'musicgen-small').installed, false);
+    assert.equal(listed.models.length, 1);
+    assert.equal(listed.models[0].id, 'kokoro-82m-filmcraft');
+    assert.equal(listed.models[0].installed, false);
+  } finally {
+    await rm(cfg, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('importLocalModelFile copies a custom model from PC with sha256, replaces stale files, and blocks unsafe paths', async () => {
+  const cfg = await mkdtemp(path.join(os.tmpdir(), 'ms-models-cfg-'));
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ms-models-dir-'));
+  const srcDir = await mkdtemp(path.join(os.tmpdir(), 'ms-models-src-'));
+  try {
+    const onnxPath = path.join(srcDir, 'Custom_Voice_v1.onnx');
+    const payload1 = Buffer.from('onnx-weights-v1-data');
+    await writeFile(onnxPath, payload1);
+
+    const imp = await importLocalModelFile({ name: 'Custom Voice', category: 'voice', license: 'Apache-2.0', filePath: onnxPath }, { configDir: cfg, modelsDir: dir });
+    assert.equal(imp.ok, true);
+    assert.equal(imp.id, 'custom-voice');
+    assert.equal(imp.source, 'local-file');
+    assert.equal(imp.sha256, createHash('sha256').update(payload1).digest('hex'));
+    assert.deepEqual(await readdir(path.join(dir, 'custom-voice')), ['Custom_Voice_v1.onnx']);
+
+    const listed = await listModels({ configDir: cfg, modelsDir: dir });
+    const added = listed.models.find(m => m.id === 'custom-voice');
+    assert.ok(added);
+    assert.equal(added.installed, true);
+    assert.equal(added.downloadKind, 'local-file');
+    assert.equal(added.originalFileName, 'Custom_Voice_v1.onnx');
+
+    // Replacing the same custom model id with a new filename cleans up the stale file.
+    const binPath = path.join(srcDir, 'Custom_Voice_v2.bin');
+    const payload2 = Buffer.from('bin-weights-v2-data-longer');
+    await writeFile(binPath, payload2);
+    const imp2 = await importLocalModelFile({ id: 'custom-voice', name: 'Custom Voice v2', filePath: binPath }, { configDir: cfg, modelsDir: dir });
+    assert.equal(imp2.sha256, createHash('sha256').update(payload2).digest('hex'));
+    assert.deepEqual(await readdir(path.join(dir, 'custom-voice')), ['Custom_Voice_v2.bin']);
+
+    // Guardrails: built-in id, relative path, bad extension, secrets dir, empty file, oversize, symlink.
+    await assert.rejects(() => importLocalModelFile({ id: 'kokoro-82m-filmcraft', filePath: onnxPath }, { configDir: cfg, modelsDir: dir }), /built-in catalog/);
+    await assert.rejects(() => importLocalModelFile({ id: 'rel-bad', filePath: 'relative/model.onnx' }, { configDir: cfg, modelsDir: dir }), /absolute path/);
+
+    const badExt = path.join(srcDir, 'script.exe');
+    await writeFile(badExt, 'nope');
+    await assert.rejects(() => importLocalModelFile({ id: 'exe-bad', filePath: badExt }, { configDir: cfg, modelsDir: dir }), /Unsupported model file extension/);
+
+    const secretJson = path.join(cfg, 'vault.json');
+    await writeFile(secretJson, '{}');
+    await assert.rejects(() => importLocalModelFile({ id: 'secret-bad', filePath: secretJson }, { configDir: cfg, modelsDir: dir }), /secrets configuration directory/);
+
+    const emptyFile = path.join(srcDir, 'empty.onnx');
+    await writeFile(emptyFile, Buffer.alloc(0));
+    await assert.rejects(() => importLocalModelFile({ id: 'empty-bad', filePath: emptyFile }, { configDir: cfg, modelsDir: dir }), /empty/);
+
+    await assert.rejects(() => importLocalModelFile({ id: 'big-bad', filePath: binPath }, { configDir: cfg, modelsDir: dir, maxBytes: 8 }), /size limit/);
+
+    const linkPath = path.join(srcDir, 'link.onnx');
+    let symlinkCreated = false;
+    try { await symlink(onnxPath, linkPath); symlinkCreated = true; } catch { /* Windows without symlink privilege */ }
+    if (symlinkCreated) {
+      await assert.rejects(() => importLocalModelFile({ id: 'sym-bad', filePath: linkPath }, { configDir: cfg, modelsDir: dir }), /symbolic links/);
+    }
+
+    await removeModel('custom-voice', { configDir: cfg, modelsDir: dir, removeCustomEntry: true });
+    assert.equal((await listModels({ configDir: cfg, modelsDir: dir })).models.length, 1);
+  } finally {
+    await rm(cfg, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true });
+    await rm(srcDir, { recursive: true, force: true });
+  }
+});
+
+test('saveUploadedModelStream streams uploaded weights, enforces size caps, and rejects bad extensions', async () => {
+  const cfg = await mkdtemp(path.join(os.tmpdir(), 'ms-models-cfg-'));
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ms-models-dir-'));
+  try {
+    const up = await saveUploadedModelStream(
+      { id: 'uploaded-voice', name: 'Uploaded Voice', fileName: 'my_voice.safetensors', category: 'voice' },
+      streamOf(['chunk-1-', 'chunk-2']),
+      { configDir: cfg, modelsDir: dir }
+    );
+    assert.equal(up.ok, true);
+    assert.equal(up.source, 'upload');
+    assert.equal(up.byteSize, 15);
+    assert.equal(up.sha256, createHash('sha256').update('chunk-1-chunk-2').digest('hex'));
+    assert.deepEqual(await readdir(path.join(dir, 'uploaded-voice')), ['my_voice.safetensors']);
+
+    await assert.rejects(
+      () => saveUploadedModelStream({ id: 'bad-upload', fileName: 'payload.js' }, streamOf(['alert(1)']), { configDir: cfg, modelsDir: dir }),
+      /Unsupported model file extension/
+    );
+    await assert.rejects(
+      () => saveUploadedModelStream({ id: 'too-big', fileName: 'big.onnx', contentLength: 20 }, streamOf(['012345678901234567890']), { configDir: cfg, modelsDir: dir, maxBytes: 10 }),
+      /size limit/
+    );
   } finally {
     await rm(cfg, { recursive: true, force: true });
     await rm(dir, { recursive: true, force: true });

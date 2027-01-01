@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -110,4 +111,45 @@ export async function runCancellableTask({ signal, projectRoot, runId, stage = '
     }
     throw error;
   }
+}
+
+// Probes local CPU, RAM, and optional GPU VRAM (NVIDIA CUDA via nvidia-smi or Apple Silicon MPS).
+// Never throws on missing GPU tooling; falls back cleanly to device: 'cpu'.
+export async function probeComputeHardware({ platform = process.platform, arch = process.arch, timeoutMs = 4000 } = {}) {
+  const cpuCount = os.cpus().length;
+  const totalMemoryMb = Math.round(os.totalmem() / (1024 * 1024));
+  const freeMemoryMb = Math.round(os.freemem() / (1024 * 1024));
+  if (platform === 'darwin' && arch === 'arm64') {
+    return { device: 'mps', gpuName: 'Apple Silicon (Metal/MPS)', vramMb: totalMemoryMb, cpuCount, totalMemoryMb, freeMemoryMb, recommendedLocalTts: totalMemoryMb >= 16384 ? 'qwen3-tts-1.7b' : 'kokoro-82m-local' };
+  }
+  const nvidia = await new Promise(resolve => {
+    let out = '';
+    let settled = false;
+    const done = val => { if (!settled) { settled = true; clearTimeout(t); resolve(val); } };
+    const t = setTimeout(() => { try { p.kill(); } catch {} done(null); }, timeoutMs);
+    let p;
+    try {
+      p = spawn('nvidia-smi', ['--query-gpu=name,memory.total', '--format=csv,noheader,nounits'], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch { return done(null); }
+    p.stdout?.setEncoding('utf8');
+    p.stdout?.on('data', d => { out += d; });
+    p.once('error', () => done(null));
+    p.once('close', code => {
+      if (code !== 0 || !out.trim()) return done(null);
+      const line = out.trim().split(/\r?\n/)[0];
+      const [name, memStr] = line.split(',').map(s => s.trim());
+      const vramMb = Number(memStr);
+      done(Number.isFinite(vramMb) && vramMb > 0 ? { name, vramMb } : null);
+    });
+  });
+  if (nvidia) {
+    return {
+      device: 'cuda',
+      gpuName: nvidia.name,
+      vramMb: nvidia.vramMb,
+      cpuCount, totalMemoryMb, freeMemoryMb,
+      recommendedLocalTts: nvidia.vramMb >= 6144 ? 'qwen3-tts-1.7b' : (nvidia.vramMb >= 4096 ? 'qwen3-tts-0.6b' : 'kokoro-82m-local')
+    };
+  }
+  return { device: 'cpu', gpuName: null, vramMb: 0, cpuCount, totalMemoryMb, freeMemoryMb, recommendedLocalTts: 'kokoro-82m-local' };
 }

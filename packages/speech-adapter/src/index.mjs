@@ -111,7 +111,9 @@ export function narrationSegmentsFromProject(project) {
     ...(Number.isInteger(item.leadInFrames) && item.leadInFrames > 0 ? { leadInFrames: item.leadInFrames } : {}),
     ...(typeof item.locale === 'string' && item.locale.trim() ? { locale: item.locale.trim() } : {}),
     ...(Array.isArray(item.pronunciation) && item.pronunciation.length ? { pronunciation: item.pronunciation } : {}),
-    ...(typeof item.voiceId === 'string' && item.voiceId.trim() ? { voiceId: item.voiceId.trim() } : {})
+    ...(typeof item.voiceId === 'string' && item.voiceId.trim() ? { voiceId: item.voiceId.trim() } : {}),
+    ...(typeof item.emotion === 'string' && item.emotion.trim() ? { emotion: item.emotion.trim() } : {}),
+    ...(Number.isFinite(item.speed) ? { speed: item.speed } : {})
   });
   for (const source of sources) {
     if (Array.isArray(source)) {

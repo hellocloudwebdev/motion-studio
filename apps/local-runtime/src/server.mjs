@@ -19,6 +19,7 @@ import { createProjectRoutes } from './project-routes.mjs';
 import { createCraftRoutes } from './craft-routes.mjs';
 import { createSettingsRoutes } from './settings-routes.mjs';
 import { createChatRoutes } from './chat-routes.mjs';
+import { createVoiceRoutes } from './voice-routes.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../..');
@@ -81,9 +82,11 @@ const MIME_BY_EXT = {
 const MEDIA_ALLOWED_EXT = new Set(['.mp4', '.webm', '.mov', '.png', '.jpg', '.jpeg', '.webp', '.wav', '.mp3', '.m4a', '.srt', '.vtt', '.json', '.fcpxml', '.xml']);
 const VIEW_ROUTES = { '/': 'studio', '/studio': 'studio', '/chat': 'studio', '/projects': 'projects', '/workbench': 'workbench', '/settings': 'settings', '/providers': 'settings', '/models': 'models' };
 const STATIC_ASSETS = new Set([
-  '/app.js', '/styles.css', '/favicon.svg', '/settings-extensions.js', '/editor.js', '/editor-model.js', '/editor.css',
+  '/app.js', '/styles.css', '/favicon.svg', '/settings-extensions.js', '/craft-settings-ext.js',
+  '/editor.js', '/editor-model.js', '/editor.css',
   '/ai-workspace-ext.js', '/ai-workspace-ext.css', '/render-queue-ext.js', '/render-queue-ext.css',
-  '/mcp-governance-ext.js', '/mcp-governance-ext.css'
+  '/mcp-governance-ext.js', '/mcp-governance-ext.css', '/rich-studio-ext.js', '/rich-studio-ext.css',
+  '/voice-studio-ext.js', '/voice-studio-ext.css'
 ]);
 const CSP = [
   "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
@@ -228,6 +231,9 @@ const chatRoutes = createChatRoutes({
   validateProjectRef: projectRoutes.validateProjectRef,
   listSkillNames, runDoctorCheck, getConfiguredSlots: settingsRoutes.getConfiguredSlots, send, readJson, HttpError
 });
+const voiceRoutes = createVoiceRoutes({
+  send, readJson, HttpError, resolveProjectRoot: projectRoutes.resolveProjectRoot, secretStore, env: process.env, modelsDir, configDir
+});
 
 const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 const server = createServer(async (req, res) => {
@@ -268,6 +274,7 @@ const server = createServer(async (req, res) => {
     if (await mcpEcosystemRoutes.handle(req, res, pathname, parsedUrl)) return;
     if (await settingsRoutes.handle(req, res, pathname, parsedUrl)) return;
     if (await chatRoutes.handle(req, res, pathname)) return;
+    if (await voiceRoutes.handle(req, res, pathname, parsedUrl)) return;
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
     if (res.headersSent) { if (!res.writableEnded) res.end(); return; }

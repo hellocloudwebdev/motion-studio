@@ -13,7 +13,18 @@ import { exportEditorialInterchange } from '../../editorial-interchange/src/inde
 import { renderHyperFramesProject } from '../../render-manager/src/index.mjs';
 import { renderMixedProject } from '../../render-manager/src/mixed-render.mjs';
 import { runRepairLoop } from '../../repair-executor/src/index.mjs';
+import { listFishAudioVoices } from '../../speech-adapter/src/fish-audio.mjs';
+import {
+  applyLayeredPronunciation,
+  checkVoiceContinuity,
+  createDefaultVoiceSystem,
+  detectSegmentLanguage,
+  runAudioQaChecks,
+  upsertCharacterVoiceProfile
+} from '../../speech-adapter/src/voice-system.mjs';
 import { generateProjectNarration } from '../../speech-adapter/src/narration.mjs';
+import { splitAudioCue, trimAudioCue } from '../../ffmpeg/src/audio-chain.mjs';
+import { probeComputeHardware } from '../../orchestrator/src/scheduler.mjs';
 import { listModels } from '../../orchestrator/src/model-catalog.mjs';
 import { callMcpServerTool, listMcpServers, probeMcpServer } from '../../orchestrator/src/mcp-hub.mjs';
 import { getProviderSummary, resolveProviderSlotRuntime } from '../../orchestrator/src/provider-config.mjs';
@@ -297,11 +308,234 @@ export function createMotionStudioTools({
       }
     },
     {
+      name: 'voice_search',
+      risk: 'read',
+      description: 'Search the unified provider-independent Voice Library across Fish Audio, Gemini TTS, Kokoro-82M, Qwen3-TTS, and OS local voices.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          language: { type: 'string' },
+          gender: { type: 'string' },
+          style: { type: 'string' },
+          providerId: { type: 'string' },
+          onlyOffline: { type: 'boolean' },
+          self: { type: 'boolean' },
+          pageSize: { type: 'number' }
+        }
+      },
+      execute: async (args = {}) => {
+        const { registry } = createDefaultVoiceSystem({ env, hardwareProbe: probeComputeHardware });
+        return registry.search({ ...args, ctx: { env, secretStore: store } });
+      }
+    },
+    {
+      name: 'voice_assign',
+      risk: 'write',
+      description: 'Create or update a persistent character voice profile in Canonical Video IR (audio.voiceProfiles). Locked identity changes require explicit digest-bound approval.',
+      parameters: {
+        type: 'object',
+        required: ['projectId', 'profile'],
+        properties: {
+          projectId: { type: 'string' },
+          profile: { type: 'object' },
+          approval: { type: 'object' }
+        }
+      },
+      execute: async ({ projectId, profile, approval = null }) => {
+        const { projectFile, project } = await readContainedProject(projectsRoot, projectId);
+        const updated = upsertCharacterVoiceProfile(project, profile, { approval });
+        await writeFileAtomic(projectFile, JSON.stringify(updated.project, null, 2) + '\n');
+        return { ok: true, profile: updated.profile, projectFile };
+      }
+    },
+    {
+      name: 'pronunciation_manage',
+      risk: 'write',
+      description: 'Inspect, update, or preview layered project/character pronunciation dictionaries without mutating original script text.',
+      parameters: {
+        type: 'object',
+        required: ['projectId', 'action'],
+        properties: {
+          projectId: { type: 'string' },
+          action: { type: 'string', enum: ['list', 'upsert', 'preview'] },
+          entry: { type: 'object' },
+          text: { type: 'string' },
+          characterId: { type: 'string' },
+          supportsIpa: { type: 'boolean' }
+        }
+      },
+      execute: async ({ projectId, action, entry, text, characterId, supportsIpa = false }) => {
+        const { projectFile, project } = await readContainedProject(projectsRoot, projectId);
+        const projDict = Array.isArray(project.audio?.pronunciationDictionary) ? project.audio.pronunciationDictionary : [];
+        const profile = characterId ? (project.audio?.voiceProfiles || []).find(p => p.characterId === characterId) : null;
+        const charDict = Array.isArray(profile?.pronunciationOverrides) ? profile.pronunciationOverrides : [];
+        if (action === 'list') return { projectDictionary: projDict, characterOverrides: charDict };
+        if (action === 'preview') {
+          return {
+            language: detectSegmentLanguage(text || ''),
+            ...applyLayeredPronunciation(text || '', { projectEntries: projDict, characterEntries: charDict, supportsIpa })
+          };
+        }
+        if (!entry?.term) throw new Error('entry.term is required for upsert.');
+        const nextDict = [...projDict.filter(e => String(e.term).toLowerCase() !== String(entry.term).toLowerCase()), entry];
+        const nextProj = { ...project, audio: { ...(project.audio || {}), pronunciationDictionary: nextDict } };
+        await writeFileAtomic(projectFile, JSON.stringify(nextProj, null, 2) + '\n');
+        return { ok: true, count: nextDict.length, projectDictionary: nextDict };
+      }
+    },
+    {
+      name: 'audio_route_select',
+      risk: 'read',
+      description: 'Evaluate eligible speech providers by language, emotion, offline mode, paid policy, health, and circuit-breaker state.',
+      parameters: {
+        type: 'object',
+        properties: {
+          preferredProviderId: { type: 'string' },
+          lockedProviderId: { type: 'string' },
+          language: { type: 'string' },
+          requireEmotion: { type: 'boolean' },
+          offlineOnly: { type: 'boolean' },
+          allowPaidCloud: { type: 'boolean' }
+        }
+      },
+      execute: async (args = {}) => {
+        const { router } = createDefaultVoiceSystem({ env, hardwareProbe: probeComputeHardware });
+        const { eligible, rejected } = await router.selectCandidates({ ...args, ctx: { env, secretStore: store } });
+        return {
+          eligible: eligible.map(c => ({ providerId: c.adapter.id, kind: c.adapter.kind, score: c.score, model: c.health?.model || null })),
+          rejected
+        };
+      }
+    },
+    {
+      name: 'local_tts_status',
+      risk: 'read',
+      description: 'Probe local CPU/RAM/GPU VRAM hardware and check opt-in Kokoro-82M / Qwen3-TTS availability.',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => {
+        const hardware = await probeComputeHardware();
+        const { registry } = createDefaultVoiceSystem({ env, hardwareProbe: async () => hardware });
+        const kokoro = await registry.get('kokoro-local').checkHealth();
+        const qwen3 = await registry.get('qwen3-tts-local').checkHealth();
+        return { hardware, engines: { kokoro, qwen3 } };
+      }
+    },
+    {
+      name: 'audio_timeline_edit',
+      risk: 'write',
+      description: 'Non-destructively trim, split, or update volume/fades/ducking on an audio cue in Canonical Video IR.',
+      parameters: {
+        type: 'object',
+        required: ['projectId', 'cueIndex', 'operation'],
+        properties: {
+          projectId: { type: 'string' },
+          cueIndex: { type: 'number' },
+          operation: { type: 'string', enum: ['trim', 'split', 'update'] },
+          splitFrame: { type: 'number' },
+          trimStartFrames: { type: 'number' },
+          trimEndFrames: { type: 'number' },
+          patch: { type: 'object' }
+        }
+      },
+      execute: async ({ projectId, cueIndex, operation, splitFrame, trimStartFrames, trimEndFrames, patch = {} }) => {
+        const { projectFile, project } = await readContainedProject(projectsRoot, projectId);
+        const tracks = Array.isArray(project.audio?.tracks) ? [...project.audio.tracks] : [];
+        const idx = Math.floor(Number(cueIndex));
+        if (!tracks[idx]) throw new Error(`audio.tracks[${idx}] does not exist.`);
+        if (operation === 'split') {
+          const [a, b] = splitAudioCue(tracks[idx], Math.round(Number(splitFrame)));
+          tracks.splice(idx, 1, a, b);
+        } else if (operation === 'trim') {
+          tracks[idx] = trimAudioCue(tracks[idx], { trimStartFrames, trimEndFrames });
+        } else {
+          tracks[idx] = { ...tracks[idx], ...patch };
+        }
+        const nextProj = { ...project, audio: { ...(project.audio || {}), tracks } };
+        const val = validateProject(nextProj);
+        if (!val.valid) return { ok: false, issues: val.issues };
+        await writeFileAtomic(projectFile, JSON.stringify(nextProj, null, 2) + '\n');
+        return { ok: true, trackCount: tracks.length, updatedCue: tracks[idx] };
+      }
+    },
+    {
+      name: 'audio_qa_check',
+      risk: 'read',
+      description: 'Check loudness (LUFS), true peak, clipping, silence gaps, WPM pace, truncation, and character voice continuity.',
+      parameters: {
+        type: 'object',
+        required: ['projectId'],
+        properties: {
+          projectId: { type: 'string' },
+          audioRelPath: { type: 'string' },
+          transcript: { type: 'string' }
+        }
+      },
+      execute: async ({ projectId, audioRelPath, transcript = '' }) => {
+        const { root, project } = await readContainedProject(projectsRoot, projectId);
+        if (!audioRelPath) return { ok: checkVoiceContinuity(project).ok, continuity: checkVoiceContinuity(project) };
+        const abs = path.resolve(root, audioRelPath);
+        const rel = path.relative(root, abs);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('audioRelPath escapes project workspace.');
+        return runAudioQaChecks({ audioPath: abs, transcript, project });
+      }
+    },
+    {
+      name: 'list_voices',
+      risk: 'read',
+      description: 'Search and list Fish Audio voice library models (GET /model) so you can choose a natural reference_id (voiceId) for narration or custom cloned voices (self: true).',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          language: { type: 'string' },
+          self: { type: 'boolean' },
+          sortBy: { type: 'string', enum: ['score', 'task_count', 'created_at'] },
+          pageSize: { type: 'number' },
+          pageNumber: { type: 'number' }
+        }
+      },
+      execute: async ({ query, language, self, sortBy, pageSize, pageNumber } = {}) => {
+        const audioCfg = await resolveProviderSlotRuntime('audio', providerOpts);
+        if (audioCfg.provider === 'local') {
+          return { provider: 'local', voices: [], note: 'Local offline TTS uses the OS default voice; switch audio slot to fish-audio to search library voices.' };
+        }
+        return listFishAudioVoices({
+          query,
+          language,
+          self,
+          sortBy,
+          pageSize,
+          pageNumber,
+          authMode: audioCfg.authMode,
+          baseUrl: audioCfg.baseUrl || undefined,
+          env,
+          secretStore: store
+        });
+      }
+    },
+    {
       name: 'generate_narration',
       risk: 'write',
-      description: 'Generate narration audio, cues, and captions using the configured audio slot (defaults to Fish Audio direct or local offline TTS).',
-      parameters: { type: 'object', required: ['projectId'], properties: { projectId: { type: 'string' }, provider: { type: 'string' }, voiceId: { type: 'string' }, speed: { type: 'number' } } },
-      execute: async ({ projectId, provider, voiceId, speed }) => {
+      description: 'Generate narration audio, cues, and captions using the configured audio slot (defaults to Fish Audio S3 Pro Free direct or local offline TTS). Supports voiceId (from list_voices), model (s3-pro-free, s3-pro, drama-3, s2.1-pro), speed, volume (dB), emotion tag (e.g. "excited", "warm", "whisper"), temperature, topP, locale, and pronunciation.',
+      parameters: {
+        type: 'object',
+        required: ['projectId'],
+        properties: {
+          projectId: { type: 'string' },
+          provider: { type: 'string' },
+          model: { type: 'string' },
+          voiceId: { type: 'string' },
+          speed: { type: 'number' },
+          volume: { type: 'number' },
+          emotion: { type: 'string' },
+          temperature: { type: 'number' },
+          topP: { type: 'number' },
+          locale: { type: 'string' },
+          pronunciation: { type: 'array', items: { type: 'string' } }
+        }
+      },
+      execute: async ({ projectId, provider, model, voiceId, speed, volume, emotion, temperature, topP, locale, pronunciation }) => {
         const { root, projectFile, project } = await readContainedProject(projectsRoot, projectId);
         const audioCfg = await resolveProviderSlotRuntime('audio', providerOpts);
         const useProvider = provider || (audioCfg.provider === 'local' ? 'local' : 'fish-audio');
@@ -313,9 +547,15 @@ export function createMotionStudioTools({
           mcpUrl: audioCfg.mcpUrl || undefined,
           mcpTool: audioCfg.mcpTool || undefined,
           authMode: audioCfg.authMode,
-          model: audioCfg.model || undefined,
+          model: model || audioCfg.model || undefined,
           voiceId: voiceId ?? (audioCfg.voiceId || undefined),
           speed,
+          volume,
+          emotion,
+          temperature,
+          topP,
+          locale,
+          pronunciation,
           env,
           secretStore: store
         });

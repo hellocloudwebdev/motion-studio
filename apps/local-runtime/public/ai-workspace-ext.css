@@ -4,9 +4,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px 8px;
-  padding: 6px 14px;
+  padding: 5px 16px;
   border-bottom: 1px solid var(--line);
-  background: var(--sidebar);
+  background: color-mix(in srgb, var(--sidebar) 45%, var(--canvas));
   flex-wrap: wrap;
   min-width: 0;
 }

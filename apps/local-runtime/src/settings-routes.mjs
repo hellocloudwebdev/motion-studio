@@ -14,7 +14,7 @@ import {
   saveProviderEntry,
   saveProviderSettings
 } from '../../../packages/orchestrator/src/provider-config.mjs';
-import { addCustomModel, downloadModel, listModels, removeModel } from '../../../packages/orchestrator/src/model-catalog.mjs';
+import { addCustomModel, downloadModel, importLocalModelFile, listModels, removeModel, saveUploadedModelStream } from '../../../packages/orchestrator/src/model-catalog.mjs';
 import { buildClientMcpConfigs, deleteMcpServer, listMcpServers, probeMcpServer, saveMcpServer } from '../../../packages/orchestrator/src/mcp-hub.mjs';
 import {
   SLASH_COMMANDS,
@@ -278,6 +278,25 @@ export function createSettingsRoutes({
         const body = await readJson(req);
         await addCustomModel(body, modelOpts);
         return send(res, 201, await listModels(modelOpts)), true;
+      }
+      if (req.method === 'POST' && pathname === '/api/models/import-file') {
+        const body = await readJson(req);
+        const imported = await importLocalModelFile(body, modelOpts);
+        const listed = await listModels(modelOpts);
+        return send(res, 201, { ...listed, imported }), true;
+      }
+      if (req.method === 'POST' && pathname === '/api/models/upload') {
+        const uploaded = await saveUploadedModelStream({
+          id: parsedUrl.searchParams.get('id') || '',
+          name: parsedUrl.searchParams.get('name') || '',
+          fileName: parsedUrl.searchParams.get('filename') || '',
+          category: parsedUrl.searchParams.get('category') || 'voice',
+          license: parsedUrl.searchParams.get('license') || '',
+          usage: parsedUrl.searchParams.get('usage') || '',
+          contentLength: req.headers['content-length']
+        }, req, modelOpts);
+        const listed = await listModels(modelOpts);
+        return send(res, 201, { ...listed, uploaded }), true;
       }
       const dlMatch = /^\/api\/models\/([a-z0-9_-]+)\/download$/.exec(pathname);
       if (req.method === 'POST' && dlMatch) {

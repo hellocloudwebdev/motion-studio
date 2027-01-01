@@ -1,20 +1,26 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { chmod, lstat, mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { validateProviderUrl } from './provider-config.mjs';
 
-// Opt-in local audio/music/voice model catalog manager.
-// Nothing here downloads automatically during install — every model (including
-// FilmCraft's optional 335 MB Kokoro-82M voice pack) is strictly user-initiated
-// from Settings -> Models. Downloaded files live under modelsDir
-// (default ~/.motion-studio-models) and are never executed.
+// Opt-in local audio/voice model catalog manager.
+// Nothing here downloads automatically during install — only Kokoro-82M is listed
+// in the default catalog (strictly user-initiated from Settings -> Models), and
+// users can upload or import custom model files from their PC. Downloaded or
+// imported files live under modelsDir (default ~/.motion-studio-models) and are
+// never executed.
 
 const DEFAULT_CONFIG_DIR = () => path.join(os.homedir(), '.motion-studio-secrets');
 const DEFAULT_MODELS_DIR = () => path.join(os.homedir(), '.motion-studio-models');
 const MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 const CATEGORIES = new Set(['music', 'sfx', 'voice']);
+const ALLOWED_MODEL_EXTENSIONS = new Set([
+  '.onnx', '.safetensors', '.bin', '.gguf', '.pt', '.pth', '.ckpt',
+  '.npz', '.zip', '.tar', '.gz', '.tgz', '.model'
+]);
 const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB safety cap
 const activeDownloads = new Set();
 const stateWriteQueues = new Map();
@@ -35,78 +41,8 @@ async function updateModelState(configDir, updater) {
 
 export const DEFAULT_MODEL_CATALOG = [
   {
-    id: 'local-synth-builtin',
-    name: 'Motion Studio Local Synth',
-    category: 'sfx',
-    usage: 'Fast procedural SFX & ambient chord beds (no download, CPU only)',
-    sizeLabel: '0 MB (built-in)',
-    vramHint: 'None (CPU)',
-    license: 'MIT (Motion Studio)',
-    downloadKind: 'builtin',
-    sourceUrl: null,
-    downloadUrl: null,
-    installedByDefault: true,
-    builtin: true
-  },
-  {
-    id: 'musicgen-small',
-    name: 'Meta MusicGen Small (~300M)',
-    category: 'music',
-    usage: 'Short instrumental background tracks & fast local loops',
-    sizeLabel: '~1.2–2.3 GB weights',
-    vramHint: '< 4 GB VRAM (or slow CPU)',
-    license: 'MIT (code) / check Hugging Face card for weights',
-    downloadKind: 'external-repo',
-    sourceUrl: 'https://huggingface.co/facebook/musicgen-small',
-    downloadUrl: null,
-    installedByDefault: false,
-    builtin: true
-  },
-  {
-    id: 'musicgen-medium',
-    name: 'Meta MusicGen Medium (~1.5B)',
-    category: 'music',
-    usage: 'Richer multi-instrument scores for ads and longer explainers',
-    sizeLabel: '~6 GB weights',
-    vramHint: '~8 GB VRAM',
-    license: 'Check Hugging Face model card before commercial use',
-    downloadKind: 'external-repo',
-    sourceUrl: 'https://huggingface.co/facebook/musicgen-medium',
-    downloadUrl: null,
-    installedByDefault: false,
-    builtin: true
-  },
-  {
-    id: 'ace-step-1-5',
-    name: 'ACE-Step 1.5 (Music Foundation)',
-    category: 'music',
-    usage: 'Full-length tracks, vocals & structured songs on consumer hardware',
-    sizeLabel: 'Varies by variant (check repo)',
-    vramHint: '< 4 GB (base) to 12 GB+ (XL)',
-    license: 'Check Hugging Face model card terms',
-    downloadKind: 'external-repo',
-    sourceUrl: 'https://huggingface.co/ACE-Music/Ace-Step1.5',
-    downloadUrl: null,
-    installedByDefault: false,
-    builtin: true
-  },
-  {
-    id: 'stable-audio-open-1-0',
-    name: 'Stable Audio Open 1.0 (~1.1B)',
-    category: 'sfx',
-    usage: 'Sound effects, percussion loops, ambience & isolated stems',
-    sizeLabel: '~4.5 GB weights',
-    vramHint: '8–12 GB VRAM',
-    license: 'Non-Commercial (Stability AI Community/Research)',
-    downloadKind: 'external-repo',
-    sourceUrl: 'https://huggingface.co/stabilityai/stable-audio-open-1.0',
-    downloadUrl: null,
-    installedByDefault: false,
-    builtin: true
-  },
-  {
     id: 'kokoro-82m-filmcraft',
-    name: 'FilmCraft Kokoro-82M Neural Voices',
+    name: 'Kokoro-82M Neural Voices',
     category: 'voice',
     usage: 'Optional offline narration inside FilmCraft (not installed by default)',
     sizeLabel: '335 MB',
@@ -129,6 +65,37 @@ export function assertValidModelId(id) {
     throw new Error('Model id must match /^[a-z0-9][a-z0-9_-]{1,63}$/.');
   }
   return id;
+}
+
+export function deriveModelId(rawName, fallback = 'custom-model') {
+  const base = path.basename(String(rawName || '')).replace(/\.[^.]+$/, '');
+  const slug = base.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  if (MODEL_ID_PATTERN.test(slug)) return slug;
+  return fallback;
+}
+
+function isInsidePath(parentDir, targetPath) {
+  const rel = path.relative(path.resolve(parentDir), path.resolve(targetPath));
+  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function formatByteSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function sanitizeModelFileName(rawName) {
+  const base = path.basename(String(rawName || '').trim());
+  const safeFile = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 120);
+  if (!safeFile) throw new Error('Model file name is invalid.');
+  const ext = path.extname(safeFile).toLowerCase();
+  if (!ALLOWED_MODEL_EXTENSIONS.has(ext)) {
+    throw new Error(`Unsupported model file extension "${ext || '(none)'}". Allowed: ${[...ALLOWED_MODEL_EXTENSIONS].join(', ')}.`);
+  }
+  return safeFile;
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', 'localhost.', '127.0.0.1', '[::1]', '::1']);
@@ -277,11 +244,216 @@ export async function listModels({ configDir = DEFAULT_CONFIG_DIR(), modelsDir =
       installed,
       localPath,
       byteSize,
+      originalFileName: rec?.originalFileName ?? entry.originalFileName ?? null,
+      source: rec?.source ?? null,
       sha256: rec?.sha256 ?? null,
       downloadedAt: rec?.downloadedAt ?? null
     });
   }
   return { schemaVersion: '1.0', modelsDir, models };
+}
+
+function normalizeLocalModelMeta(input, safeFile) {
+  if (!input || typeof input !== 'object') throw new Error('Custom model payload must be an object.');
+  const rawId = String(input.id || '').trim().toLowerCase();
+  const id = assertValidModelId(rawId || deriveModelId(input.name || safeFile));
+  if (DEFAULT_MODEL_CATALOG.some(m => m.id === id)) {
+    throw new Error('Model id "' + id + '" is already used by a built-in catalog entry.');
+  }
+  const fallbackName = safeFile.replace(/\.[^.]+$/, '');
+  const name = String(input.name || fallbackName).trim();
+  if (!name || name.length > 120) throw new Error('Model name must contain 1-120 characters.');
+  const category = String(input.category || 'voice').trim().toLowerCase();
+  if (!CATEGORIES.has(category)) throw new Error('Model category must be music, sfx, or voice.');
+  const usage = String(input.usage || 'Custom local model added from PC').trim().slice(0, 240);
+  const license = String(input.license || 'Custom local model (verify license before commercial use)').trim().slice(0, 200);
+  const vramHint = String(input.vramHint || 'Local file').trim().slice(0, 80);
+  const sizeLabel = input.sizeLabel ? String(input.sizeLabel).trim().slice(0, 80) : null;
+  return { id, name, category, usage, license, vramHint, sizeLabel };
+}
+
+async function streamToModelFile(id, safeFile, readChunks, {
+  configDir,
+  modelsDir,
+  maxBytes,
+  meta,
+  source,
+  sizeLabelFallback
+}) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) throw new Error('maxBytes must be a positive number.');
+  const sizeLimitLabel = maxBytes === MAX_DOWNLOAD_BYTES ? '2 GiB safety limit' : 'configured model size limit';
+  const targetDir = path.resolve(modelsDir, id);
+  if (!isInsidePath(modelsDir, targetDir)) throw new Error('Model path escaped modelsDir.');
+  await mkdir(targetDir, { recursive: true, mode: 0o700 });
+  const dest = path.join(targetDir, safeFile);
+  if (!isInsidePath(targetDir, dest)) throw new Error('Model path escaped model directory.');
+  const tmp = dest + '.tmp-' + process.pid + '-' + Date.now() + '-' + randomBytes(6).toString('hex');
+
+  let tmpCreated = false;
+  try {
+    const hash = createHash('sha256');
+    const handle = await open(tmp, 'wx', 0o600);
+    tmpCreated = true;
+    let total = 0;
+    try {
+      await readChunks(async chunk => {
+        if (!chunk || !chunk.length) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > maxBytes) throw new Error('Model file exceeds the ' + sizeLimitLabel + '.');
+        hash.update(buf);
+        await handle.write(buf);
+      });
+      if (total === 0) throw new Error('Model file is empty.');
+      await handle.sync().catch(() => {});
+    } finally {
+      await handle.close().catch(() => {});
+    }
+
+    await rename(tmp, dest);
+    tmpCreated = false;
+    const sha256 = hash.digest('hex');
+    const downloadedAt = new Date().toISOString();
+    let staleLocalPath = null;
+    await updateModelState(configDir, cur => {
+      const prev = cur.installed[id]?.localPath;
+      if (prev && path.resolve(prev) !== path.resolve(dest) && isInsidePath(targetDir, prev)) {
+        staleLocalPath = prev;
+      }
+      const entry = {
+        id,
+        name: meta.name,
+        category: meta.category,
+        usage: meta.usage,
+        sizeLabel: meta.sizeLabel || sizeLabelFallback || formatByteSize(total),
+        vramHint: meta.vramHint,
+        license: meta.license,
+        downloadKind: 'local-file',
+        sourceUrl: null,
+        downloadUrl: null,
+        originalFileName: safeFile,
+        installedByDefault: false,
+        builtin: false
+      };
+      cur.customModels = [...cur.customModels.filter(m => m.id !== id), entry];
+      cur.installed[id] = {
+        localPath: dest,
+        byteSize: total,
+        sha256,
+        source,
+        originalFileName: safeFile,
+        downloadedAt
+      };
+      return cur;
+    });
+    if (staleLocalPath) await rm(staleLocalPath, { force: true }).catch(() => {});
+    return { ok: true, id, status: 'installed', localPath: dest, fileName: safeFile, byteSize: total, sha256, source };
+  } finally {
+    if (tmpCreated) await rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
+export async function importLocalModelFile(input, {
+  configDir = DEFAULT_CONFIG_DIR(),
+  modelsDir = DEFAULT_MODELS_DIR(),
+  maxBytes = MAX_DOWNLOAD_BYTES
+} = {}) {
+  const rawPath = String(input?.filePath || '').trim();
+  if (!rawPath || rawPath.includes('\0')) throw new Error('Provide a valid local model file path.');
+  if (!path.isAbsolute(rawPath)) throw new Error('Local model file path must be an absolute path.');
+
+  const resolvedSource = path.resolve(rawPath);
+  const resolvedConfigDir = path.resolve(configDir);
+  if (isInsidePath(resolvedConfigDir, resolvedSource)) {
+    throw new Error('Refusing to import files from the secrets configuration directory.');
+  }
+
+  const linkInfo = await lstat(resolvedSource).catch(err => {
+    if (err.code === 'ENOENT') throw new Error('Selected model file does not exist.');
+    throw err;
+  });
+  if (linkInfo.isSymbolicLink()) throw new Error('Refusing to import symbolic links as model files.');
+  if (!linkInfo.isFile()) throw new Error('Selected path must be a regular file.');
+
+  const realSource = await realpath(resolvedSource);
+  const realConfigDir = await realpath(resolvedConfigDir).catch(() => null);
+  if (realConfigDir && isInsidePath(realConfigDir, realSource)) {
+    throw new Error('Refusing to import files from the secrets configuration directory.');
+  }
+  const sourceStat = await stat(realSource);
+  if (!sourceStat.isFile()) throw new Error('Selected path must be a regular file.');
+  if (sourceStat.size === 0) throw new Error('Selected model file is empty.');
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) throw new Error('maxBytes must be a positive number.');
+  if (sourceStat.size > maxBytes) {
+    throw new Error('Model file exceeds the ' + (maxBytes === MAX_DOWNLOAD_BYTES ? '2 GiB safety limit' : 'configured model size limit') + '.');
+  }
+
+  const safeFile = sanitizeModelFileName(path.basename(realSource));
+  const meta = normalizeLocalModelMeta(input, safeFile);
+  const dest = path.resolve(modelsDir, meta.id, safeFile);
+  if (path.resolve(realSource) === dest) {
+    throw new Error('Source file is already installed at this model location.');
+  }
+
+  const lockKey = path.resolve(modelsDir, meta.id);
+  if (activeDownloads.has(lockKey)) {
+    throw new Error('An operation is already in progress for model: ' + meta.id);
+  }
+  activeDownloads.add(lockKey);
+  try {
+    return await streamToModelFile(meta.id, safeFile, async absorb => {
+      for await (const chunk of createReadStream(realSource)) {
+        await absorb(chunk);
+      }
+    }, { configDir, modelsDir, maxBytes, meta, source: 'local-file' });
+  } finally {
+    activeDownloads.delete(lockKey);
+  }
+}
+
+export async function saveUploadedModelStream(input, readableStream, {
+  configDir = DEFAULT_CONFIG_DIR(),
+  modelsDir = DEFAULT_MODELS_DIR(),
+  maxBytes = MAX_DOWNLOAD_BYTES
+} = {}) {
+  const safeFile = sanitizeModelFileName(input?.fileName);
+  const meta = normalizeLocalModelMeta(input, safeFile);
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) throw new Error('maxBytes must be a positive number.');
+  const contentLength = Number(input?.contentLength || 0);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new Error('Model file exceeds the ' + (maxBytes === MAX_DOWNLOAD_BYTES ? '2 GiB safety limit' : 'configured model size limit') + '.');
+  }
+
+  const lockKey = path.resolve(modelsDir, meta.id);
+  if (activeDownloads.has(lockKey)) {
+    throw new Error('An operation is already in progress for model: ' + meta.id);
+  }
+  activeDownloads.add(lockKey);
+  try {
+    return await streamToModelFile(meta.id, safeFile, async absorb => {
+      if (Buffer.isBuffer(readableStream) || readableStream instanceof Uint8Array) {
+        await absorb(readableStream);
+        return;
+      }
+      const reader = typeof readableStream?.getReader === 'function' ? readableStream.getReader() : null;
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          try { await absorb(value); }
+          catch (err) { await reader.cancel().catch(() => {}); throw err; }
+        }
+        return;
+      }
+      if (readableStream && typeof readableStream[Symbol.asyncIterator] === 'function') {
+        for await (const chunk of readableStream) await absorb(chunk);
+        return;
+      }
+      throw new Error('Uploaded model stream is invalid.');
+    }, { configDir, modelsDir, maxBytes, meta, source: 'upload' });
+  } finally {
+    activeDownloads.delete(lockKey);
+  }
 }
 
 export async function addCustomModel(input, { configDir = DEFAULT_CONFIG_DIR() } = {}) {

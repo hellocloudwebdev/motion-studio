@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import os from 'node:os';
@@ -193,6 +193,13 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     assert.ok(!html.includes(token), 'HTML shell must never embed the runtime token');
     assert.equal((await fetch(origin + '/app.js')).status, 200);
     assert.equal((await fetch(origin + '/styles.css')).status, 200);
+    // Regression guard: every public static asset (ES modules, stylesheets, icons) must be served.
+    const publicDir = path.resolve('apps/local-runtime/public');
+    for (const fileName of await readdir(publicDir)) {
+      if (fileName === 'index.html') continue;
+      const assetRes = await fetch(origin + '/' + fileName);
+      assert.equal(assetRes.status, 200, `Expected static asset /${fileName} to return 200, got ${assetRes.status}`);
+    }
 
     // Projects CRUD + Range media streaming via HttpOnly cookie
     const createProj = await fetch(origin + '/api/projects', {
@@ -241,9 +248,47 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     const modelsDisc = await (await fetch(origin + '/api/chat/models', { headers: { authorization: 'Bearer ' + token } })).json();
     assert.equal(modelsDisc.models[0].id, 'mock-director-1');
 
-    // Optional audio models catalog
+    // Optional audio models catalog: Kokoro-82M only by default + custom PC file upload/import
     const modelsJson = await (await fetch(origin + '/api/models', { headers: { authorization: 'Bearer ' + token } })).json();
-    assert.equal(modelsJson.models.find(m => m.id === 'kokoro-82m-filmcraft').installedByDefault, false);
+    assert.equal(modelsJson.models.length, 1);
+    assert.equal(modelsJson.models[0].id, 'kokoro-82m-filmcraft');
+    assert.equal(modelsJson.models[0].installedByDefault, false);
+
+    // Unauthenticated upload must be rejected
+    const unauthUpload = await fetch(origin + '/api/models/upload?filename=test.onnx', { method: 'POST', body: Buffer.from('abc') });
+    assert.equal(unauthUpload.status, 401);
+
+    // Raw binary upload from PC
+    const uploadRes = await fetch(origin + '/api/models/upload?id=rt-upload&name=RT+Upload&filename=voice.onnx&category=voice', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/octet-stream' },
+      body: Buffer.from('mock-onnx-upload-bytes')
+    });
+    assert.equal(uploadRes.status, 201);
+    const uploadJson = await uploadRes.json();
+    assert.equal(uploadJson.uploaded.id, 'rt-upload');
+    assert.ok(uploadJson.models.find(m => m.id === 'rt-upload' && m.installed === true));
+
+    // Local file import from PC
+    const localSrc = path.join(cfgDir, '..', path.basename(modelsDir) + '-sample.bin');
+    await writeFile(localSrc, Buffer.from('mock-local-file-bytes'));
+    try {
+      const importRes = await fetch(origin + '/api/models/import-file', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'rt-local', name: 'RT Local', category: 'voice', filePath: localSrc })
+      });
+      assert.equal(importRes.status, 201);
+      const importJson = await importRes.json();
+      assert.equal(importJson.imported.id, 'rt-local');
+      assert.ok(importJson.models.find(m => m.id === 'rt-local' && m.installed === true));
+    } finally {
+      await rm(localSrc, { force: true }).catch(() => {});
+    }
+
+    // Clean up custom uploaded/imported test entries
+    assert.equal((await fetch(origin + '/api/models/rt-upload?entry=true', { method: 'DELETE', headers: { authorization: 'Bearer ' + token } })).status, 200);
+    assert.equal((await fetch(origin + '/api/models/rt-local?entry=true', { method: 'DELETE', headers: { authorization: 'Bearer ' + token } })).status, 200);
 
     // Agent harness E2E: NDJSON stream -> awaiting-approval -> approve -> complete
     const cmds = await (await fetch(origin + '/api/chat/commands', { headers: { authorization: 'Bearer ' + token } })).json();

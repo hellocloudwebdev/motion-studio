@@ -8,6 +8,7 @@ import { resolveMediaExecutable } from './resolve.mjs';
 export { analyzeAudioEnvelope, downsampleEnvelope, envelopeToChartData } from './audio-reactive.mjs';
 // M1.3 platform export presets and safe subtitle-style helpers.
 export { PLATFORM_EXPORT_PRESETS, resolvePlatformPreset, formatSubtitleForceStyle, validateSubtitleLanguage, validateBitrate, validateAudioSampleRate, validatePixelFormat, buildColorGradeFilter } from './presets.mjs';
+export { VOICE_MASTERING_PRESETS, getVoiceMasteringFilterChain, splitAudioCue, trimAudioCue } from './audio-chain.mjs';
 import { buildColorGradeFilter, formatSubtitleForceStyle, validateAudioSampleRate, validateBitrate, validatePixelFormat } from './presets.mjs';
 
 function assertSafePath(value, label) {
@@ -154,12 +155,12 @@ export function buildFinalizationPlan({ input, output, width, height, fps, durat
   if (!Array.isArray(audioInputs)) throw new Error('audioInputs must be an array.');
   const normalizedAudio = audioInputs.map((source, index) => {
     const file = assertSafePath(source.path, 'audio input ' + index);
-    const offset = Number(source.offsetSeconds || 0), volume = Number(source.volume ?? 1);
+    const offset = Number(source.offsetSeconds || 0), sourceIn = Number(source.sourceInSeconds || 0), volume = Number(source.volume ?? 1);
     const duration = source.durationSeconds === undefined ? null : Number(source.durationSeconds);
     const fadeIn = Number(source.fadeInSeconds || 0), fadeOut = Number(source.fadeOutSeconds || 0);
-    if (!Number.isFinite(offset) || offset < 0 || !Number.isFinite(volume) || volume < 0 || volume > 4 || duration !== null && (!Number.isFinite(duration) || duration <= 0) || !Number.isFinite(fadeIn) || fadeIn < 0 || !Number.isFinite(fadeOut) || fadeOut < 0 || fadeOut && duration === null || duration !== null && fadeIn + fadeOut > duration) throw new Error('Invalid audio offset, gain, cue duration or fade range.');
+    if (!Number.isFinite(offset) || offset < 0 || !Number.isFinite(sourceIn) || sourceIn < 0 || !Number.isFinite(volume) || volume < 0 || volume > 4 || duration !== null && (!Number.isFinite(duration) || duration <= 0) || !Number.isFinite(fadeIn) || fadeIn < 0 || !Number.isFinite(fadeOut) || fadeOut < 0 || fadeOut && duration === null || duration !== null && fadeIn + fadeOut > duration) throw new Error('Invalid audio offset, gain, cue duration or fade range.');
     if (source.duckAgainstNarration !== undefined && typeof source.duckAgainstNarration !== 'boolean') throw new Error('duckAgainstNarration must be boolean.');
-    return { path: file, offset, volume, duration, fadeIn, fadeOut, duckAgainstNarration: source.duckAgainstNarration === true, label: ['narration', 'music', 'sfx', 'ambience'].includes(source.kind) ? source.kind : 'audio' };
+    return { path: file, offset, sourceIn, volume, duration, fadeIn, fadeOut, duckAgainstNarration: source.duckAgainstNarration === true, label: ['narration', 'music', 'sfx', 'ambience'].includes(source.kind) ? source.kind : 'audio' };
   });
   if (audioRequired && !normalizedAudio.length) throw new Error('This delivery requires audio, but no audio inputs were supplied.');
   const normalizedOverlays = normalizeOverlays(overlays, { width: Math.round(width), height: Math.round(height), fps });
@@ -191,7 +192,9 @@ export function buildFinalizationPlan({ input, output, width, height, fps, durat
   if (normalizedAudio.length) {
     normalizedAudio.forEach((a, i) => {
       const chain = ['volume=' + a.volume];
-      if (a.duration !== null) chain.push('atrim=duration=' + a.duration.toFixed(6), 'asetpts=PTS-STARTPTS');
+      if (a.sourceIn > 0 && a.duration !== null) chain.push('atrim=start=' + a.sourceIn.toFixed(6) + ':duration=' + a.duration.toFixed(6), 'asetpts=PTS-STARTPTS');
+      else if (a.sourceIn > 0) chain.push('atrim=start=' + a.sourceIn.toFixed(6), 'asetpts=PTS-STARTPTS');
+      else if (a.duration !== null) chain.push('atrim=duration=' + a.duration.toFixed(6), 'asetpts=PTS-STARTPTS');
       if (a.fadeIn) chain.push('afade=t=in:st=0:d=' + a.fadeIn.toFixed(6));
       if (a.fadeOut) chain.push('afade=t=out:st=' + (a.duration - a.fadeOut).toFixed(6) + ':d=' + a.fadeOut.toFixed(6));
       const delay = Math.round(a.offset * 1000);
