@@ -2,7 +2,7 @@
 // CRUD, and MCP Hub management (extracted from server.mjs in Phase 3 Task 3.4).
 
 import { randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -27,6 +27,7 @@ import {
   updateSkill
 } from '../../../packages/agent-harness/src/index.mjs';
 import { chatTurn } from '../../../packages/agent-harness/src/llm-client.mjs';
+import { listFishAudioMcpTools } from '../../../packages/speech-adapter/src/fish-audio.mjs';
 import {
   craftSettingsPath,
   detectCraftCliCapabilities,
@@ -68,6 +69,58 @@ export function createSettingsRoutes({
     return cachedConfiguredSlots.slots;
   };
   const invalidateConfiguredSlots = () => { cachedConfiguredSlots = null; };
+  let cachedFilmcraftKokoro = null;
+  const invalidateFilmcraftKokoro = () => { cachedFilmcraftKokoro = null; };
+  const modelInstallProgress = new Map();
+  const formatBytesShort = bytes => {
+    const n = Number(bytes) || 0;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  };
+  const setProgress = (id, patch) => {
+    const prev = modelInstallProgress.get(id) || { id, active: false, phase: 'idle', downloadedBytes: 0, totalBytes: null, percent: null, message: '', error: null };
+    const next = { ...prev, ...patch, id, updatedAt: Date.now() };
+    modelInstallProgress.set(id, next);
+    return next;
+  };
+  const resolveFilmcraftKokoroDirs = () => {
+    const home = os.homedir();
+    const candidates = [];
+    if (process.platform === 'win32') {
+      candidates.push(path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'FilmCraft', 'models', 'kokoro-82m'));
+    } else if (process.platform === 'darwin') {
+      candidates.push(path.join(home, 'Library', 'Application Support', 'FilmCraft', 'models', 'kokoro-82m'));
+    } else {
+      candidates.push(path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'FilmCraft', 'models', 'kokoro-82m'));
+      candidates.push(path.join(process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'FilmCraft', 'models', 'kokoro-82m'));
+    }
+    const suffix = path.join('FilmCraft', 'models', 'kokoro-82m');
+    return [...new Set(candidates.map(p => path.resolve(p)).filter(p => p.endsWith(suffix)))];
+  };
+  const probeFilmcraftKokoroStatus = async ({ force = false } = {}) => {
+    if (!force && cachedFilmcraftKokoro && Date.now() - cachedFilmcraftKokoro.at < 15_000) {
+      return cachedFilmcraftKokoro.status;
+    }
+    let status;
+    try {
+      const fc = await resolveCraftCommand({ app: 'filmcraft', env: process.env });
+      const raw = await runFixedNodeOrBinary(fc, ['exec', 'tts.voices'], 20_000);
+      const parsed = JSON.parse(raw);
+      const pkg = parsed?.package || {};
+      status = {
+        available: Boolean(pkg.available),
+        installed: Boolean(pkg.installed),
+        missingBytes: Number.isFinite(pkg.missingBytes) ? pkg.missingBytes : null,
+        size: Number.isFinite(pkg.size) ? pkg.size : null
+      };
+    } catch (err) {
+      status = { available: false, installed: false, missingBytes: null, error: String(err?.message || err) };
+    }
+    cachedFilmcraftKokoro = { at: Date.now(), status };
+    return status;
+  };
+  const listModelsWithStatus = async () => listModels(modelOpts);
   const getConfiguredSlots = async () => {
     if (!cachedConfiguredSlots || Date.now() - cachedConfiguredSlots.at > 60_000) {
       cacheConfiguredSlots(await getProviderSummary(providerOpts));
@@ -117,6 +170,28 @@ export function createSettingsRoutes({
         customHeaders: cfg.customHeaders
       });
       return { ok: true, mode: 'models', slot: slotId, entryId: cfg.entryId, label: cfg.label, provider: cfg.provider, modelCount: resModels.models.length, endpoint: resModels.endpoint };
+    }
+    if (slotId === 'audio' && cfg.transport === 'mcp' && cfg.provider !== 'local') {
+      const listed = await listFishAudioMcpTools({
+        mcpUrl: cfg.mcpUrl,
+        baseUrl: cfg.baseUrl,
+        authMode: cfg.authMode,
+        apiKey: cfg.apiKey,
+        authToken: cfg.authToken,
+        model: cfg.model
+      });
+      return {
+        ok: true,
+        mode: 'mcp-tools',
+        slot: slotId,
+        entryId: cfg.entryId,
+        label: cfg.label,
+        provider: cfg.provider,
+        transport: 'mcp',
+        mcpUrl: listed.mcpUrl,
+        toolCount: listed.tools.length,
+        tools: listed.tools
+      };
     }
     return {
       ok: true,
@@ -228,6 +303,32 @@ export function createSettingsRoutes({
         const body = await readJson(req).catch(() => ({}));
         return send(res, 200, await discoverModelsForSlot(slotModelsMatch[1], body)), true;
       }
+      if (req.method === 'POST' && pathname === '/api/providers/audio/mcp-tools') {
+        const body = await readJson(req).catch(() => ({}));
+        const entryId = typeof body.entryId === 'string' && body.entryId.trim() ? body.entryId.trim().toLowerCase() : null;
+        let savedCfg = null;
+        try { savedCfg = await resolveProviderSlotRuntime('audio', entryId ? { ...providerOpts, entryId } : providerOpts); } catch {}
+        const provider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : (savedCfg?.provider || 'fish-audio');
+        const requestedMcpUrl = typeof body.mcpUrl === 'string' && body.mcpUrl.trim()
+          ? body.mcpUrl.trim()
+          : (savedCfg?.mcpUrl || (provider === 'fish-audio' ? 'https://api.fish.audio/mcp' : ''));
+        if (!requestedMcpUrl) {
+          return send(res, 400, { error: 'Enter an MCP URL before fetching tools for a custom audio provider.' }), true;
+        }
+        const norm = u => String(u || '').replace(/\/+$/, '');
+        const canReuseVault = Boolean(savedCfg) && norm(requestedMcpUrl) === norm(savedCfg.mcpUrl) && provider === savedCfg.provider;
+        const typedKey = typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : '';
+        const typedTok = typeof body.authToken === 'string' && body.authToken.trim() ? body.authToken.trim() : '';
+        const listed = await listFishAudioMcpTools({
+          mcpUrl: requestedMcpUrl,
+          baseUrl: body.baseUrl || (canReuseVault ? savedCfg?.baseUrl : undefined),
+          model: body.model || (canReuseVault ? savedCfg?.model : undefined),
+          authMode: body.authMode || (canReuseVault ? savedCfg?.authMode : 'auto'),
+          apiKey: typedKey || (canReuseVault ? savedCfg?.apiKey : undefined),
+          authToken: typedTok || (canReuseVault ? savedCfg?.authToken : undefined)
+        });
+        return send(res, 200, listed), true;
+      }
       const entryModelsMatch = /^\/api\/providers\/([a-z0-9-]+)\/entries\/([a-z0-9][a-z0-9_-]{0,39})\/models$/.exec(pathname);
       if (entryModelsMatch && req.method === 'GET') {
         return send(res, 200, await discoverModelsForSlot(entryModelsMatch[1], { entryId: entryModelsMatch[2] })), true;
@@ -272,17 +373,17 @@ export function createSettingsRoutes({
       }
 
       if (req.method === 'GET' && pathname === '/api/models') {
-        return send(res, 200, await listModels(modelOpts)), true;
+        return send(res, 200, await listModelsWithStatus()), true;
       }
       if (req.method === 'POST' && pathname === '/api/models') {
         const body = await readJson(req);
         await addCustomModel(body, modelOpts);
-        return send(res, 201, await listModels(modelOpts)), true;
+        return send(res, 201, await listModelsWithStatus()), true;
       }
       if (req.method === 'POST' && pathname === '/api/models/import-file') {
         const body = await readJson(req);
         const imported = await importLocalModelFile(body, modelOpts);
-        const listed = await listModels(modelOpts);
+        const listed = await listModelsWithStatus();
         return send(res, 201, { ...listed, imported }), true;
       }
       if (req.method === 'POST' && pathname === '/api/models/upload') {
@@ -295,27 +396,96 @@ export function createSettingsRoutes({
           usage: parsedUrl.searchParams.get('usage') || '',
           contentLength: req.headers['content-length']
         }, req, modelOpts);
-        const listed = await listModels(modelOpts);
+        const listed = await listModelsWithStatus();
         return send(res, 201, { ...listed, uploaded }), true;
       }
-      const dlMatch = /^\/api\/models\/([a-z0-9_-]+)\/download$/.exec(pathname);
+      const progressMatch = /^\/api\/models\/([a-z0-9_-]+)\/progress$/.exec(pathname);
+      if (req.method === 'GET' && progressMatch) {
+        const id = progressMatch[1];
+        const snap = modelInstallProgress.get(id) || { id, active: false, phase: 'idle', downloadedBytes: 0, totalBytes: null, percent: null, message: '', error: null };
+        return send(res, 200, snap), true;
+      }
+      const dlMatch = /^\/api\/models\/([a-z0-9_-]+)\/(download|install)$/.exec(pathname);
       if (req.method === 'POST' && dlMatch) {
-        const body = await readJson(req);
-        const result = await downloadModel(dlMatch[1], {
-          ...modelOpts,
-          downloadUrl: body.downloadUrl || null,
-          onFilmcraftTtsDownload: async () => {
-            const fc = await resolveCraftCommand({ app: 'filmcraft', env: process.env });
-            return { stdout: await runFixedNodeOrBinary(fc, ['exec', 'tts.downloadVoices'], 600_000) };
-          }
+        const modelId = dlMatch[1];
+        const body = await readJson(req).catch(() => ({}));
+        setProgress(modelId, {
+          active: true, phase: 'starting', downloadedBytes: 0, totalBytes: null, percent: null,
+          message: 'Connecting to Hugging Face…', error: null
         });
-        return send(res, 200, result), true;
+        try {
+          const result = await downloadModel(modelId, {
+            ...modelOpts,
+            downloadUrl: body.downloadUrl || null,
+            timeoutMs: 1_200_000,
+            onProgress: p => {
+              const fileLabel = p.fileCount > 1 && p.fileName
+                ? `${p.fileName} (${p.fileIndex}/${p.fileCount}) · `
+                : (p.fileName ? `${p.fileName} · ` : '');
+              const byteLabel = p.totalBytes
+                ? `${formatBytesShort(p.downloadedBytes)} / ${formatBytesShort(p.totalBytes)}`
+                : formatBytesShort(p.downloadedBytes);
+              setProgress(modelId, {
+                active: p.phase !== 'installed',
+                phase: p.phase || 'downloading',
+                downloadedBytes: p.downloadedBytes || 0,
+                totalBytes: p.totalBytes ?? null,
+                percent: Number.isFinite(p.percent) ? p.percent : null,
+                message: p.phase === 'installed' ? 'Installed' : `${fileLabel}${byteLabel}`,
+                error: null
+              });
+            },
+            onFilmcraftTtsDownload: async () => {
+              const fc = await resolveCraftCommand({ app: 'filmcraft', env: process.env });
+              const stdout = await runFixedNodeOrBinary(fc, ['exec', 'tts.downloadVoices', 'wait=true'], 1_200_000);
+              let parsed = null;
+              try { parsed = JSON.parse(stdout); } catch { /* fall through */ }
+              invalidateFilmcraftKokoro();
+              const verified = await probeFilmcraftKokoroStatus({ force: true });
+              const installed = verified.error ? parsed?.installed === true : Boolean(verified.installed);
+              if (!installed) {
+                return { installed: false, reason: verified.error || 'FilmCraft did not finish downloading Kokoro-82M.' };
+              }
+              return { installed: true, stdout: stdout.trim().slice(-400), status: verified };
+            }
+          });
+          setProgress(modelId, {
+            active: false, phase: 'installed', downloadedBytes: result.byteSize || 0,
+            totalBytes: result.byteSize || null, percent: 100, message: 'Installed', error: null
+          });
+          const listed = await listModelsWithStatus();
+          return send(res, 200, { ...listed, ...result }), true;
+        } catch (err) {
+          setProgress(modelId, { active: false, phase: 'error', percent: null, message: String(err?.message || err), error: String(err?.message || err) });
+          throw err;
+        }
       }
       const rmModelMatch = /^\/api\/models\/([a-z0-9_-]+)$/.exec(pathname);
       if (req.method === 'DELETE' && rmModelMatch) {
         const removeCustomEntry = parsedUrl.searchParams.get('entry') === 'true';
-        await removeModel(rmModelMatch[1], { ...modelOpts, removeCustomEntry });
-        return send(res, 200, await listModels(modelOpts)), true;
+        await removeModel(rmModelMatch[1], {
+          ...modelOpts,
+          removeCustomEntry,
+          onFilmcraftTtsUninstall: async () => {
+            for (const dir of resolveFilmcraftKokoroDirs()) {
+              const info = await lstat(dir).catch(() => null);
+              if (!info) continue;
+              if (info.isSymbolicLink()) throw new Error(`Refusing to uninstall symlinked directory: ${dir}`);
+              await rm(dir, { recursive: true, force: true });
+            }
+            invalidateFilmcraftKokoro();
+          }
+        });
+        if (rmModelMatch[1] === 'kokoro-82m-filmcraft') {
+          for (const dir of resolveFilmcraftKokoroDirs()) {
+            const info = await lstat(dir).catch(() => null);
+            if (!info || info.isSymbolicLink()) continue;
+            await rm(dir, { recursive: true, force: true }).catch(() => {});
+          }
+          invalidateFilmcraftKokoro();
+        }
+        modelInstallProgress.delete(rmModelMatch[1]);
+        return send(res, 200, await listModelsWithStatus()), true;
       }
 
       if (req.method === 'GET' && pathname === '/api/settings/info') {

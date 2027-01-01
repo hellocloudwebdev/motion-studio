@@ -1,24 +1,24 @@
-# Motion Studio Skills
+# Motion Studio Skills — v2.0.0
 
-Provider-neutral procedures loaded by specialist agents and external MCP clients as needed. Each skill lives in its own directory with a `SKILL.md` frontmatter header (**16** active skills).
+18 active skills (16 core production skills + 2 voice/audio skills).
 
-| Skill | Use When |
-|-------|----------|
-| [`setup`](setup/SKILL.md) | Fresh installs, `doctor.mjs`, 5-server MCP wiring, OpenCode V2, credentials & Studio UI |
-| [`motion-craft`](motion-craft/SKILL.md) | Anti-AI-slop rules (Tier 0/1 bans), motion physics, 348 Sanzo Wada palettes, composition, kinetic type & sound craft |
-| [`motion-render`](motion-render/SKILL.md) | Zero-dependency Chromium CDP + FFmpeg renderer (`motion-render@1.1.0`), deterministic seed/clock, debug views, claims, scopes & 180° shutter blur |
-| [`mcp-tools-reference`](mcp-tools-reference/SKILL.md) | Exact schemas & parameter keys for all 117 studio MCP tools (`56 video.*`, `8 render.*`, `25 effectcraft.*`, `28 filmcraft.*`) |
-| [`reels-skill`](reels-skill/SKILL.md) | Repeatable 9:16 vertical Reels/Shorts/TikToks, 3–5 word yellow-keyword captions, safe zones, Remotion or HTML5 Canvas |
-| [`providers-and-models`](providers-and-models/SKILL.md) | Configuring 7 custom provider slots, Fish Audio transport/auth, and opt-in audio/music models |
-| [`video-production`](video-production/SKILL.md) | End-to-end `produce` pipeline, reference-video intake, script/storyboard, narration & delivery |
-| [`engine-routing`](engine-routing/SKILL.md) | Routing IR layers across `motion-render`, EffectCraft, Blender, Three.js, FilmCraft & FFmpeg |
-| [`hyperframes-gsap`](hyperframes-gsap/SKILL.md) | GSAP 2D authoring grammar (`composite` groups, charts, reusable components, `useCache`) rendered by `motion-render` |
-| [`blender`](blender/SKILL.md) | Blender EEVEE/Cycles 3D scenes, RGBA overlays, rigid-body physics, particles & Grease Pencil rigs (`--threads 2`) |
-| [`sculta`](sculta/SKILL.md) | Optional pure-Rust parametric CAD / hard-surface 3D prop generator (`sculta-3d@0.6.0` → `.glb`/`.step`/`.3mf`, opt-in in Settings) |
-| [`effectcraft`](effectcraft/SKILL.md) | EffectCraft comps, 308 live effects, expressions, `.ectemplate` renders, 25 governed MCP tools |
-| [`filmcraft`](filmcraft/SKILL.md) | FilmCraft editorial assembly, FCPXML 1.10, 45 export presets, captions, 28 governed MCP tools |
-| [`typography-system`](typography-system/SKILL.md) | Responsive scales, font/script checks, `fitToBox`, safe areas, motion presets |
-| [`qa-and-repair`](qa-and-repair/SKILL.md) | Deterministic QA, `claims` assertions, video scopes, selective undo, advisory critics, bounded repair & delivery comparison |
-| [`skill-evolution`](skill-evolution/SKILL.md) | Governed learning capture, proposal promotion guards (`HIGH_RISK_KINDS`), changelog & rollback |
-
-Keep edits concise, evidence-grounded, versioned, and evaluated before promotion. Never silently change permissions, secrets, dependencies, or executable scripts.
+| Skill | Intended use |
+|---|---|
+| [`blender`](blender/SKILL.md) | Plan, build, render, validate, and recover Blender 5.x 3D scenes for product films, story animation, Geometry Nodes, PBR look development, particles, rigid-body simulations, Grease Pencil, EEVEE, and Cycles. Use for Blender, bpy, .blend, Cycles, EEVEE, Geometry Nodes, lighting, materials, physics, or frame recovery. |
+| [`effectcraft`](effectcraft/SKILL.md) | Author EffectCraft compositions, masks, mattes, effects, expressions, templates, and verified VFX renders. Use for EffectCraft, .ectemplate, .ecproj, rotoscoping, tracking, compositing, or VFX. |
+| [`engine-routing`](engine-routing/SKILL.md) | Choose and coordinate Motion Studio render engines using live capabilities, scene requirements, Canonical Video IR, resource budgets, and output contracts. Use for engine selection, multi-engine scenes, fallback decisions, or routing failures. |
+| [`filmcraft`](filmcraft/SKILL.md) | Assemble verified scene renders, footage, captions, narration, music, effects, color, and final exports in FilmCraft. Use for editorial timeline assembly, FCPXML, loudness, ducking, captions, or master export. |
+| [`hyperframes-gsap`](hyperframes-gsap/SKILL.md) | Author deterministic 2D motion graphics, GSAP timelines, responsive layouts, kinetic typography, reusable compositions, charts, and UI-like scenes rendered through Motion Studio motion-render. Use for GSAP, 2D motion, titles, lower thirds, charts, or HTML Canvas/SVG animation. |
+| [`local-tts`](local-tts/SKILL.md) | Configure and run opt-in offline neural speech synthesis with Kokoro-82M (~334 MB direct Hugging Face download) and custom uploaded local weights (ONNX / Qwen3-TTS). |
+| [`mcp-tools-reference`](mcp-tools-reference/SKILL.md) | Discover and safely use Motion Studio MCP servers and tools, live schemas, parameter contracts, render-job watchdogs, and approval boundaries. Use when invoking MCP, listing tools, diagnosing tool errors, or interpreting server capabilities. |
+| [`motion-craft`](motion-craft/SKILL.md) | Apply professional motion-design craft: visual hierarchy, composition, color, typography, easing, animation physics, pacing, sound, accessibility, and anti-template judgment. Use when designing, critiquing, or refining visual motion. |
+| [`motion-render`](motion-render/SKILL.md) | Render deterministic 2D, Canvas, SVG, GSAP, multi-scene, and supported Three.js compositions through Motion Studio’s Chromium CDP and FFmpeg pipeline. Use for motion-render, browser capture, MP4 rendering, alpha PNG sequences, frame seeking, or render QA. |
+| [`providers-and-models`](providers-and-models/SKILL.md) | Configure and route LLM, image, video, audio, search, TTS, and optional local model providers securely (incl. Fish Audio MCP `https://api.fish.audio/mcp`, custom MCP/API switch, Kokoro HF download, and PC model upload). |
+| [`qa-and-repair`](qa-and-repair/SKILL.md) | Run deterministic technical, media, accessibility, visual, rights, and delivery QA; convert defects into scoped repairs and retests. Use for QA, FFprobe, repair, defects, frame inspection, verification, or delivery acceptance. |
+| [`reels-skill`](reels-skill/SKILL.md) | Produce vertical 9:16 Instagram Reels, YouTube Shorts, and TikTok videos with hooks, story beats, captions, sound design, and platform-specific exports. Use for Reels, Shorts, TikTok, vertical video, or short-form storytime. |
+| [`sculta`](sculta/SKILL.md) | Use the optional Sculta Rust parametric CAD engine to create bounded hard-surface props and mechanical product assets. Use for Sculta, parametric CAD, STEP/STL/3MF, enclosures, brackets, flanges, or product props. |
+| [`setup`](setup/SKILL.md) | Install, diagnose, configure, and validate the Motion Studio local development and production environment, including Node, FFmpeg, Blender, Chromium, EffectCraft, FilmCraft, MCP servers, OpenCode, and provider settings. Use for setup, doctor, install, environment, or MCP connection issues. |
+| [`skill-evolution`](skill-evolution/SKILL.md) | Improve Motion Studio skills, agent prompts, templates, and references using verified production evidence, regression tests, versioning, human review, and rollback. Use for skill updates, evaluation, learning, curation, or promotion. |
+| [`typography-system`](typography-system/SKILL.md) | Select typefaces, verify language and glyph coverage, build responsive type scales, fit text, enforce contrast and safe areas, and animate captions or kinetic typography. Use for typography, fonts, subtitles, captions, Devanagari, glyphs, or text overflow. |
+| [`video-production`](video-production/SKILL.md) | Run an end-to-end Motion Studio video workflow from brief and research through script, storyboard, Canonical Video IR, narration, multi-engine render, QA, repair, editorial, and verified delivery. Use for ads, explainers, launches, storytime, tutorials, or full video production. |
+| [`voice-direction`](voice-direction/SKILL.md) | Direct expressive AI voiceover, EN/HI/Hinglish code-switching, character voice continuity, IPA/pronunciation dictionaries, and Fish Audio / Gemini TTS delivery tags. |

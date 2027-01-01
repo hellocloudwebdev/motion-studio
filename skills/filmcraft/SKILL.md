@@ -1,26 +1,42 @@
 ---
 name: filmcraft
-description: Assemble verified scenes, footage, audio, captions, and color into a final editorial timeline in FilmCraft.
+description: "Assemble verified scene renders, footage, captions, narration, music, effects, color, and final exports in FilmCraft. Use for editorial timeline assembly, FCPXML, loudness, ducking, captions, or master export."
+compatibility: Motion Studio Node 24+; verify live adapter and host versions
+version: 2.0.0
+triggers: ["filmcraft", "editorial timeline", "fcpxml", "timeline assembly", "master export", "audio ducking", "loudness", "caption track", "sequence edit"]
+adapterId: "motion.filmcraft"
+requiredCapabilities: ["timeline-editing", "audio-assembly", "captions", "color", "export", "media-probe"]
+dependencies: ["engine-routing", "qa-and-repair", "providers-and-models"]
+defaultEnabled: true
+deprecated: false
 ---
+# FilmCraft editorial and finishing
 
-# FilmCraft editorial assembly
+## Ownership
+FilmCraft owns the final editorial timeline: shot order, trims, transitions, captions, narration, music, effects, color, audio mix and master export. Use verified scene outputs as inputs. Do not render ordinary motion-graphics layers here; complete specialist EffectCraft comps first.
 
-- Use FilmCraft for timeline editing, pacing, track management, transitions, captions, color, sound post, and master export.
-- Build `.fcproj` sequences from verified scene outputs; interchange in via **FCPXML 1.10** (`packages/editorial-interchange`), FCP7 XML, OTIO, EDL, AAF, or OMF.
-- Do not use FilmCraft as the default renderer for individual motion-graphics layers; complete EffectCraft comps first.
-- Keep scene order and rational integer-frame timing aligned to Canonical Video IR.
-- Every mutation requires an explicit digest-bound approval record (`gateApproval`). Never pass `--allow-offline` (offline media fails closed).
-- **Kokoro TTS (`kokoro-82m-filmcraft`) is NOT installed by default**; download only via explicit approval or Settings -> Audio Models (`/models`).
+## Before editing
+- Verify live FilmCraft server/CLI version, tool list and schema, project roots, sequence frame rate and supported export formats. Do not rely on stale counts or hardcoded preset lists.
+- Probe each source asset: dimensions, rational FPS, duration, codecs, audio layout, color tags, rotation metadata and alpha. Confirm paths and hashes. Missing/offline media must fail closed. Never pass an offline bypass flag.
+- Build a timeline map in integer frames. Convert source timebases deliberately, preserve sync points and record handles/retimes.
 
-## Separate MCP Servers
-- **`filmcraft`:** Storytold's official headless CLI MCP server (`scripts/craft-mcp-launcher.mjs filmcraft`, auto `--headless`).
-- **`motion-studio-filmcraft` (28 governed tools — prefer for production):**
-  - Read-only/inspection: `check_engine`, `list_export_presets` (**45 built-in presets** via `export --list-presets`), `list_commands`/`describe_command`, `inspect_project`, `inspect_sequence`, `inspect_mixer`, `list_tts_voices`, `probe_media`, `plan_editorial_assembly`.
-  - Editorial & post: `import_interchange`, `apply_transition`, `add_captions`, `import_captions`, `export_captions`, `set_clip_audio_gain`, `auto_match_loudness`, `generate_ducking`, `add_markers`, `detect_scene_cuts`, `speed_clip`, `create_tts_narration`, `download_tts_voices` (approval-gated), `run_command`, `run_batch`.
-  - Verified outputs: `export_master` (supports `aac`, `mp3`, `mjpeg`, `mxf-op1a`, `mxf-opatom`, `apv`, plus H.264/ProRes formats with audio-only FFprobe checks), `export_frame`, `render_frame`.
-  - Optional loopback HTTP mode: `http://127.0.0.1:7430/mcp` (optional `MOTION_STUDIO_CRAFT_HTTP_TOKEN`).
-- **Launcher & Settings (updated 2026-12-31):**
-  - Launch via `scripts/craft-studio-mcp-launcher.mjs filmcraft` (calls `startFilmcraftStdioServer()` directly).
-  - Configure all CLI flags (`binaryPath`, `mode`, `bridgePort`, `dataDir`, `gpuRendering`, `readRoots`, `writeRoots`, export format/preset/range/scale/quality, `--no-audio`, `--queue`) in **Settings → Craft Software** (`~/.motion-studio-secrets/craft-settings.json`). `--allow-offline` is strictly policy-locked **OFF**.
-  - Export/render timeouts default to **`0` (unlimited)**.
-  - Verified live read-only tools: `check_engine`, `list_commands`, `describe_command`, `probe_media`, `list_export_presets`, `list_tts_voices`. Mutating tools require Ed25519 human-signed approval; note `filmcraft.run_command` expects `{ command: "<id>", params?: {} }` and `filmcraft.detect_scene_cuts` expects `{ mediaPath }`.
+## Assembly
+1. Create a new derived sequence or revision; do not destructively overwrite source projects.
+2. Import only approved, verified scenes and media; align exact frame ranges and cut points.
+3. Apply transitions only when the story and handles support them. Keep transitions intentional and ensure no black flashes, duplicated frames or gaps.
+4. Place captions and graphics with platform-safe margins; verify the rendered frame, not just the text file. Record caption source and language.
+5. Keep dialogue, music and effects on separate stems until mix approval. Check intelligibility, clipping, loudness, peaks, ducking, phase, fades and sync.
+6. Apply color correction consistently; preserve source/log metadata and avoid double transforms. Record LUT/grade details.
+7. Export a review master first, inspect it, then export target delivery formats using a live-listed preset.
+
+## Approval and tool safety
+All mutations, renders, exports, model/voice downloads and other state-changing operations require current digest-bound human approval. Never route around governance by switching to raw upstream tools. Query live command descriptions before unfamiliar `run_command` calls.
+
+## FCPXML and interchange
+Use the supported interchange layer and the current schema/version (repo presently documents FCPXML 1.10). Validate sequence duration, asset references, frame-rate rationality, captions, audio and metadata after import. A successful XML export is not proof a target NLE imported it correctly.
+
+## Acceptance
+FFprobe the master for codecs, dimensions, rational FPS, exact duration, audio streams, channel count and sync. Listen to dialogue/music/effects; inspect scene cuts, caption timing, color continuity and ending. Produce per-format hashes, export receipts and source provenance. Human approval is required for final speech intelligibility, caption wording, rights and creative acceptance.
+
+## Handoff
+Return sequence ID/revision, timeline frame map, imported sources/hashes, captions/languages, audio stem/mix settings, LUT/color metadata, export preset/format, FFprobe output, listening/visual QA evidence, approvals and delivery manifest.

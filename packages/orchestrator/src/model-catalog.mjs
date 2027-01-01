@@ -39,18 +39,41 @@ async function updateModelState(configDir, updater) {
   finally { if (stateWriteQueues.get(key) === next) stateWriteQueues.delete(key); }
 }
 
+const KOKORO_HF_BASE = 'https://huggingface.co/hexgrad/Kokoro-82M/resolve/main';
+const KOKORO_HF_FILES = Object.freeze([
+  { path: 'config.json', bytes: 2351 },
+  { path: 'kokoro-v1_0.pth', bytes: 327212226 },
+  { path: 'voices/af_heart.pt', bytes: 523425 },
+  { path: 'voices/af_bella.pt', bytes: 523425 },
+  { path: 'voices/af_nicole.pt', bytes: 523430 },
+  { path: 'voices/am_michael.pt', bytes: 523435 },
+  { path: 'voices/am_fenrir.pt', bytes: 523430 },
+  { path: 'voices/am_puck.pt', bytes: 523420 },
+  { path: 'voices/af_aoede.pt', bytes: 523425 },
+  { path: 'voices/af_kore.pt', bytes: 523420 },
+  { path: 'voices/af_sarah.pt', bytes: 523425 },
+  { path: 'voices/hf_alpha.pt', bytes: 523425 },
+  { path: 'voices/hf_beta.pt', bytes: 523420 },
+  { path: 'voices/hm_omega.pt', bytes: 523425 },
+  { path: 'voices/hm_psi.pt', bytes: 523351 }
+]);
+const KOKORO_HF_TOTAL_BYTES = KOKORO_HF_FILES.reduce((sum, f) => sum + f.bytes, 0);
+
 export const DEFAULT_MODEL_CATALOG = [
   {
     id: 'kokoro-82m-filmcraft',
     name: 'Kokoro-82M Neural Voices',
     category: 'voice',
-    usage: 'Optional offline narration inside FilmCraft (not installed by default)',
-    sizeLabel: '335 MB',
+    usage: 'Official hexgrad/Kokoro-82M weights + 9 English & 4 Hindi voices (opt-in)',
+    sizeLabel: '~334 MB',
+    totalBytes: KOKORO_HF_TOTAL_BYTES,
     vramHint: 'CPU / low RAM',
-    license: 'Apache-2.0 (Kokoro-82M) + BSD (CMUdict)',
-    downloadKind: 'filmcraft-tts',
+    license: 'Apache-2.0 (Kokoro-82M by hexgrad)',
+    downloadKind: 'huggingface-bundle',
+    repoId: 'hexgrad/Kokoro-82M',
     sourceUrl: 'https://huggingface.co/hexgrad/Kokoro-82M',
     downloadUrl: null,
+    files: KOKORO_HF_FILES.map(f => ({ ...f, url: `${KOKORO_HF_BASE}/${f.path}` })),
     installedByDefault: false,
     builtin: true
   }
@@ -496,7 +519,8 @@ export async function downloadModel(modelId, {
   timeoutMs = 300_000,
   maxRedirects = 5,
   maxBytes = MAX_DOWNLOAD_BYTES,
-  onFilmcraftTtsDownload = null
+  onFilmcraftTtsDownload = null,
+  onProgress = null
 } = {}) {
   const id = assertValidModelId(modelId);
   const lockKey = path.resolve(modelsDir, id);
@@ -506,117 +530,65 @@ export async function downloadModel(modelId, {
   activeDownloads.add(lockKey);
   try {
     return await downloadModelLocked(id, {
-      downloadUrl: overrideUrl, configDir, modelsDir, fetchImpl, lookupImpl, signal, timeoutMs, maxRedirects, maxBytes, onFilmcraftTtsDownload
+      downloadUrl: overrideUrl, configDir, modelsDir, fetchImpl, lookupImpl, signal, timeoutMs, maxRedirects, maxBytes, onFilmcraftTtsDownload, onProgress
     });
   } finally {
     activeDownloads.delete(lockKey);
   }
 }
 
-async function downloadModelLocked(id, {
-  downloadUrl: overrideUrl = null,
-  configDir,
-  modelsDir,
-  fetchImpl,
-  lookupImpl,
-  signal,
-  timeoutMs,
-  maxRedirects,
-  maxBytes,
-  onFilmcraftTtsDownload
-}) {
-  if (!Number.isFinite(maxBytes) || maxBytes <= 0) throw new Error('maxBytes must be a positive number.');
-  const sizeLimitLabel = maxBytes === MAX_DOWNLOAD_BYTES ? '2 GiB safety limit' : 'configured download size limit';
-  const state = await loadModelState({ configDir });
-  const entry = [...DEFAULT_MODEL_CATALOG, ...state.customModels].find(m => m.id === id);
-  if (!entry) throw new Error('Unknown model id: ' + id);
-  if (entry.downloadKind === 'builtin') {
-    return { ok: true, id, status: 'already-available', message: 'Built-in local synthesizer requires no download.' };
-  }
-  if (entry.downloadKind === 'filmcraft-tts') {
-    if (typeof onFilmcraftTtsDownload !== 'function') {
-      throw new Error('FilmCraft Kokoro-82M download requires FilmCraft CLI integration (not configured in this runtime call).');
-    }
-    const result = await onFilmcraftTtsDownload();
-    await updateModelState(configDir, cur => {
-      cur.installed[id] = { downloadedAt: new Date().toISOString(), source: 'filmcraft-cli' };
-      return cur;
+async function fetchWithSafeRedirects(initialUrl, { fetchImpl, lookupImpl, signal, maxRedirects }) {
+  const initialLoopbackHttp = new URL(initialUrl).protocol === 'http:';
+  let response = null;
+  let finalUrl = initialUrl;
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    await assertPublicDownloadHost(currentUrl, { lookupImpl });
+    response = await fetchImpl(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { accept: 'application/octet-stream, */*' },
+      signal
     });
-    return { ok: true, id, status: 'installed', result };
+    const status = Number(response?.status) || 0;
+    if ([301, 302, 303, 307, 308].includes(status)) {
+      const location = response.headers?.get?.('location');
+      await response.body?.cancel?.().catch?.(() => {});
+      if (!location) throw new Error('Model download redirect was missing a Location header.');
+      if (hop === maxRedirects) throw new Error('Model download exceeded the redirect limit.');
+      const nextRaw = new URL(location, currentUrl).toString();
+      const nextUrl = validateModelUrlAllowQuery(nextRaw, 'Model download redirect URL', { allowLoopbackHttp: initialLoopbackHttp });
+      if (!nextUrl) throw new Error('Model download redirect URL is invalid.');
+      currentUrl = nextUrl;
+      finalUrl = nextUrl;
+      continue;
+    }
+    break;
   }
-
-  const effectiveUrl = validateModelUrlAllowQuery(overrideUrl || entry.downloadUrl, 'Model downloadUrl');
-  if (!effectiveUrl) {
-    throw new Error('This catalog entry links to a model repository (' + entry.sourceUrl + '). Supply a direct HTTPS file URL (e.g. .safetensors/.onnx/.gguf) to download it directly into Motion Studio.');
+  if (!response) throw new Error('Model download did not return a response.');
+  if (!response.ok) {
+    await response.body?.cancel?.().catch?.(() => {});
+    throw new Error('Model download returned HTTP ' + response.status + '.');
   }
-  const initialLoopbackHttp = new URL(effectiveUrl).protocol === 'http:';
+  return { response, finalUrl };
+}
 
-  const targetDir = path.resolve(modelsDir, id);
-  const rel = path.relative(path.resolve(modelsDir), targetDir);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('Model path escaped modelsDir.');
-  await mkdir(targetDir, { recursive: true, mode: 0o700 });
-
-  const urlObj = new URL(effectiveUrl);
-  const rawBase = path.basename(urlObj.pathname) || 'model.bin';
-  const safeFile = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'model.bin';
-  const dest = path.join(targetDir, safeFile);
-  const destRel = path.relative(targetDir, dest);
-  if (!destRel || destRel.startsWith('..') || path.isAbsolute(destRel)) throw new Error('Model path escaped model directory.');
+async function streamResponseToFile(response, dest, { maxBytes, sizeLimitLabel, onChunk }) {
   const tmp = dest + '.tmp-' + process.pid + '-' + Date.now() + '-' + randomBytes(6).toString('hex');
-  const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
-
-  let tmpCreated = false;
+  const hash = createHash('sha256');
+  const handle = await open(tmp, 'wx', 0o600);
+  let tmpCreated = true;
+  let total = 0;
+  const absorb = async chunk => {
+    if (!chunk || !chunk.length) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) throw new Error('Model file exceeds the ' + sizeLimitLabel + '.');
+    hash.update(buf);
+    await handle.write(buf);
+    if (typeof onChunk === 'function') onChunk(buf.length, total);
+  };
   try {
-    // Follow redirects manually so every hop is re-validated for scheme, credentials, and private-IP targets.
-    let response = null;
-    let finalUrl = effectiveUrl;
-    let currentUrl = effectiveUrl;
-    for (let hop = 0; hop <= maxRedirects; hop++) {
-      await assertPublicDownloadHost(currentUrl, { lookupImpl });
-      response = await fetchImpl(currentUrl, {
-        method: 'GET',
-        redirect: 'manual',
-        headers: { accept: 'application/octet-stream, */*' },
-        signal: requestSignal
-      });
-      const status = Number(response?.status) || 0;
-      if ([301, 302, 303, 307, 308].includes(status)) {
-        const location = response.headers?.get?.('location');
-        await response.body?.cancel?.().catch?.(() => {});
-        if (!location) throw new Error('Model download redirect was missing a Location header.');
-        if (hop === maxRedirects) throw new Error('Model download exceeded the redirect limit.');
-        const nextRaw = new URL(location, currentUrl).toString();
-        const nextUrl = validateModelUrlAllowQuery(nextRaw, 'Model download redirect URL', { allowLoopbackHttp: initialLoopbackHttp });
-        if (!nextUrl) throw new Error('Model download redirect URL is invalid.');
-        currentUrl = nextUrl;
-        finalUrl = nextUrl;
-        continue;
-      }
-      break;
-    }
-    if (!response) throw new Error('Model download did not return a response.');
-    if (!response.ok) {
-      await response.body?.cancel?.().catch?.(() => {});
-      throw new Error('Model download returned HTTP ' + response.status + '.');
-    }
-    const contentLength = Number(response.headers?.get?.('content-length') || 0);
-    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-      await response.body?.cancel?.().catch?.(() => {});
-      throw new Error('Model file exceeds the ' + sizeLimitLabel + '.');
-    }
-
-    const hash = createHash('sha256');
-    const handle = await open(tmp, 'wx', 0o600);
-    tmpCreated = true;
-    let total = 0;
-    const absorb = async chunk => {
-      if (!chunk || !chunk.length) return;
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      total += buf.length;
-      if (total > maxBytes) throw new Error('Model file exceeds the ' + sizeLimitLabel + '.');
-      hash.update(buf);
-      await handle.write(buf);
-    };
     try {
       const reader = typeof response.body?.getReader === 'function' ? response.body.getReader() : null;
       if (reader) {
@@ -636,25 +608,175 @@ async function downloadModelLocked(id, {
     } finally {
       await handle.close().catch(() => {});
     }
-
     await rename(tmp, dest);
     tmpCreated = false;
-    const sha256 = hash.digest('hex');
-    await updateModelState(configDir, cur => {
-      cur.installed[id] = { localPath: dest, byteSize: total, sha256, sourceUrl: finalUrl, downloadedAt: new Date().toISOString() };
-      return cur;
-    });
-    return { ok: true, id, status: 'installed', localPath: dest, byteSize: total, sha256 };
+    return { byteSize: total, sha256: hash.digest('hex') };
   } finally {
     if (tmpCreated) await rm(tmp, { force: true }).catch(() => {});
   }
 }
 
-export async function removeModel(modelId, { configDir = DEFAULT_CONFIG_DIR(), modelsDir = DEFAULT_MODELS_DIR(), removeCustomEntry = false } = {}) {
+async function downloadModelLocked(id, {
+  downloadUrl: overrideUrl = null,
+  configDir,
+  modelsDir,
+  fetchImpl,
+  lookupImpl,
+  signal,
+  timeoutMs,
+  maxRedirects,
+  maxBytes,
+  onFilmcraftTtsDownload,
+  onProgress
+}) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) throw new Error('maxBytes must be a positive number.');
+  const sizeLimitLabel = maxBytes === MAX_DOWNLOAD_BYTES ? '2 GiB safety limit' : 'configured download size limit';
+  const state = await loadModelState({ configDir });
+  const entry = [...DEFAULT_MODEL_CATALOG, ...state.customModels].find(m => m.id === id);
+  if (!entry) throw new Error('Unknown model id: ' + id);
+  if (entry.downloadKind === 'builtin') {
+    return { ok: true, id, status: 'already-available', message: 'Built-in local synthesizer requires no download.' };
+  }
+  if (entry.downloadKind === 'huggingface-bundle') {
+    const files = Array.isArray(entry.files) ? entry.files : [];
+    if (!files.length) throw new Error('Model bundle has no configured files.');
+    const targetDir = path.resolve(modelsDir, id);
+    if (!isInsidePath(modelsDir, targetDir)) throw new Error('Model path escaped modelsDir.');
+    await mkdir(targetDir, { recursive: true, mode: 0o700 });
+    const totalExpected = Number(entry.totalBytes) || files.reduce((s, f) => s + (Number(f.bytes) || 0), 0);
+    const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+    let completedBytes = 0;
+    let lastEmitAt = 0;
+    const receipts = [];
+    const manifestHash = createHash('sha256');
+    const emit = (patch, force = false) => {
+      if (typeof onProgress !== 'function') return;
+      const now = Date.now();
+      if (!force && now - lastEmitAt < 120) return;
+      lastEmitAt = now;
+      const downloadedBytes = Math.min(patch.downloadedBytes, totalExpected || patch.downloadedBytes);
+      const percent = totalExpected > 0 ? Math.min(99, Math.round((downloadedBytes / totalExpected) * 100)) : null;
+      onProgress({ phase: 'downloading', downloadedBytes, totalBytes: totalExpected || null, percent, ...patch });
+    };
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const safeRel = String(f.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      const fileUrl = validateModelUrlAllowQuery(f.url, `Model file URL (${safeRel})`);
+      const dest = path.resolve(targetDir, safeRel);
+      if (!isInsidePath(targetDir, dest)) throw new Error(`Model file path escaped model directory: ${safeRel}`);
+      await mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+      emit({ fileName: safeRel, fileIndex: i + 1, fileCount: files.length, downloadedBytes: completedBytes }, true);
+      const { response, finalUrl } = await fetchWithSafeRedirects(fileUrl, { fetchImpl, lookupImpl, signal: requestSignal, maxRedirects });
+      const contentLength = Number(response.headers?.get?.('content-length') || 0);
+      if (Number.isFinite(contentLength) && completedBytes + contentLength > maxBytes) {
+        await response.body?.cancel?.().catch?.(() => {});
+        throw new Error('Model bundle exceeds the ' + sizeLimitLabel + '.');
+      }
+      const res = await streamResponseToFile(response, dest, {
+        maxBytes: Math.max(1, maxBytes - completedBytes),
+        sizeLimitLabel,
+        onChunk: (_chunkLen, fileBytes) => {
+          emit({ fileName: safeRel, fileIndex: i + 1, fileCount: files.length, downloadedBytes: completedBytes + fileBytes });
+        }
+      });
+      completedBytes += res.byteSize;
+      manifestHash.update(`${safeRel}:${res.sha256}\n`);
+      receipts.push({ path: safeRel, localPath: dest, byteSize: res.byteSize, sha256: res.sha256, sourceUrl: finalUrl });
+      emit({ fileName: safeRel, fileIndex: i + 1, fileCount: files.length, downloadedBytes: completedBytes }, true);
+    }
+    const primaryFile = receipts.find(r => r.path.endsWith('.pth') || r.path.endsWith('.onnx')) || receipts[0];
+    const sha256 = manifestHash.digest('hex');
+    await updateModelState(configDir, cur => {
+      cur.installed[id] = {
+        localPath: primaryFile.localPath,
+        modelDir: targetDir,
+        byteSize: completedBytes,
+        sha256,
+        files: receipts,
+        source: 'huggingface',
+        repoId: entry.repoId || null,
+        sourceUrl: entry.sourceUrl,
+        downloadedAt: new Date().toISOString()
+      };
+      return cur;
+    });
+    if (typeof onProgress === 'function') {
+      onProgress({ phase: 'installed', downloadedBytes: completedBytes, totalBytes: completedBytes, percent: 100, fileName: primaryFile.path, fileIndex: files.length, fileCount: files.length });
+    }
+    return { ok: true, id, status: 'installed', localPath: primaryFile.localPath, modelDir: targetDir, byteSize: completedBytes, sha256, fileCount: receipts.length };
+  }
+  if (entry.downloadKind === 'filmcraft-tts') {
+    if (typeof onFilmcraftTtsDownload !== 'function') {
+      throw new Error('FilmCraft Kokoro-82M install requires FilmCraft CLI integration (not configured in this runtime call).');
+    }
+    const result = await onFilmcraftTtsDownload();
+    if (result && result.installed === false) {
+      throw new Error(result.reason || 'FilmCraft reported Kokoro-82M is still not installed after download.');
+    }
+    await updateModelState(configDir, cur => {
+      cur.installed[id] = { downloadedAt: new Date().toISOString(), source: 'filmcraft-cli' };
+      return cur;
+    });
+    return { ok: true, id, status: 'installed', result };
+  }
+
+  const effectiveUrl = validateModelUrlAllowQuery(overrideUrl || entry.downloadUrl, 'Model downloadUrl');
+  if (!effectiveUrl) {
+    throw new Error('This catalog entry links to a model repository (' + entry.sourceUrl + '). Supply a direct HTTPS file URL (e.g. .safetensors/.onnx/.gguf) to download it directly into Motion Studio.');
+  }
+
+  const targetDir = path.resolve(modelsDir, id);
+  const rel = path.relative(path.resolve(modelsDir), targetDir);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('Model path escaped modelsDir.');
+  await mkdir(targetDir, { recursive: true, mode: 0o700 });
+
+  const urlObj = new URL(effectiveUrl);
+  const rawBase = path.basename(urlObj.pathname) || 'model.bin';
+  const safeFile = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'model.bin';
+  const dest = path.join(targetDir, safeFile);
+  const destRel = path.relative(targetDir, dest);
+  if (!destRel || destRel.startsWith('..') || path.isAbsolute(destRel)) throw new Error('Model path escaped model directory.');
+  const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+
+  // Follow redirects manually so every hop is re-validated for scheme, credentials, and private-IP targets.
+  const { response, finalUrl } = await fetchWithSafeRedirects(effectiveUrl, { fetchImpl, lookupImpl, signal: requestSignal, maxRedirects });
+  const contentLength = Number(response.headers?.get?.('content-length') || 0);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await response.body?.cancel?.().catch?.(() => {});
+    throw new Error('Model file exceeds the ' + sizeLimitLabel + '.');
+  }
+  const { byteSize: total, sha256 } = await streamResponseToFile(response, dest, {
+    maxBytes,
+    sizeLimitLabel,
+    onChunk: (_chunkLen, fileBytes) => {
+      if (typeof onProgress === 'function') {
+        const percent = contentLength > 0 ? Math.min(99, Math.round((fileBytes / contentLength) * 100)) : null;
+        onProgress({ phase: 'downloading', fileName: safeFile, downloadedBytes: fileBytes, totalBytes: contentLength || null, percent });
+      }
+    }
+  });
+  await updateModelState(configDir, cur => {
+    cur.installed[id] = { localPath: dest, byteSize: total, sha256, sourceUrl: finalUrl, downloadedAt: new Date().toISOString() };
+    return cur;
+  });
+  return { ok: true, id, status: 'installed', localPath: dest, byteSize: total, sha256 };
+}
+
+export async function removeModel(modelId, {
+  configDir = DEFAULT_CONFIG_DIR(),
+  modelsDir = DEFAULT_MODELS_DIR(),
+  removeCustomEntry = false,
+  onFilmcraftTtsUninstall = null
+} = {}) {
   const id = assertValidModelId(modelId);
   const lockKey = path.resolve(modelsDir, id);
   if (activeDownloads.has(lockKey)) {
-    throw new Error('Cannot remove model while a download is in progress: ' + id);
+    throw new Error('Cannot uninstall model while an install/download is in progress: ' + id);
+  }
+  const state = await loadModelState({ configDir });
+  const entry = [...DEFAULT_MODEL_CATALOG, ...state.customModels].find(m => m.id === id);
+  if (entry?.downloadKind === 'filmcraft-tts' && typeof onFilmcraftTtsUninstall === 'function') {
+    await onFilmcraftTtsUninstall();
   }
   const targetDir = path.resolve(modelsDir, id);
   const rel = path.relative(path.resolve(modelsDir), targetDir);

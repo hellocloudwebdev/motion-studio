@@ -1,59 +1,45 @@
 ---
 name: reels-skill
-description: Build repeatable 9:16 vertical Instagram Reels, YouTube Shorts, and TikToks with dynamic 3-5 word yellow-keyword captions inside safe zones using Remotion (with license check) or standalone HTML5 Canvas + Playwright + FFmpeg.
+description: "Produce vertical 9:16 Instagram Reels, YouTube Shorts, and TikTok videos with hooks, story beats, captions, sound design, and platform-specific exports. Use for Reels, Shorts, TikTok, vertical video, or short-form storytime."
+compatibility: Motion Studio Node 24+; verify live adapter and host versions
+version: 2.0.0
+triggers: ["reel", "reels", "youtube shorts", "shorts", "tiktok", "vertical video", "9:16", "storytime short", "short-form video", "vertical captions"]
+requiredCapabilities: ["2d-motion", "kinetic-typography", "captions", "audio-assembly"]
+dependencies: ["video-production", "motion-craft", "typography-system", "motion-render", "providers-and-models", "qa-and-repair"]
+defaultEnabled: true
+deprecated: false
 ---
+# Short-form vertical production
 
-# Reels Skill (`reels-skill`) — Repeatable Vertical Caption Reels
+## Creative target
+Short-form does not mean a full script compressed into a phone frame. Define audience, promise, hook, curiosity gap, payoff, share/save/comment action, duration, platform and whether the piece is a series episode. Use one clear idea per short.
 
-Use this skill whenever the user wants a **9:16 vertical Reel / Short / TikTok** (`1080×1920`, `30fps`), especially repeatable series with **dynamic captions**, punchy pacing, sound effects, and voiceover.
+## Story architecture
+1. **0–2s hook:** a surprising claim, visual question, contradiction or unresolved action. Avoid generic greetings and channel intros.
+2. **Setup:** minimum context needed to understand the question.
+3. **Escalation:** 2–4 distinct beats; each adds new information or stakes.
+4. **Payoff:** answer or satisfying reveal; do not bury it behind a forced CTA.
+5. **CTA:** one relevant action, short enough not to undermine the ending.
 
-## Choose the Right Renderer
-| Goal | Best Choice | Runs Inside Motion Studio? |
-|---|---|---|
-| One-off original cartoon storytime Reel | **Standalone HTML5 `<canvas>`/`<svg>` + Web Audio + `edge-tts` + `motion-render` (zero Python/Playwright) or Playwright + FFmpeg** | Works **separately** (zero Motion Studio IR required) via `renderCompositionToMp4()` in `packages/render-manager/src/motion-render.mjs`, OR wrapped for audio muxing & FFprobe receipts |
-| Repeatable Reel series with React components & dynamic captions | **Remotion** (`buildRemotionReelScaffold()` in `packages/creative-adapters/src/remotion.mjs`) | Generates a clean Remotion project scaffold; rendering requires opt-in `remotion` install |
-| Hand-rigged cartoon characters with reusable bones/lip-sync | **Blender Grease Pencil** (toggle **Blender ON** in chat) or **Rive** | Blender runs locally (`--threads 2`); Rive has offline validator in `creative-adapters` |
-| Polished team/business/brand videos & final edit | **Motion Studio + EffectCraft + FilmCraft** (user toggles ON/OFF per chat or in External MCP Settings) | Yes — full IR, Ed25519 approvals, FCPXML 1.10 handoff |
+Draft narration and on-screen text separately. Estimate delivery using actual language and speaking rate; time each beat using the final voice sample, not assumed WPM alone.
 
-## Non-Negotiable Vertical Reel Rules
-1. **Canvas & Timing:** Always `1080×1920` (9:16), integer `30fps` (`900` frames for `30.000s`). Drive every animation from a **single clock** (`useCurrentFrame()` in Remotion or `t` in HTML5 Canvas) so scenes and captions never drift.
-2. **Instagram / TikTok Safe Zones:**
-   - Keep **all text and key UI** below **`y = 250px`** (top bar) and above **`y = 1520px`** (`1920 - 400`, bottom buttons/caption overlay).
-   - Recommended caption pill center: `y ≈ 1340–1370px`.
-   - Test with a translucent safe-zone overlay before final export.
-3. **Dynamic Captions (3–5 words per chunk):**
-   - Display every spoken line, **3 to 5 words at a time**, highlighting the **keyword in yellow (`#FFE600`)**.
-   - High-contrast dark pill or thick dark outline (`#1B1528`), rounded bold sans font (`50–64px` at `1080w`).
-   - Align chunks to real word-boundary timestamps (`@remotion/captions` JSON format or `edge-tts` `WordBoundary` events).
-4. **Motion Energy (Never Static):**
-   - Constant subtle life (breathing, blinking, floating shapes, background gradient/sunburst motion).
-   - Squash & stretch, anticipation before big beats, snappy spring/back easing, punch-in zooms, screen shake on jokes, hard cuts or quick wipes.
-   - Sync mouth open/close amplitude to the real voiceover RMS envelope when characters speak.
-5. **Audio & SFX Checklist:**
-   - Target finished soundtrack: **AAC 48 kHz stereo**, exact video duration (e.g., `30.000s`).
-   - Motion Studio provides **13 deterministic SFX presets** (`video.generate_sfx`): `whoosh`, `shimmer`, `pop`, `riser`, `impact`, `thud`, `ding`, `boing`, `record_scratch`, `clock_tick`, `keyboard`, `party_horn`, `camera_click`.
-   - Fit voiceover cleanly inside each scene window (`fitToScene: true`) so lines never bleed over cuts.
-   - Always verify the final MP4 with `ffprobe` (`hasAudio: true`, exact duration, `1080×1920`, `30/1`).
+## Visual production
+- A common starting master is 1080×1920 (9:16), 30 fps, but confirm the current platform's specifications and whether the source frame rate/output requirements differ. Maintain a platform-specific safe-area overlay; UI overlays, ad surfaces and caption controls change, so do not treat hardcoded pixel bands as universal policy.
+- Keep important text away from notches, progress bars, captions, buttons and edge crops. Preview in platform UI when possible.
+- Dynamic captions may use short phrase chunks and selective keyword emphasis; choose chunk length from reading speed and the language. Word boundaries must match actual speech timestamps. Yellow is a stylistic option, not a universal rule; verify contrast and brand palette.
+- Use character-consistent visual language, purposeful camera motion and intentional changes in scale/angle. Avoid continuous motion that competes with narration.
 
-## Remotion Opt-In Setup & License Notice
-> **License:** Remotion uses the **Remotion License** (free for individuals and qualifying small teams ≤ 3 people; paid company license required otherwise). Review https://www.remotion.dev/license before commercial use.
+## Renderer choice
+- Standalone HTML/Canvas/SVG + motion-render for bespoke 2D scenes without React dependencies.
+- Remotion for reusable React-based series only after checking its current license and installation requirements for the intended user/commercial use.
+- Blender Grease Pencil or a verified rig pipeline for hand-drawn/cutout characters; do not imply that generic 3D adapters supply complete character rigs or lip-sync.
+- EffectCraft for specialist comps; FilmCraft for final editorial and audio mix.
 
-Remotion is **never bundled by default**. To render a generated scaffold:
-```bash
-npm install remotion @remotion/cli @remotion/captions @remotion/media-utils react react-dom
-npx remotion render src/index.ts Reel out/reel.mp4 --codec=h264 --crf=18
-```
+## Audio
+Generate a voice sample and confirm language, accent, pronunciation and pacing first. Keep VO dry/clear, music under speech, and SFX selective. Use actual word/phrase timestamps where available. Check loudness and clipping against the target platform's current guidance.
 
-## Using `buildRemotionReelScaffold`
-Import `buildRemotionReelScaffold` from `packages/creative-adapters/src/remotion.mjs` to emit:
-- `package.json` (with exact render script & license note)
-- `src/index.ts` & `src/Root.tsx` (`1080×1920`, `30fps`, exact `durationInFrames`)
-- `src/ReelComposition.tsx` (scene switcher + spring-popping 3–5 word yellow-keyword caption bar strictly inside `y ∈ [250, 1520]` + optional `<Audio>` track)
-- `src/captions.json` (validated 3–5 word chunks with `startFrame`, `endFrame`, `words`, `keywordIndex`)
+## Preflight and delivery
+Check licensed assets, font/glyph support, captions, safe areas, hook/payoff clarity, audio sync, exact ratio/FPS/duration, codec and file size. Watch the entire video at normal speed and at phone size. Check for black frames, frozen frames, flicker and caption collisions.
 
-## Pre-Delivery QA Gate
-- Verify **0** external image URLs unless approved & licensed.
-- Visually inspect a contact sheet across every scene cut plus one `?guides=1` safe-zone frame.
-- Read `motion-craft` (`bans.md` rules) before finalizing: verify no linear entrances, no dead air, legible dwell (`>= 0.3s/word`), and cohesive palette contrast (`>= 4.5:1` via `listWadaPalettes()` when no brand kit is supplied).
-- Use `motion-render@1.1.0` `captureDebugViews({ mode: 'onion' })` to check bounce arcs/spacing and `motionBlur: true` only on fast final renders.
-- Confirm `ffprobe` shows exact width/height/fps/duration and an active `aac` stereo audio track.
+## Output contract
+Return hook, beat sheet, script, caption chunks/timestamps, storyboard, engine route, voice/music/SFX provenance, export preset, full-view/phone-view QA and final file verification.

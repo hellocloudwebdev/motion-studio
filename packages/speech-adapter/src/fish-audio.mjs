@@ -7,9 +7,14 @@ import { assertValidSpeechText, inside, probeAudio, run } from './index.mjs';
 import { applyPronunciationToText, parsePronunciationSpecs, validateLocaleTag } from './direction.mjs';
 
 export const FISH_AUDIO_DEFAULT_BASE_URL = 'https://api.fish.audio';
+export const FISH_AUDIO_DEFAULT_MCP_URL = 'https://api.fish.audio/mcp';
 export const FISH_AUDIO_DEFAULT_MODEL = 's3-pro-free';
-export const FISH_AUDIO_MODELS = Object.freeze(['s3-pro-free', 's3-pro', 'drama-3', 's2.1-pro', 's2.1-pro-free']);
+export const FISH_AUDIO_MODELS = Object.freeze(['s3-pro-free', 's3-pro', 'drama-3', 's2.1-pro', 's2.1-pro-free', 's2-pro', 's1']);
 export const FISH_AUDIO_DEFAULT_MCP_TOOL = 'text_to_speech';
+export const FISH_AUDIO_FORMATS = new Set(['wav', 'mp3', 'pcm', 'opus']);
+export const FISH_AUDIO_MP3_BITRATES = new Set([64, 128, 192]);
+export const FISH_AUDIO_OPUS_BITRATES = new Set([-1000, 24000, 32000, 48000, 64000]);
+export const FISH_AUDIO_LATENCIES = new Set(['normal', 'balanced', 'low']);
 export const FISH_AUDIO_TERMS_NOTE = 'Fish Audio free tier: no TTFA/DPA guarantees; provider may use requests to improve models.';
 const FISH_AUDIO_SORT_MODES = new Set(['score', 'task_count', 'created_at']);
 const EMOTION_TAG_PATTERN = /^[a-zA-Z0-9 ,._'-]{1,48}$/;
@@ -153,9 +158,110 @@ async function defaultMcpClientFactory({ mcpUrl, authorizationHeader, model, sig
   const client = new Client({ name: 'motion-studio-speech', version: '1.0.0-alpha.1' });
   await client.connect(transport);
   return {
+    listTools: () => client.listTools(),
     callTool: ({ name, arguments: toolArgs }) => client.callTool({ name, arguments: toolArgs }),
     close: async () => { await client.close(); }
   };
+}
+
+export async function listFishAudioMcpTools({
+  mcpUrl,
+  baseUrl,
+  apiKey,
+  authToken,
+  authMode,
+  model,
+  timeoutMs = 15_000,
+  env = process.env,
+  secretStore = null,
+  mcpClientFactory = defaultMcpClientFactory,
+  signal
+} = {}) {
+  const requestedAuth = String(authMode ?? env.FISH_AUDIO_AUTH_MODE ?? 'auto').trim().toLowerCase();
+  const canReadSecrets = requestedAuth !== 'none' && typeof secretStore?.getSecret === 'function';
+  const fallbackKey = canReadSecrets && requestedAuth !== 'bearer' && !apiKey && !env.FISH_AUDIO_API_KEY && !env.FISH_API_KEY
+    ? await secretStore.getSecret('FISH_AUDIO_API_KEY')
+    : undefined;
+  const fallbackToken = canReadSecrets && requestedAuth !== 'api-key' && !authToken && !env.FISH_AUDIO_AUTH_TOKEN
+    ? await secretStore.getSecret('FISH_AUDIO_AUTH_TOKEN')
+    : undefined;
+  const resolvedBase = baseUrl || env.FISH_AUDIO_BASE_URL || FISH_AUDIO_DEFAULT_BASE_URL;
+  const isDefaultFishBase = normalizeFishAudioEndpointUrl(resolvedBase, { stripTtsSuffix: true }) === FISH_AUDIO_DEFAULT_BASE_URL;
+  const effectiveMcpUrl = mcpUrl || env.FISH_AUDIO_MCP_URL || (isDefaultFishBase ? FISH_AUDIO_DEFAULT_MCP_URL : '');
+  if (!effectiveMcpUrl) {
+    throw new Error('mcpUrl is required when listing MCP tools for a custom audio provider.');
+  }
+  const config = resolveFishAudioConfig(env, {
+    apiKey: apiKey || fallbackKey || undefined,
+    authToken: authToken || fallbackToken || undefined,
+    authMode,
+    transport: 'mcp',
+    baseUrl,
+    mcpUrl: effectiveMcpUrl,
+    model
+  });
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const activeSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  const mcpClient = await mcpClientFactory({
+    mcpUrl: config.mcpUrl,
+    authorizationHeader: config.authorizationHeader,
+    model: config.model,
+    signal: activeSignal
+  });
+  try {
+    const listed = await mcpClient.listTools();
+    const tools = Array.isArray(listed?.tools) ? listed.tools : [];
+    return {
+      ok: true,
+      mcpUrl: config.mcpUrl,
+      model: config.model,
+      tools: tools.map(t => ({
+        name: String(t?.name || ''),
+        description: String(t?.description || '').slice(0, 240)
+      })).filter(t => t.name)
+    };
+  } finally {
+    await mcpClient?.close?.();
+  }
+}
+
+async function extractFishAudioErrorMessage(response, secretCandidates = []) {
+  let message = 'request failed';
+  try {
+    const raw = await response.text();
+    if (raw.trim()) {
+      let data = null;
+      try { data = JSON.parse(raw); } catch {}
+      if (data && typeof data === 'object') {
+        if (typeof data.message === 'string' && data.message.trim()) message = data.message.trim();
+        else if (typeof data.detail === 'string' && data.detail.trim()) message = data.detail.trim();
+        else if (Array.isArray(data.detail) && data.detail.length) {
+          message = data.detail
+            .slice(0, 4)
+            .map(item => {
+              const loc = Array.isArray(item?.loc) ? item.loc.join('.') : '';
+              const msg = typeof item?.msg === 'string' ? item.msg : JSON.stringify(item);
+              return loc ? `${loc}: ${msg}` : msg;
+            })
+            .join('; ');
+        } else if (typeof data.error === 'string' && data.error.trim()) message = data.error.trim();
+        else if (typeof data.error?.message === 'string' && data.error.message.trim()) message = data.error.message.trim();
+      } else {
+        message = raw.trim().slice(0, 240);
+      }
+    }
+  } catch {}
+  const errorCode = String(response.headers?.get?.('x-fish-error-code') || '').trim();
+  if (errorCode && !message.includes(errorCode)) message = `${message} (${errorCode})`;
+  if (response.status === 402 && !/s3-pro-free/i.test(message)) {
+    message += ' — switch model to "s3-pro-free" or add Fish Audio API credit';
+  }
+  for (const secret of secretCandidates) {
+    if (typeof secret === 'string' && secret.trim().length >= 6) {
+      message = message.split(secret.trim()).join('[redacted]');
+    }
+  }
+  return message.slice(0, 500);
 }
 
 export async function listFishAudioVoices({
@@ -205,8 +311,7 @@ export async function listFishAudioVoices({
   const activeSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   const response = await fetchImpl(url.toString(), { method: 'GET', headers, signal: activeSignal });
   if (!response.ok) {
-    let message = 'request failed';
-    try { const data = await response.json(); if (typeof data?.message === 'string' && data.message.trim()) message = data.message; } catch {}
+    const message = await extractFishAudioErrorMessage(response, [apiKey, authToken, fallbackKey, fallbackToken]);
     throw new Error('Fish Audio model list API returned ' + response.status + ': ' + message);
   }
   const payload = await response.json();
@@ -233,7 +338,7 @@ export async function listFishAudioVoices({
 
 // The narration pipeline expects probeable PCM wav, and the shared silence trim
 // re-encodes to pcm_s16le, so request wav from the provider rather than mp3/opus.
-export async function generateFishAudioSpeech(text, { outputPath, projectRoot, signal, timeoutMs = 120_000, apiKey, authToken, authMode, transport, baseUrl, mcpUrl, mcpTool, model, voiceId, speed, volume, emotion, temperature, topP, locale, pronunciation, fetchImpl = fetch, mcpClientFactory = defaultMcpClientFactory, env = process.env, secretStore = null } = {}) {
+export async function generateFishAudioSpeech(text, { outputPath, projectRoot, signal, timeoutMs = 120_000, apiKey, authToken, authMode, transport, baseUrl, mcpUrl, mcpTool, model, voiceId, format = 'wav', sampleRate, mp3Bitrate, opusBitrate, chunkLength, latency, normalize, repetitionPenalty, normalizeLoudness, speed, volume, emotion, temperature, topP, locale, pronunciation, fetchImpl = fetch, mcpClientFactory = defaultMcpClientFactory, env = process.env, secretStore = null } = {}) {
   assertValidSpeechText(text);
   if (typeof projectRoot !== 'string' || !projectRoot.trim() || typeof outputPath !== 'string' || !outputPath.trim()) throw new Error('A projectRoot and outputPath are required for isolated speech generation.');
   const root = path.resolve(projectRoot), output = path.resolve(outputPath);
@@ -252,8 +357,45 @@ export async function generateFishAudioSpeech(text, { outputPath, projectRoot, s
   const config = resolveFishAudioConfig(env, {
     apiKey: apiKey || fallbackKey || undefined,
     authToken: authToken || fallbackToken || undefined,
-    authMode, transport, baseUrl, mcpUrl, mcpTool, model, voiceId
+    authMode, transport, baseUrl, mcpUrl, mcpTool, model, voiceId: Array.isArray(voiceId) ? undefined : voiceId
   });
+  const safeFormat = String(format || 'wav').trim().toLowerCase();
+  if (!FISH_AUDIO_FORMATS.has(safeFormat)) throw new Error('format must be "wav", "mp3", "pcm", or "opus".');
+  const resolvedSampleRate = sampleRate !== undefined && sampleRate !== null
+    ? Number(sampleRate)
+    : (safeFormat === 'opus' ? 48000 : 44100);
+  if (!Number.isInteger(resolvedSampleRate) || resolvedSampleRate < 8000 || resolvedSampleRate > 48000) {
+    throw new Error('sampleRate must be an integer between 8000 and 48000.');
+  }
+  if (mp3Bitrate !== undefined && !FISH_AUDIO_MP3_BITRATES.has(Number(mp3Bitrate))) {
+    throw new Error('mp3Bitrate must be 64, 128, or 192.');
+  }
+  if (opusBitrate !== undefined && !FISH_AUDIO_OPUS_BITRATES.has(Number(opusBitrate))) {
+    throw new Error('opusBitrate must be -1000, 24000, 32000, 48000, or 64000.');
+  }
+  if (chunkLength !== undefined && (!Number.isInteger(chunkLength) || chunkLength < 100 || chunkLength > 300)) {
+    throw new Error('chunkLength must be an integer between 100 and 300.');
+  }
+  if (latency !== undefined && !FISH_AUDIO_LATENCIES.has(String(latency).trim().toLowerCase())) {
+    throw new Error('latency must be "normal", "balanced", or "low".');
+  }
+  if (normalize !== undefined && typeof normalize !== 'boolean') {
+    throw new Error('normalize must be a boolean.');
+  }
+  if (repetitionPenalty !== undefined && (!Number.isFinite(repetitionPenalty) || repetitionPenalty < 0.5 || repetitionPenalty > 2)) {
+    throw new Error('repetitionPenalty must be a number between 0.5 and 2.');
+  }
+  if (normalizeLoudness !== undefined && typeof normalizeLoudness !== 'boolean') {
+    throw new Error('normalizeLoudness must be a boolean.');
+  }
+  let referenceId = null;
+  if (Array.isArray(voiceId)) {
+    const cleaned = voiceId.map(v => String(v || '').trim()).filter(Boolean);
+    if (!cleaned.length) throw new Error('voiceId array must contain at least one non-empty ID.');
+    referenceId = cleaned;
+  } else if (config.voiceId) {
+    referenceId = config.voiceId;
+  }
   if (speed !== undefined && (!Number.isFinite(speed) || speed < 0.5 || speed > 2)) throw new Error('prosody speed must be a number between 0.5 and 2.');
   if (volume !== undefined && (!Number.isFinite(volume) || volume < -20 || volume > 20)) throw new Error('prosody volume must be a number between -20 and 20 (dB).');
   if (temperature !== undefined && (!Number.isFinite(temperature) || temperature < 0 || temperature > 1)) throw new Error('temperature must be a number between 0 and 1.');
@@ -275,17 +417,24 @@ export async function generateFishAudioSpeech(text, { outputPath, projectRoot, s
   const directedText = normalizedEmotion && !trimmedText.startsWith('[')
     ? `[${normalizedEmotion}] ${trimmedText}`
     : trimmedText;
-  const requestBody = { text: directedText, format: 'wav', sample_rate: 44100 };
-  if (config.voiceId) requestBody.reference_id = config.voiceId;
-  if (speed !== undefined || volume !== undefined) {
+  const requestBody = { text: directedText, format: safeFormat, sample_rate: resolvedSampleRate };
+  if (referenceId) requestBody.reference_id = referenceId;
+  if (safeFormat === 'mp3' && mp3Bitrate !== undefined) requestBody.mp3_bitrate = Number(mp3Bitrate);
+  if (safeFormat === 'opus' && opusBitrate !== undefined) requestBody.opus_bitrate = Number(opusBitrate);
+  if (chunkLength !== undefined) requestBody.chunk_length = chunkLength;
+  if (latency !== undefined) requestBody.latency = String(latency).trim().toLowerCase();
+  if (normalize !== undefined) requestBody.normalize = normalize;
+  if (repetitionPenalty !== undefined) requestBody.repetition_penalty = repetitionPenalty;
+  if (speed !== undefined || volume !== undefined || normalizeLoudness !== undefined) {
     requestBody.prosody = {};
     if (speed !== undefined) requestBody.prosody.speed = speed;
     if (volume !== undefined) requestBody.prosody.volume = volume;
+    if (normalizeLoudness !== undefined) requestBody.prosody.normalize_loudness = normalizeLoudness;
   }
   if (temperature !== undefined) requestBody.temperature = temperature;
   if (topP !== undefined) requestBody.top_p = topP;
   const runId = process.pid + '-' + Date.now();
-  const rawOutput = path.join(realDirectory, '.speech-fish-source-' + runId + '.wav');
+  const rawOutput = path.join(realDirectory, '.speech-fish-source-' + runId + '.' + safeFormat);
   const trimmedOutput = path.join(realDirectory, '.speech-fish-trimmed-' + runId + '.wav');
   try {
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -301,7 +450,12 @@ export async function generateFishAudioSpeech(text, { outputPath, projectRoot, s
       }
     } else {
       // The model id travels in a request header, not the JSON body (Fish Audio contract).
-      const headers = { 'Content-Type': 'application/json', model: config.model };
+      const acceptByFormat = { wav: 'audio/wav', mp3: 'audio/mpeg', pcm: 'audio/L16, audio/pcm', opus: 'audio/opus, audio/ogg' };
+      const headers = {
+        'Content-Type': 'application/json',
+        Accept: `${acceptByFormat[safeFormat] || 'audio/*'}, application/octet-stream, */*`,
+        model: config.model
+      };
       if (config.authorizationHeader) headers.Authorization = config.authorizationHeader;
       const response = await fetchImpl(config.ttsUrl, {
         method: 'POST',
@@ -310,9 +464,13 @@ export async function generateFishAudioSpeech(text, { outputPath, projectRoot, s
         signal: activeSignal
       });
       if (!response.ok) {
-        let message = 'request failed';
-        try { const data = await response.json(); if (typeof data?.message === 'string' && data.message.trim()) message = data.message; } catch {}
+        const message = await extractFishAudioErrorMessage(response, [apiKey, authToken, fallbackKey, fallbackToken]);
         throw new Error('Fish Audio TTS API returned ' + response.status + ': ' + message);
+      }
+      const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+      if (contentType.includes('application/json') || contentType.includes('text/html')) {
+        const bodyPreview = (await response.text().catch(() => '')).trim().slice(0, 200);
+        throw new Error(`Fish Audio TTS API returned unexpected content-type "${contentType}" instead of audio bytes: ${bodyPreview}`);
       }
       audioBytes = Buffer.from(await response.arrayBuffer());
       if (audioBytes.length === 0) throw new Error('Fish Audio returned no audio data.');
@@ -333,9 +491,16 @@ export async function generateFishAudioSpeech(text, { outputPath, projectRoot, s
       mcpTool: config.transport === 'mcp' ? config.mcpTool : null,
       authMode: config.authMode,
       model: config.model,
-      voiceId: config.voiceId ?? null,
+      voiceId: Array.isArray(referenceId) ? referenceId : (referenceId ?? null),
+      format: safeFormat,
+      sampleRate: resolvedSampleRate,
+      chunkLength: chunkLength ?? null,
+      latency: latency !== undefined ? String(latency).trim().toLowerCase() : null,
+      normalize: normalize ?? null,
+      repetitionPenalty: repetitionPenalty ?? null,
       speed: speed ?? null,
       volume: volume ?? null,
+      normalizeLoudness: normalizeLoudness ?? null,
       emotion: normalizedEmotion,
       temperature: temperature ?? null,
       topP: topP ?? null,

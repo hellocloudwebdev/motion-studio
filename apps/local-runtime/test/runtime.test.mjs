@@ -254,6 +254,13 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     assert.equal(modelsJson.models[0].id, 'kokoro-82m-filmcraft');
     assert.equal(modelsJson.models[0].installedByDefault, false);
 
+    // Progress endpoint enforces auth and returns idle snapshot before install
+    assert.equal((await fetch(origin + '/api/models/kokoro-82m-filmcraft/progress')).status, 401);
+    const progJson = await (await fetch(origin + '/api/models/kokoro-82m-filmcraft/progress', { headers: { authorization: 'Bearer ' + token } })).json();
+    assert.equal(progJson.id, 'kokoro-82m-filmcraft');
+    assert.equal(progJson.active, false);
+    assert.equal(progJson.phase, 'idle');
+
     // Unauthenticated upload must be rejected
     const unauthUpload = await fetch(origin + '/api/models/upload?filename=test.onnx', { method: 'POST', body: Buffer.from('abc') });
     assert.equal(unauthUpload.status, 401);

@@ -1,6 +1,13 @@
 ---
 name: voice-direction
-description: Direct expressive AI voiceover, EN/HI/Hinglish code-switching, character voice continuity, IPA/pronunciation dictionaries, and Fish Audio / Gemini TTS delivery tags.
+description: "Direct expressive AI voiceover, EN/HI/Hinglish code-switching, character voice continuity, IPA/pronunciation dictionaries, and Fish Audio / Gemini TTS delivery tags. Use for voice direction, voice casting, Hinglish narration, pronunciation, emotion cues, or audio continuity."
+compatibility: Motion Studio Node 24+; verify live adapter and host versions
+version: 2.0.0
+triggers: ["voice direction", "voice casting", "narration", "hinglish", "hindi voice", "pronunciation", "emotion tag", "voice continuity", "fish audio", "gemini tts", "audio qa"]
+requiredCapabilities: ["voice-directing", "voice-casting", "narration", "pronunciation"]
+dependencies: ["providers-and-models", "qa-and-repair"]
+defaultEnabled: true
+deprecated: false
 ---
 
 # Voice Direction & Audio Continuity (`voice-direction`)

@@ -117,11 +117,14 @@ export const PROVIDER_SLOTS = [
     id: 'audio',
     group: 'audio',
     label: 'Audio & Narration (TTS)',
-    description: 'Defaults to Fish Audio S3 Pro Free direct API (supports s3-pro, s3-pro-free, drama-3, voice discovery, custom base URL, MCP transport, or local offline TTS).',
+    description: 'Defaults to Fish Audio MCP (https://api.fish.audio/mcp). Switch between MCP and API for Fish Audio or custom providers, or use local offline TTS.',
     providers: ['fish-audio', 'local', 'custom'],
     defaultProvider: 'fish-audio',
     defaultBaseUrl: 'https://api.fish.audio',
     defaultModel: 's3-pro-free',
+    defaultTransport: 'mcp',
+    defaultMcpUrl: 'https://api.fish.audio/mcp',
+    defaultMcpTool: 'text_to_speech',
     supportsTransport: true,
     supportsVoice: true,
     supportsOptIn: false,
@@ -500,9 +503,11 @@ async function resolveEntrySummary(meta, entry, { activeEntryId, isSynthetic, en
     authMode: entry.authMode || (isDefault && meta.id === 'audio' ? (env.FISH_AUDIO_AUTH_MODE || 'auto') : 'auto'),
     enabled: entry.enabled !== undefined ? entry.enabled : (isDefault ? defaultEnabledForSlot(meta, env) : !meta.supportsOptIn),
     ...(meta.supportsTransport ? {
-      transport: entry.transport || (isDefault ? (env.FISH_AUDIO_TRANSPORT || 'api') : 'api'),
-      mcpUrl: entry.mcpUrl !== undefined ? entry.mcpUrl : (isDefault ? (env.FISH_AUDIO_MCP_URL || '') : ''),
-      mcpTool: entry.mcpTool !== undefined ? entry.mcpTool : (isDefault ? (env.FISH_AUDIO_MCP_TOOL || 'text_to_speech') : 'text_to_speech')
+      transport: entry.transport || (isDefault ? (env.FISH_AUDIO_TRANSPORT || meta.defaultTransport || 'api') : (provider === 'fish-audio' ? (meta.defaultTransport || 'api') : 'api')),
+      mcpUrl: entry.mcpUrl !== undefined
+        ? entry.mcpUrl
+        : (isDefault ? (env.FISH_AUDIO_MCP_URL || (provider === 'fish-audio' ? (meta.defaultMcpUrl || '') : '')) : (provider === 'fish-audio' ? (meta.defaultMcpUrl || '') : '')),
+      mcpTool: entry.mcpTool !== undefined ? entry.mcpTool : (isDefault ? (env.FISH_AUDIO_MCP_TOOL || meta.defaultMcpTool || 'text_to_speech') : (meta.defaultMcpTool || 'text_to_speech'))
     } : {}),
     ...(meta.supportsVoice ? { voiceId: entry.voiceId !== undefined ? entry.voiceId : (isDefault ? (env.FISH_AUDIO_VOICE_ID || '') : '') } : {}),
     ...(meta.id === 'llm' ? {
@@ -547,6 +552,11 @@ export async function getProviderSummary({ configDir = DEFAULT_CONFIG_DIR(), env
       supportsOptIn: meta.supportsOptIn,
       defaultBaseUrl: meta.defaultBaseUrl,
       defaultModel: meta.defaultModel,
+      ...(meta.supportsTransport ? {
+        defaultTransport: meta.defaultTransport || 'api',
+        defaultMcpUrl: meta.defaultMcpUrl || '',
+        defaultMcpTool: meta.defaultMcpTool || 'text_to_speech'
+      } : {}),
       provider: active.provider,
       baseUrl: active.baseUrl,
       model: active.model,
@@ -777,9 +787,11 @@ export async function resolveProviderSlotRuntime(slotId, { configDir = DEFAULT_C
     authMode: saved.authMode || 'auto',
     enabled: saved.enabled !== undefined ? saved.enabled : !meta.supportsOptIn,
     ...(meta.supportsTransport ? {
-      transport: saved.transport || (isDefault ? (env.FISH_AUDIO_TRANSPORT || 'api') : 'api'),
-      mcpUrl: saved.mcpUrl !== undefined ? saved.mcpUrl : (isDefault ? (env.FISH_AUDIO_MCP_URL || '') : ''),
-      mcpTool: saved.mcpTool !== undefined ? saved.mcpTool : (isDefault ? (env.FISH_AUDIO_MCP_TOOL || 'text_to_speech') : 'text_to_speech')
+      transport: saved.transport || (isDefault ? (env.FISH_AUDIO_TRANSPORT || meta.defaultTransport || 'api') : (activeProvider === 'fish-audio' ? (meta.defaultTransport || 'api') : 'api')),
+      mcpUrl: saved.mcpUrl !== undefined
+        ? saved.mcpUrl
+        : (isDefault ? (env.FISH_AUDIO_MCP_URL || (activeProvider === 'fish-audio' ? (meta.defaultMcpUrl || '') : '')) : (activeProvider === 'fish-audio' ? (meta.defaultMcpUrl || '') : '')),
+      mcpTool: saved.mcpTool !== undefined ? saved.mcpTool : (isDefault ? (env.FISH_AUDIO_MCP_TOOL || meta.defaultMcpTool || 'text_to_speech') : (meta.defaultMcpTool || 'text_to_speech'))
     } : {}),
     ...(meta.supportsVoice ? { voiceId: saved.voiceId !== undefined ? saved.voiceId : (isDefault ? (env.FISH_AUDIO_VOICE_ID || '') : '') } : {}),
     ...(meta.id === 'llm' ? {

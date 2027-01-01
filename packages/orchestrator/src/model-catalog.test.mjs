@@ -36,6 +36,44 @@ test('default model catalog lists only Kokoro-82M (opt-in, not installed by defa
     assert.equal(listed.models.length, 1);
     assert.equal(listed.models[0].id, 'kokoro-82m-filmcraft');
     assert.equal(listed.models[0].installed, false);
+
+    // Hugging Face bundle install downloads all 15 files with progress, SHA-256 manifest, and clean uninstall
+    const requestedUrls = [];
+    const progressEvents = [];
+    const bundleRes = await downloadModel('kokoro-82m-filmcraft', {
+      configDir: cfg,
+      modelsDir: dir,
+      lookupImpl: async () => [{ address: '13.225.5.26', family: 4 }],
+      fetchImpl: async url => {
+        requestedUrls.push(url);
+        if (url.startsWith('https://huggingface.co/') && url.endsWith('/kokoro-v1_0.pth')) {
+          return new Response(null, { status: 302, headers: { location: 'https://us.aws.cdn.hf.co/xet-bridge/kokoro-v1_0.pth' } });
+        }
+        return new Response(streamOf(['ok-' + path.basename(url)]), { status: 200 });
+      },
+      onProgress: p => progressEvents.push(p)
+    });
+    assert.equal(bundleRes.status, 'installed');
+    assert.equal(bundleRes.fileCount, 15);
+    assert.ok(requestedUrls.some(u => u === 'https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/kokoro-v1_0.pth'));
+    assert.ok(requestedUrls.some(u => u === 'https://us.aws.cdn.hf.co/xet-bridge/kokoro-v1_0.pth'));
+    assert.ok(requestedUrls.some(u => u === 'https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/voices/hf_alpha.pt'));
+    assert.ok(progressEvents.some(p => p.phase === 'installed' && p.percent === 100));
+
+    const afterOk = await listModels({ configDir: cfg, modelsDir: dir });
+    assert.equal(afterOk.models[0].installed, true);
+    assert.ok(afterOk.models[0].localPath.endsWith('kokoro-v1_0.pth'));
+    assert.deepEqual(await readdir(path.join(dir, 'kokoro-82m-filmcraft')), ['config.json', 'kokoro-v1_0.pth', 'voices']);
+
+    let uninstalled = false;
+    await removeModel('kokoro-82m-filmcraft', {
+      configDir: cfg,
+      modelsDir: dir,
+      onFilmcraftTtsUninstall: async () => { uninstalled = true; }
+    });
+    assert.equal(uninstalled, false, 'HF bundle uninstall cleans local modelsDir directly without needing FilmCraft callback');
+    const afterRm = await listModels({ configDir: cfg, modelsDir: dir });
+    assert.equal(afterRm.models[0].installed, false);
   } finally {
     await rm(cfg, { recursive: true, force: true });
     await rm(dir, { recursive: true, force: true });

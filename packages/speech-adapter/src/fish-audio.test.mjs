@@ -8,11 +8,13 @@ import path from 'node:path';
 import {
   generateFishAudioSpeech,
   listFishAudioVoices,
+  listFishAudioMcpTools,
   resolveFishAudioOptions,
   resolveFishAudioConfig,
   normalizeFishAudioEndpointUrl,
   extractMcpAudioBytes,
   FISH_AUDIO_DEFAULT_BASE_URL,
+  FISH_AUDIO_DEFAULT_MCP_URL,
   FISH_AUDIO_DEFAULT_MODEL,
   FISH_AUDIO_MODELS,
   FISH_AUDIO_DEFAULT_MCP_TOOL,
@@ -60,7 +62,7 @@ function errorResponse(status, message) {
 
 test('resolves Fish Audio credentials from the environment and requires a key', () => {
   assert.equal(FISH_AUDIO_DEFAULT_MODEL, 's3-pro-free');
-  assert.ok(FISH_AUDIO_MODELS.includes('s3-pro') && FISH_AUDIO_MODELS.includes('drama-3'));
+  assert.ok(FISH_AUDIO_MODELS.includes('s3-pro') && FISH_AUDIO_MODELS.includes('drama-3') && FISH_AUDIO_MODELS.includes('s2-pro') && FISH_AUDIO_MODELS.includes('s1'));
   assert.throws(() => resolveFishAudioOptions({}), /FISH_AUDIO_API_KEY \(or FISH_API_KEY\) is required/);
   assert.throws(() => resolveFishAudioOptions({ FISH_API_KEY: ' ' }), /FISH_AUDIO_API_KEY \(or FISH_API_KEY\) is required/);
   assert.deepEqual(resolveFishAudioOptions({ FISH_AUDIO_API_KEY: TEST_API_KEY }), { apiKey: TEST_API_KEY, model: FISH_AUDIO_DEFAULT_MODEL, voiceId: undefined });
@@ -175,6 +177,29 @@ test('resolves Fish Audio config across api/mcp transports and auto/api-key/bear
   assert.equal(mcpCfg.mcpTool, 'fish_tts');
   assert.equal(mcpCfg.authMode, 'bearer');
   assert.equal(mcpCfg.authorizationHeader, 'Bearer mcp-tok');
+});
+
+test('listFishAudioMcpTools defaults Fish Audio to api.fish.audio/mcp and refuses blank mcpUrl for custom baseUrl', async () => {
+  const seen = [];
+  const res = await listFishAudioMcpTools({
+    apiKey: TEST_API_KEY,
+    env: {},
+    mcpClientFactory: async opts => {
+      seen.push(opts);
+      return {
+        listTools: async () => ({ tools: [{ name: 'text_to_speech', description: 'Convert text to speech' }] }),
+        close: async () => {}
+      };
+    }
+  });
+  assert.equal(res.ok, true);
+  assert.equal(seen[0].mcpUrl, FISH_AUDIO_DEFAULT_MCP_URL);
+  assert.equal(res.tools[0].name, 'text_to_speech');
+
+  await assert.rejects(
+    () => listFishAudioMcpTools({ apiKey: TEST_API_KEY, baseUrl: 'https://custom.example.com', env: {} }),
+    /mcpUrl is required/
+  );
 });
 
 test('supports custom baseUrl with authMode none, secretStore bearer fallback, and MCP transport audio generation', async t => {
@@ -348,4 +373,84 @@ test('listFishAudioVoices queries GET /model cleanly and sanitizes voice records
     isPrivate: true
   });
   assert.ok(res.recommendedModels.includes('s3-pro-free'));
+});
+
+test('supports full /v1/tts OpenAPI params, multi-speaker reference_id, rich 402/422 errors, and JSON content-type rejection', async t => {
+  if (!ffmpegAvailable()) { t.skip('This runner does not have its platform FFmpeg tools installed.'); return; }
+  const root = await mkdtemp(path.join(os.tmpdir(), 'motion-speech-fish-openapi-'));
+  try {
+    const sampleWav = wavBytes({ durationSeconds: 1.5, trailingSilenceSeconds: 0.4 });
+    const seen = [];
+    const receipt = await generateFishAudioSpeech('Namaste world.', {
+      projectRoot: root,
+      outputPath: path.join(root, 'assets', 'openapi.wav'),
+      apiKey: TEST_API_KEY,
+      model: 's2-pro',
+      voiceId: ['speaker-a', 'speaker-b'],
+      chunkLength: 200,
+      latency: 'normal',
+      normalize: true,
+      repetitionPenalty: 1.2,
+      normalizeLoudness: true,
+      speed: 1.1,
+      volume: 2,
+      fetchImpl: async (url, opts) => { seen.push({ url, opts }); return audioResponse(sampleWav); }
+    });
+    const sent = JSON.parse(seen[0].opts.body);
+    assert.deepEqual(sent.reference_id, ['speaker-a', 'speaker-b']);
+    assert.equal(sent.chunk_length, 200);
+    assert.equal(sent.latency, 'normal');
+    assert.equal(sent.normalize, true);
+    assert.equal(sent.repetition_penalty, 1.2);
+    assert.deepEqual(sent.prosody, { speed: 1.1, volume: 2, normalize_loudness: true });
+    assert.equal(seen[0].opts.headers.model, 's2-pro');
+    assert.match(seen[0].opts.headers.Accept, /audio\/wav/);
+    assert.equal(receipt.verified, true);
+
+    await assert.rejects(
+      () => generateFishAudioSpeech('Bad chunk.', { projectRoot: root, outputPath: path.join(root, 'x.wav'), apiKey: TEST_API_KEY, chunkLength: 50, fetchImpl: async () => audioResponse(sampleWav) }),
+      /chunkLength must be an integer between 100 and 300/
+    );
+    await assert.rejects(
+      () => generateFishAudioSpeech('Bad latency.', { projectRoot: root, outputPath: path.join(root, 'x.wav'), apiKey: TEST_API_KEY, latency: 'turbo', fetchImpl: async () => audioResponse(sampleWav) }),
+      /latency must be/
+    );
+
+    // 402 with x-fish-error-code includes actionable s3-pro-free hint and redacts any echoed key
+    await assert.rejects(
+      () => generateFishAudioSpeech('Credit check.', {
+        projectRoot: root, outputPath: path.join(root, 'x.wav'), apiKey: TEST_API_KEY,
+        fetchImpl: async () => new Response(JSON.stringify({ detail: 'No balance for key ' + TEST_API_KEY }), {
+          status: 402, headers: { 'content-type': 'application/json', 'x-fish-error-code': 'api_key_spend_limit_exceeded' }
+        })
+      }),
+      err => {
+        assert.match(err.message, /402.*api_key_spend_limit_exceeded.*s3-pro-free/i);
+        assert.ok(!err.message.includes(TEST_API_KEY));
+        return true;
+      }
+    );
+
+    // 422 FastAPI validation array detail
+    await assert.rejects(
+      () => generateFishAudioSpeech('Validation check.', {
+        projectRoot: root, outputPath: path.join(root, 'x.wav'), apiKey: TEST_API_KEY,
+        fetchImpl: async () => new Response(JSON.stringify({ detail: [{ loc: ['body', 'chunk_length'], msg: 'Input should be <= 300' }] }), {
+          status: 422, headers: { 'content-type': 'application/json' }
+        })
+      }),
+      /422: body\.chunk_length: Input should be <= 300/
+    );
+
+    // Reject HTTP 200 JSON disguised as audio bytes
+    await assert.rejects(
+      () => generateFishAudioSpeech('Bad CT.', {
+        projectRoot: root, outputPath: path.join(root, 'x.wav'), apiKey: TEST_API_KEY,
+        fetchImpl: async () => new Response('{"error":"not audio"}', { status: 200, headers: { 'content-type': 'application/json' } })
+      }),
+      /unexpected content-type/
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

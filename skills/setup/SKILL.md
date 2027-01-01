@@ -1,21 +1,37 @@
 ---
-name: motion-studio-setup
-description: Set up, diagnose or update the Motion Studio local video-production environment, 5 craft MCP servers, OpenCode V2 integration, and Studio UI.
+name: setup
+description: "Install, diagnose, configure, and validate the Motion Studio local development and production environment, including Node, FFmpeg, Blender, Chromium, EffectCraft, FilmCraft, MCP servers, OpenCode, and provider settings. Use for setup, doctor, install, environment, or MCP connection issues."
+compatibility: Motion Studio Node 24+; verify live adapter and host versions
+version: 2.0.0
+triggers: ["setup", "install motion studio", "doctor", "environment issue", "mcp setup", "configure mcp", "chromium install", "ffmpeg setup", "blender not detected", "craft software settings"]
+requiredCapabilities: ["planning"]
+dependencies: ["mcp-tools-reference"]
+defaultEnabled: true
+deprecated: false
 ---
+# Motion Studio setup and diagnostics
 
-# Motion Studio setup
+## Before changing anything
+Read the current `VERSION`, `AGENTS.md`, installation docs, host integration docs and change log. Inspect OS, architecture, Node version, package manager, project root, user data/config paths and current running services. Back up user configuration before changes.
 
-1. Inspect `VERSION`, `AGENTS.md`, `docs/INSTALLATION.md`, and `docs/HOST-INTEGRATION.md` before changing setup.
-2. Run `node scripts/doctor.mjs` to inspect Node 24+, npm, FFmpeg/FFprobe (`libass`), Blender (`--threads 2` cap), **`motion-render`** + installed Chrome/Edge/Chromium, EffectCraft CLI, FilmCraft CLI, and credential *presence* booleans (never read secret values).
-3. On a fresh machine, run `.\install.ps1` (Windows) or `./install.sh` (macOS/Linux). Do not bypass OS package-manager prompts or auto-install optional voice/music models (`kokoro-82m-filmcraft` stays opt-in).
-4. Verify the **5 separate stdio MCP servers** (craft-only stack; zero Adobe/UXP):
-   - `motion-studio` (64 tools — 56 `video.*` + 8 async `render.*` incl. `render.check_health`; renders via `motion-render@1.0.0`)
-   - `effectcraft` (Storytold official CLI MCP, auto `--headless` / `--when-closed`; reads `Settings → Craft Software`)
-   - `motion-studio-effectcraft` (25 governed tools incl. `list_effects`, `render_template`)
-   - `filmcraft` (Storytold official CLI MCP, auto `--bridge` on 0.21.1; reads `Settings → Craft Software`)
-   - `motion-studio-filmcraft` (28 governed tools incl. `list_export_presets`)
-5. For **OpenCode V2 CLI / Rune Desktop**, use `adapters/opencode/opencode.json` (`mcp.servers.<name>` with `"type": "local"` and `"command": [...]`; disable with `"disabled": true`).
-6. For external API keys and custom providers, store secrets strictly through `createSecretStore()` or the loopback Studio UI (`MOTION_STUDIO_TOKEN` required, `http://127.0.0.1:47831/settings` and `/models`).
-7. Run `npm test`, `node --test "scripts/**/*.test.mjs"`, and `npm audit --omit=dev` after setup or updates. Back up user-level configs before editing.
+## Preflight
+Run the repository's doctor and inspect its structured output. Verify separately: Node (currently documented Node 24+), package install state, FFmpeg and FFprobe (including required filters/codecs), Chromium executable, Blender version and thread policy, EffectCraft CLI, FilmCraft CLI, Sculta opt-in state, MCP configuration, OpenCode host config, provider readiness and credential presence. Never read/print secret values.
 
-Report installed software, detected craft CLIs, host integrations, skipped optional items (`kokoro-82m`, paid API opt-ins), and warnings separately. Never claim an engine works solely because its package is installed.
+## Install and configure
+- Use repository-maintained install scripts and pinned dependencies. Review install actions before executing; do not bypass OS/package-manager prompts.
+- Do not auto-install optional voices, music models, paid providers or optional CAD tools. Ask for explicit approval first.
+- Configure local MCP servers from the current repo's generated/maintained config. Use exact current server IDs, commands and transport. Keep disabled tools disabled.
+- Keep provider secrets in the application secret store or environment variables only. Do not place secrets in `providers.json`, CLI flags, project IR or source control.
+- Keep remote services disabled unless the user requests and configures them; loopback HTTP needs authenticated local access.
+
+## Health verification
+A successful package installation does not prove an engine works. Run capability-specific probes: FFmpeg encode/probe smoke; Chromium CDP handshake and deterministic tiny render; Blender version/engine check and tiny render; Craft CLI live tool/catalog inspection; MCP list-tools and safe read-only test; provider ping with masked result.
+
+## Tests
+Run the relevant package test suite, full `npm test`, scripts tests, security invariants and production dependency audit as documented by the current repository. Report exact commands, exit codes and skipped tests. Do not claim tests passed if not run or if toolchain prerequisites caused skips.
+
+## Troubleshooting
+For failed service/tool: capture redacted diagnostics, exact executable/version, command/args without secrets, error line, platform and reproduction steps. Avoid deleting caches/config or reinstalling before diagnosis. Preserve user project data.
+
+## Completion report
+Separate installed, detected, actively verified, unavailable, skipped optional and warning items. State backup location and changed paths. Give rollback steps and list outstanding blockers.

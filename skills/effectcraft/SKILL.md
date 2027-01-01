@@ -1,26 +1,37 @@
 ---
 name: effectcraft
-description: Plan and produce specialist EffectCraft motion graphics, compositing, effects, expressions, and .ectemplate renders.
+description: "Author EffectCraft compositions, masks, mattes, effects, expressions, templates, and verified VFX renders. Use for EffectCraft, .ectemplate, .ecproj, rotoscoping, tracking, compositing, or VFX."
+compatibility: Motion Studio Node 24+; verify live adapter and host versions
+version: 2.0.0
+triggers: ["effectcraft", "ectemplate", ".ecproj", "compositing", "track matte", "rotoscope", "roto", "mask", "vfx effect", "effect catalog", "expressions"]
+adapterId: "motion.effectcraft"
+requiredCapabilities: ["compositing", "vfx", "tracking", "roto"]
+dependencies: ["engine-routing", "qa-and-repair"]
+defaultEnabled: true
+deprecated: false
 ---
-
 # EffectCraft production
 
-- Use EffectCraft for complex motion graphics, compositing, effects (**308 built-in** via `exec effect.list --json`), expressions (`transform/`, `effects/#`, `color/`, `geometry/`, `opacity`), and 3D cameras/lights.
-- Treat the Canonical Video IR as source of truth; `.ecproj` files are derived versioned JSON artifacts (never edit as binary).
-- Auto-detects CLI capabilities (`--headless`, `--automation-read-root`, `--automation-write-root`, `--autosave`, `--allow-missing`, `--allow-missing-effects`, `--list-presets`, `--template`, `--when-closed`).
-- Every mutation requires an explicit digest-bound approval record (`gateApproval`); alpha tool — verify renders via FFprobe + SHA-256, never trust receipt metadata alone.
-- Complete EffectCraft comps **before** FilmCraft editorial assembly.
+## Role boundary
+EffectCraft owns specialist comps and VFX layers: masks, track mattes, compositing, effect stacks, expressions and template renders. Canonical Video IR remains the source of truth; `.ecproj`/template project artifacts are derived, versioned work products. Do not use EffectCraft as the default renderer for ordinary GSAP 2D scenes or as the final editorial timeline.
 
-## Separate MCP Servers
-- **`effectcraft`:** Storytold's official headless CLI MCP server (`scripts/craft-mcp-launcher.mjs effectcraft`, auto `--headless`).
-- **`motion-studio-effectcraft` (25 governed tools — prefer for production):**
-  - Read-only/inspection: `check_engine` (optional `readRoots`/`writeRoots`), `list_effects` (308 live effects), `list_commands`/`describe_command`, `inspect`, `get_property`, `layer_props`, `list_fonts`, `plan_scene`.
-  - Compositing & interchange: `add_mask`, `set_track_matte`, `set_blend_mode`, `set_parent`, `add_marker`, `set_work_area`, `import_timeline`, `export_timeline`, `export_lottie`, `run_command`, `run_batch`.
-  - Verified renders: `render_scene`, `render_comp`, `render_frame`, `render_queue`, **`render_template`** (`.ectemplate` rendering, capability-checked `--allow-missing-effects`).
-  - Arbitrary JavaScript `script` / `script_ui` surfaces stay unexposed (`allowArbitraryScript: false`).
-  - Optional loopback HTTP mode: `http://127.0.0.1:7420/mcp` (optional `MOTION_STUDIO_CRAFT_HTTP_TOKEN`).
-- **Launcher & Settings (updated 2026-12-31):**
-  - Launch via `scripts/craft-studio-mcp-launcher.mjs effectcraft` (calls `startEffectCraftStdioServer()` directly).
-  - Configure all CLI flags (`binaryPath`, `mode`, `bridgePort`, `whenClosed`, `autosave`, `gpu`, `helpersEnabled`, `readRoots`, `writeRoots`, `allowMissing`, `allowMissingEffects`, encoding defaults) in **Settings → Craft Software** (`~/.motion-studio-secrets/craft-settings.json`; env vars override saved values).
-  - Render timeouts default to **`0` (unlimited)** so long compositions are never killed arbitrarily.
-  - Verified live read-only tools: `check_engine`, `list_commands`, `describe_command`, `list_effects`, `list_fonts`. Mutating tools (`run_command`, `render_*`, `export_*`, `add_mask`, etc.) require Ed25519 human-signed approval; note `effectcraft.run_command` expects `{ command: "<id>", params?: {} }`.
+## Required workflow
+1. Inspect live server availability, CLI version, allowed read/write roots, current project revision and tool schemas. The skill's tool counts/catalog examples are historical hints, not guarantees.
+2. Query the **live** effect/font/command catalog and `describe_command` for every unfamiliar command. Never invent effect IDs, property paths, parameter names or expression syntax.
+3. Plan comp topology: inputs, layer order, color/alpha expectations, masks, mattes, blend modes, keyframes, handles, frame range and intended downstream owner. Prefer non-destructive and reusable comps.
+4. Preview a minimal frame range, validate alpha and bounds, then render the full approved range. Keep outputs distinct from last-good artifacts.
+5. Verify with FFprobe/image decoding, compare the expected and actual dimensions/FPS/duration/alpha, and save provenance. Complete EffectCraft comps before FilmCraft editorial assembly.
+
+## Approval and expression safety
+- Inspection is read-only. Every mutation, render, export, template operation or command that changes project state must be gated by the current digest-bound human approval mechanism. Approval is bound to exact arguments; changed arguments require new approval.
+- No arbitrary JavaScript, UI scripting, shell strings or unbounded script surfaces. Use only governed tools and allowlisted expression namespaces/properties. Reject unknown expression functions, property namespaces and external references.
+- `allowMissing` and `allowMissingEffects` are not a substitute for dependency resolution. A required effect or font missing from the live catalog is a blocker unless the producer explicitly approves a documented substitute.
+
+## Tool discovery
+Prefer the governed `motion-studio-effectcraft` server. Discover actual enabled server IDs and tools at runtime, then inspect each tool input schema. Raw upstream `effectcraft` tools may be available but are a separate trust and policy surface; do not switch to them to bypass approvals.
+
+## Quality gates
+Check visual hierarchy, edge quality, matte chatter, mask spill, alpha premultiplication, blend math, color space, temporal consistency, motion blur, frame handles and black/white backgrounds. Inspect first/middle/last frames and transition boundaries. Verify every media dependency and license.
+
+## Handoff
+Return comp ID/revision, IR scene IDs, effects and catalog evidence, approval IDs, dependency/font status, range, alpha/color space, output hashes, probes, observed defects and FilmCraft handoff paths. Never equate “render tool returned success” with final delivery acceptance.

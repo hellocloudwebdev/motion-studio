@@ -1,56 +1,46 @@
 ---
 name: motion-craft
-description: Anti-AI-slop motion design craft rules, Tier 0/1 bans, motion physics & weight, Sanzo Wada 348 color palettes, kinetic typography dwell floors, composition hierarchy, and sound character guidelines.
+description: "Apply professional motion-design craft: visual hierarchy, composition, color, typography, easing, animation physics, pacing, sound, accessibility, and anti-template judgment. Use when designing, critiquing, or refining visual motion."
+compatibility: Motion Studio Node 24+; verify live adapter and host versions
+version: 2.0.0
+triggers: ["motion design quality", "visual hierarchy", "composition", "easing", "animation physics", "color palette", "anti slop", "sound design", "pacing", "style direction"]
+requiredCapabilities: ["planning", "2d-motion", "kinetic-typography"]
+dependencies: []
+defaultEnabled: true
+deprecated: false
 ---
+# Motion craft and visual quality
 
-# Motion Craft (Quality Rules & Taste)
+## First principles
+Design for a specific audience, message and viewing condition. Every frame needs a hierarchy: one primary focal element, one clear supporting layer and intentional negative space. Evaluate the composition as a phone-sized thumbnail and at full resolution. Do not confuse visual effects density with design quality.
 
-Distilled from MIT-licensed craft guides (`Phantom-Con-Artist/jatraa`, see `NOTICES.md`). Read this skill before designing scenes, picking colors, choosing easings, or reviewing motion quality.
+## Creative brief before execution
+Record: audience, emotional objective, single takeaway, brand system, references, platform, aspect ratio, reading distance, duration, accessibility needs and CTA. Distinguish verified brand assets from assumptions. When no brand guide exists, propose a small coherent system and label it as a proposal.
 
-## Tier 0 — Hard Correctness Bans (Never Violate)
-1. **No CSS `@keyframes` / `transition-` / timer-driven animation** in rendered compositions — seekable timelines only (`__reel.renderFrame`, `window.__timelines`, `renderAtFrame`).
-2. **No unseeded `Math.random()` or `Date.now()`** in render paths (`motion-render@1.1.0` injects a deterministic PRNG seed automatically before document scripts).
-3. **No remote network assets** at render time — keep media, fonts, and libraries local/embedded.
-4. **Font-load gate:** wait for `document.fonts.ready` before drawing text on Canvas or measuring bounding boxes.
-5. **No clipped or overlapping text on any frame** — assert key layout rules with `evaluateClaimsInBrowser()` (e.g., `"title.bottom < caption.top - 20"`).
-6. **Never overwrite the last good output in place** — write to a new path, probe with `ffprobe`, verify, then deliver.
-7. **WCAG 2.3.1 flashing guard** and **loudness measured** (never deliver clipped audio or unprobed MP4s).
-8. **Brand fidelity:** never redraw/imitate a real logo or guess brand colors when a brand kit exists.
+## Motion principles
+- Assign each moving element a material/weight, source of force, anticipation, acceleration, settling behavior and reason for motion.
+- Choose easing per motion purpose. Use clean deceleration for UI/product motion; controlled overshoot only when the character/style warrants it; use lag/follow-through for flexible materials.
+- Avoid identical timing curves across all elements, default linear entrances, arbitrary per-letter staggering and motion with no semantic purpose.
+- Use holds intentionally. Text must remain readable; estimate dwell from word count and language, then inspect at real playback speed.
+- Use overlap to maintain flow without sacrificing hierarchy. Make the cut or transition serve the story.
 
-## Tier 1 — Anti-"AI-Slop" Defaults to Avoid
-- **Linear easing** on position, scale, or entrances (reads robotic). Default to **smooth long-tail settle** (critically damped / decelerating ease-out).
-- **Unreviewed bouncy springs** on corporate/UI moves (reads cheap; reserve bounce for playful cartoon beats).
-- **Same curve on every element** or **uniform per-letter stagger** as the default type move (give motion a linguistic/physical reason).
-- **Everything arriving at once** or **strict sequential waiting** (overlap moves cleanly).
-- **Dead air** (nothing moving, blinking, breathing, or drifting without an intentional hold).
-- **Cliché openers:** dark slate + neon glow blobs + glowing headline, black-and-gold "luxury", purple-to-blue gradients, or animated-PowerPoint pill/ring/card grids.
-- **Slow push-in on every shot** and **cutting on every beat**.
-- **Whoosh on every transition** or identical repeated SFX — vary pitch/timing slightly and use silence before the biggest hit.
-- **Text held too short to read:** floor of ~`0.3s/word`, `2.5–4s` for a 6–8 word statement, ≤ `20 chars/sec` for plain subtitles.
+## Composition and color
+- Plan focal contrast; the brightest/highest-contrast area attracts attention whether intended or not.
+- Use a deliberate palette structure: neutral base + accent, two-ink system, full-color blocks on restrained ground, or subject-lit environment. Do not default to generic neon/purple gradients or “luxury black and gold.”
+- Use provided brand tokens where available. When no brand kit exists, consult the offline palette catalog if present; verify contrast numerically, not by taste alone.
+- Test grayscale/value separation, color-blind-safe distinctions, text contrast and visual noise.
 
-## Motion Physics & Weight
-Pick one line per hero element: **material, weight, how it comes to rest**.
-- Heavy metal hinge: slow start, tiny overshoot, quiet click.
-- Light plastic/UI card: crisp snap, smooth settle (zero bounce).
-- Paper/fabric/scarf: lags behind and drifts to rest.
-- Anticipation: `3–6` frames of counter-move before big leaps.
-- Fast motion strobing: enable **`motionBlur: true`** (180° shutter, 4 sub-frames) in `motion-render` on `high` renders.
+## Typography and accessibility
+Use typography-system for font availability, language/glyph coverage, type scale, fit, line lengths, safe margins and contrast. Do not flatten non-Latin scripts into a generic font fallback without checking glyph coverage. Respect reduced-motion requirements, flash limits, caption readability and audio alternatives.
 
-## Color — Sanzo Wada 348 Offline Palettes
-Never invent generic palettes when there is no brand kit. Pick a structure first (colored ground, white + full-color blocks, dark ground lit by product, two-ink print) and query our offline catalog (`references/wada-palettes.json`, 159 colors / 348 combinations):
-```js
-import { listWadaPalettes, getWadaPalette } from './packages/core/src/palettes.mjs';
-const palettes = listWadaPalettes({ size: 3, query: 'blue', minContrast: 4.5, limit: 10 });
-```
-Always check `bestContrastPair.ratio >= 4.5` for body/captions (`>= 3.0` for large display text).
+## Sound design
+Every sound should predict, direct attention or land an impact. Preserve dialogue intelligibility; vary accents; use silence and dynamics intentionally. Measure loudness and peaks. Do not add a whoosh to every movement.
 
-## Composition & Sound Rules
-- **One hero per frame.** Use negative space intentionally; judge hierarchy on a phone-sized thumbnail.
-- **Safe areas first:** for 9:16 Reels/Shorts/TikToks keep text inside `y ∈ [250, 1520]` (`1080×1920`).
-- **Sound has 3 jobs:** *riser* (predicts payoff), *whoosh* (moves attention), *impact* (lands the hit). Use **3–5 accent SFX** in short pieces; low reads expensive, overly bright reads toy-like.
+## Anti-template checklist
+Ask: Is the opening distinctive? Is there one hero? Does each transition have a reason? Can the viewer rest? Does the color palette belong to the subject? Is the typography paced for comprehension? Would the piece still work without glow, blur or particles? Remove effects that do not improve meaning.
 
-## Debug Before Calling Done
-1. Run `captureDebugViews(..., { mode: 'onion' })` for arcs/spacing and `{ mode: 'slice' }` for easing curves.
-2. Run `evaluateClaimsInBrowser()` for text/safe-area/alignment invariants.
-3. Run `analyzeImageScopes()` when checking color cast, skin tones (`Rec.709` line ~`123°`), or black/white clipping.
-4. Inspect `before-after` diff PNGs after edits so you see exactly what changed.
+## Review protocol
+Inspect key frames, cuts, highest-energy frames, low-contrast frames and final CTA. Use contact sheets, motion-debug views, layout claims and actual playback. Record actionable defects, severity and frame ranges. Advisory creative taste must never override deterministic technical or rights gates.
+
+## Output contract
+Return creative rationale, audience promise, hierarchy, palette/type rules, motion language, sound strategy, accessibility notes, objective review evidence, tradeoffs and revisions made.

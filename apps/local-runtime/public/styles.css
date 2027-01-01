@@ -915,6 +915,34 @@ th { border-top: 0; font-size: 11px; font-weight: 500; color: var(--text-3); bac
 .model-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
 .model-ops { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .model-ops input { flex: 1 1 240px; }
+.model-progress { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
+.model-progress-track {
+  position: relative; inline-size: 100%; block-size: 7px;
+  border-radius: var(--r-pill); background: var(--surface-2); overflow: hidden;
+  border: 1px solid var(--line);
+}
+.model-progress-fill {
+  block-size: 100%; border-radius: var(--r-pill); background: var(--accent);
+  transition: inline-size 180ms ease-out;
+}
+.model-progress-fill.is-error { background: var(--err); inline-size: 100% !important; }
+.model-progress-fill.is-indeterminate {
+  position: absolute; inline-size: 36%; inset-block: 0;
+  animation: ms-progress-slide 1.2s ease-in-out infinite;
+}
+.model-progress-meta {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  font: 11px/1.3 var(--font-mono); color: var(--text-2);
+}
+.model-progress-meta.is-error { color: var(--err); }
+@keyframes ms-progress-slide {
+  0% { inset-inline-start: -36%; }
+  100% { inset-inline-start: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .model-progress-fill { transition: none; }
+  .model-progress-fill.is-indeterminate { animation: none; inset-inline-start: 0; inline-size: 100%; opacity: 0.55; }
+}
 
 .toast-host {
   position: fixed; inset-block-end: 20px; inset-inline-start: 50%; transform: translateX(-50%);

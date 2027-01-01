@@ -1,53 +1,50 @@
 ---
 name: motion-render
-description: Zero-dependency native Chromium CDP + FFmpeg rendering engine (motion-render) for HTML/Canvas/SVG Reels, GSAP 2D compositions, multi-scene IR projects, and single-session Three.js RGBA alpha PNG sequences.
+description: "Render deterministic 2D, Canvas, SVG, GSAP, multi-scene, and supported Three.js compositions through Motion Studio’s Chromium CDP and FFmpeg pipeline. Use for motion-render, browser capture, MP4 rendering, alpha PNG sequences, frame seeking, or render QA."
+compatibility: Motion Studio Node 24+; verify live adapter and host versions
+version: 2.0.0
+triggers: ["motion-render", "chromium cdp", "headless browser render", "alpha png sequence", "render mp4", "frame seek", "gsap render", "threejs capture", "onion debug", "slice debug"]
+adapterId: "motion.hyperframes"
+requiredCapabilities: ["2d-motion", "media-probe"]
+dependencies: ["engine-routing"]
+defaultEnabled: true
+deprecated: false
 ---
+# Motion-render operations
 
-# motion-render (Native Chromium CDP + FFmpeg Engine — `v1.1.0`)
+## Renderer role
+Motion-render is the built-in Chromium CDP + FFmpeg render path for supported HTML/Canvas/SVG/GSAP scenes and selected Three.js capture workflows. Existing `engineHint: "hyperframes"` can remain valid for compatibility, but do not assume a removed external HyperFrames package is installed. Confirm the installed renderer version and exports before use.
 
-`motion-render` (`packages/render-manager/src/motion-render.mjs`, `motion-render@1.1.0`) is Motion Studio's built-in video renderer and QA engine. It replaced the removed `hyperframes` npm package (`65` packages dropped) with zero npm dependencies.
+## Determinism checklist
+- Localize scripts, fonts, images, video and audio; no remote fetches during render. Hash all source assets.
+- Pin a deterministic seed before application scripts execute. Freeze/virtualize clocks when the scene depends on time and verify the active seek bridge.
+- Use a single authoritative frame clock. Every layer and caption must seek to an exact integer frame, including non-sequential frame jumps.
+- Wait for `document.fonts.ready` and image/video decode before sampling a frame. Record browser build and renderer options.
+- Use no `Date.now()`, unseeded random values, network-dependent layout, timer-only animations or animation API that cannot be deterministically sought.
 
-## Why `motion-render`
-- **Zero extra packages:** uses Node 24's built-in `WebSocket` to talk directly to your installed Chrome, Edge, or Chromium over CDP (`shell: false`, loopback-only HTTP server).
-- **Deterministic by default (`v1.1.0`):** injects a seeded mulberry32 `Math.random()` via `Page.addScriptToEvaluateOnNewDocument` before any page script runs (`seedRandom: true`). Opt in to `freezeClock: true` to also virtualize `Date.now()` / `performance.now()` tied to `window.__msSeekTo`.
-- **Optional 180° shutter motion blur (`v1.1.0`):** pass `motionBlur: true` (`4` sub-frames) or `motionBlurSamples: 2..8` to `renderCompositionToMp4()` for smooth FFmpeg `tmix` motion blur on fast kinetic/cartoon motion (keep `1` on fast drafts).
-- **Lossless-to-encode quality:** streams raw PNG frames over `image2pipe` straight into FFmpeg (`libx264`, `yuv420p`, `bt709`, `+faststart`, exact rational frame rate):
-  - `draft`: preset `veryfast`, `crf 22`
-  - `standard`: preset `medium`, `crf 18`
-  - `high`: preset `slow`, `crf 16`
-- **Safer by default:** Chromium sandboxing stays **ON** (only adds `--no-sandbox` when `MOTION_STUDIO_CONTAINER === '1'` or `MOTION_STUDIO_DISABLE_SANDBOX === '1'`).
-- **No hard render timeout:** supports unlimited duration with `AbortSignal` cancellation, MCP `notifications/progress` heartbeats, and `render.check_health` monitoring.
-- **No unretried Gemini 503 side calls:** `runNativeBrowserQa` and `captureCompositionSnapshots` run deterministic local checks only.
+## Supported seek bridge
+Check the current implementation's supported hooks (e.g. `window.__reel.renderFrame`, `window.__msCustomSeek`, `window.renderAtFrame`, `window.__threeRenderAtFrame`, GSAP timelines or other registered animation sources). A hook being present is not enough: test frame order 0 → N → middle → 0 and compare pixel hashes or deterministic tolerances.
 
-## Visual Debugging, Claims & Video Scopes (`v1.1.0`)
-- **`captureDebugViews({ mode: 'onion' | 'slice' | 'before-after', ... })`**:
-  - `onion`: overlays sampled moments into one PNG to reveal arcs, spacing, and collisions.
-  - `slice`: slit-scan horizontal strip over time so moving edges literally draw their own easing curve.
-  - `before-after`: side-by-side frame A, frame B, and amplified pixel-difference panel.
-- **`evaluateClaimsInBrowser({ claims: [{ that: 'title.bottom < caption.top - 20', from: 0, to: 3 }], ... })`**: zero-`eval` parser checks numeric invariants on real measured DOM boxes (including active multi-scene `data-composition-src` iframes).
-- **`scopes.mjs` (`scopesOf`, `analyzeImageScopes`)**: pure-JS Waveform, RGB Parade, Rec.709 Vectorscope (with `123°` skin-tone line), Histogram, shadow/highlight RGB cast, and clipping percentages.
+## Rendering procedure
+1. Run doctor/preflight and verify Chromium executable, FFmpeg/FFprobe, renderer package and permissions.
+2. Validate IR and route scene/layers. Use a draft render with one worker.
+3. Capture contact sheets, scene boundaries and layout assertions. Fix fonts and bounds before increasing output quality.
+4. Render to a new staging path. For alpha sequences, verify RGBA channel type, true transparency, exact dimensions and each frame's decode. Current documented sequence cap is 600 frames; confirm live.
+5. Encode via FFmpeg with explicit codec, pixel format, color tags, rational FPS and audio policy. Avoid accidental frame duplication or variable frame rate.
+6. FFprobe final file; inspect beginning, midpoint, ending, cuts and any risky animation.
+7. Atomically publish only verified artifacts, plus render manifest and source hashes.
 
-## Universal Frame Seek Bridge
-`motion-render` automatically drives whichever clock the page exposes:
-1. `window.__reel.renderFrame(tSec)` — standalone HTML5 `<canvas>` / `<svg>` Reels
-2. `window.__msCustomSeek(tSec, frameIdx)` — custom engines / rigs
-3. `window.renderAtFrame(frameIdx)` / `window.__threeRenderAtFrame(frameIdx)` — Three.js WebGL scenes
-4. `window.__timelines` — root GSAP timelines **plus multi-scene `data-composition-src` iframes** (fixes the old multi-scene `sweep_static` issue)
-5. `document.getAnimations()` — CSS / WAAPI animations
+## Debug tools
+Use available `onion` views for trajectories/spacing, `slice` for temporal motion traces, `before-after` for pixel diffs, browser claims for measured layout constraints, and scopes for color analysis. These tools support review; they do not replace full-playback inspection or human judgment.
 
-## Browser Resolution Order
-Checks `MOTION_STUDIO_BROWSER_PATH`, `CHROME_PATH`, `PRODUCER_HEADLESS_SHELL_PATH`, `HYPERFRAMES_BROWSER_PATH` → installed Chrome / Edge / Chromium → local Playwright / Puppeteer / `~/.cache/hyperframes/chrome` cache. Verify anytime with `node scripts/doctor.mjs`.
+## Cache rules
+Cache keys must include canonical IR hash, compile fingerprint, renderer/browser version and all local asset hashes. Any change invalidates the relevant cache. Never reuse a cache based solely on file existence or a stale receipt.
 
-## Three.js Alpha PNG Sequences
-`renderCompositionToAlphaSequence()` keeps **one** Chromium CDP session open for the entire sequence, sets transparent default background override, verifies every PNG's IHDR color type byte `25 === 6` (RGBA), and caps sequences at `600` frames.
+## Operations and watchdog
+Respect default local render concurrency of one. Monitor asynchronous jobs through live health APIs; distinguish slow from stalled. Use explicit cancellation for actual failures/user request. Never blindly retry a timed-out render without checking output/job state.
 
-## Key Exports (`packages/render-manager/src/motion-render.mjs`)
-- `MOTION_RENDER_NAME` (`'motion-render'`), `MOTION_RENDER_VERSION` (`'1.0.0'`)
-- `resolveChromiumExecutable()`
-- `runNativeBrowserQa()`
-- `captureCompositionSnapshots()`
-- `renderCompositionToMp4()`
-- `renderCompositionToAlphaSequence()`
+## Acceptance
+Check frame count, dimensions, rational FPS, exact duration, codec/pixel format/color tags, audio stream and sync, alpha, decoded frames, checksums, reproducibility and visual inspection.
 
-## Standalone Compatibility Note
-Canonical Video IR keeps `engineHint: 'hyperframes'` and the pure HTML compiler package `packages/hyperframes-adapter` (zero `hyperframes` npm dependency) so existing templates and IR snapshots continue working seamlessly.
+## Handoff
+Return source IR hash, renderer/browser/FFmpeg versions, clock/seed settings, frame range/count, output contract, cache evidence, output hash, FFprobe, contact sheet, claims and unresolved issues.

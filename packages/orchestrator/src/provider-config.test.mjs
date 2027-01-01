@@ -41,6 +41,36 @@ test('normalizeSlotPatch validates all 7 slots and refuses authMode none on defa
   assert.throws(() => normalizeSlotPatch('audio', { mcpTool: 'bad tool!' }), /mcpTool name is invalid/);
 });
 
+test('audio slot defaults Fish Audio to https://api.fish.audio/mcp while custom profiles switch freely between mcp and api', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ms-provider-audio-mcp-'));
+  try {
+    const store = createSecretStore({ platform: 'win32', vaultDir: dir, preferVault: true, env: {} });
+    const summary = await getProviderSummary({ configDir: dir, env: {}, secretStore: store });
+    const audio = summary.slots.find(s => s.id === 'audio');
+    assert.equal(audio.defaultTransport, 'mcp');
+    assert.equal(audio.defaultMcpUrl, 'https://api.fish.audio/mcp');
+    assert.equal(audio.transport, 'mcp');
+    assert.equal(audio.mcpUrl, 'https://api.fish.audio/mcp');
+
+    await saveProviderEntry('audio', {
+      id: 'custom-api', label: 'Custom REST', provider: 'custom', transport: 'api', baseUrl: 'https://tts.example.com'
+    }, { configDir: dir, env: {}, secretStore: store });
+    const customApi = await resolveProviderSlotRuntime('audio', { configDir: dir, env: {}, secretStore: store, entryId: 'custom-api' });
+    assert.equal(customApi.transport, 'api');
+    assert.equal(customApi.mcpUrl, '');
+
+    await saveProviderEntry('audio', {
+      id: 'custom-mcp', label: 'Custom MCP', provider: 'custom', transport: 'mcp', mcpUrl: 'https://tts-mcp.example.com/mcp', mcpTool: 'synthesize'
+    }, { configDir: dir, env: {}, secretStore: store });
+    const customMcp = await resolveProviderSlotRuntime('audio', { configDir: dir, env: {}, secretStore: store, entryId: 'custom-mcp' });
+    assert.equal(customMcp.transport, 'mcp');
+    assert.equal(customMcp.mcpUrl, 'https://tts-mcp.example.com/mcp');
+    assert.equal(customMcp.mcpTool, 'synthesize');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('saveProviderSettings keeps secrets out of providers.json and summaries while resolving at runtime', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'ms-provider-cfg-'));
   try {

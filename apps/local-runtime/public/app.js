@@ -3408,7 +3408,10 @@ import {
       ? {
         id: '', label: '', provider: slot.defaultProvider || slot.providers[0],
         baseUrl: '', model: '', authMode: 'auto', enabled: !slot.supportsOptIn,
-        transport: 'api', mcpUrl: '', mcpTool: 'text_to_speech', voiceId: '',
+        transport: slot.defaultTransport || 'api',
+        mcpUrl: slot.defaultMcpUrl || '',
+        mcpTool: slot.defaultMcpTool || 'text_to_speech',
+        voiceId: '',
         apiKeySecretName: '(auto-isolated per profile)', authTokenSecretName: '(auto-isolated per profile)',
         hasApiKey: false, apiKeySource: null, hasAuthToken: false, authTokenSource: null, isActive: false, persisted: false
       }
@@ -3514,14 +3517,95 @@ import {
     ]);
     let trSel, mcpUrl, mcpTool, voiceIn, optIn;
     if (slot.supportsTransport) {
-      trSel = el('select', { id: idp + '-transport' }, ['api', 'mcp'].map(t => el('option', { value: t, text: t, selected: t === current.transport })));
-      mcpUrl = el('input', { id: idp + '-mcp-url', type: 'url', class: 'mono', value: current.mcpUrl || '', placeholder: 'https://mcp.example.com/mcp' });
-      mcpTool = el('input', { id: idp + '-mcp-tool', type: 'text', class: 'mono', value: current.mcpTool || 'text_to_speech' });
+      trSel = el('select', { id: idp + '-transport' }, [
+        ['mcp', 'MCP (Streamable HTTP)'],
+        ['api', 'API (REST HTTP)']
+      ].map(([v, lbl]) => el('option', { value: v, text: lbl, selected: v === (current.transport || slot.defaultTransport || 'mcp') })));
+      mcpUrl = el('input', {
+        id: idp + '-mcp-url', type: 'url', class: 'mono',
+        value: current.mcpUrl || '',
+        placeholder: slot.defaultMcpUrl || 'https://your-mcp-server.example.com/mcp'
+      });
+      mcpTool = el('input', {
+        id: idp + '-mcp-tool', type: 'text', class: 'mono',
+        value: current.mcpTool || slot.defaultMcpTool || 'text_to_speech',
+        placeholder: 'text_to_speech'
+      });
+      const mcpToolsSlot = el('div', { style: 'display:flex;flex-direction:column;gap:5px' });
+      const fetchMcpToolsBtn = el('button', {
+        type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:1px 6px;border-radius:4px', text: 'Fetch MCP tools',
+        onclick: e => withBusy(e.currentTarget, async () => {
+          const reqBody = {
+            provider: pSel.value,
+            baseUrl: base.value.trim(),
+            mcpUrl: mcpUrl.value.trim(),
+            authMode: aSel.value,
+            model: mod.value.trim()
+          };
+          if (!isNew && current.persisted) reqBody.entryId = current.id;
+          if (key.value.trim()) reqBody.apiKey = key.value.trim();
+          if (tok.value.trim()) reqBody.authToken = tok.value.trim();
+          const r = await api('POST', '/api/providers/audio/mcp-tools', reqBody);
+          const list = r.tools || [];
+          mcpToolsSlot.replaceChildren(
+            list.length
+              ? el('select', {
+                class: 'mono',
+                'aria-label': 'Choose a discovered MCP tool',
+                onchange: ev => { if (ev.currentTarget.value) mcpTool.value = ev.currentTarget.value; }
+              }, [
+                el('option', { value: '', text: `Pick from ${list.length} MCP tool${list.length === 1 ? '' : 's'}…` }),
+                ...list.map(t => el('option', { value: t.name, text: t.description ? `${t.name} — ${t.description.slice(0, 60)}` : t.name, selected: t.name === mcpTool.value }))
+              ])
+              : el('div', { class: 'dim', style: 'font-size:11.5px', text: 'Connected, but server returned 0 tools.' })
+          );
+          toast(`Found ${list.length} MCP tool${list.length === 1 ? '' : 's'}.`, 'ok');
+        })
+      });
+      const mcpUrlWrap = el('div', { class: 'field full' }, [
+        el('div', { class: 'field-head' }, [
+          el('label', { for: idp + '-mcp-url', text: 'MCP URL (Streamable HTTP)' }),
+          slot.defaultMcpUrl ? el('button', {
+            type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:1px 6px;border-radius:4px',
+            text: 'Use Fish Audio MCP',
+            onclick: () => { mcpUrl.value = slot.defaultMcpUrl; }
+          }) : null
+        ]),
+        mcpUrl
+      ]);
+      const mcpToolWrap = el('div', { class: 'field' }, [
+        el('div', { class: 'field-head' }, [
+          el('label', { for: idp + '-mcp-tool', text: 'MCP Tool' }),
+          fetchMcpToolsBtn
+        ]),
+        mcpTool,
+        mcpToolsSlot
+      ]);
+      const syncTransportFields = () => {
+        const isLocal = pSel.value === 'local';
+        const isMcp = !isLocal && trSel.value === 'mcp';
+        mcpUrlWrap.hidden = !isMcp;
+        mcpToolWrap.hidden = !isMcp;
+        trSel.disabled = isLocal;
+        if (pSel.value === 'fish-audio' && isMcp && !mcpUrl.value.trim() && slot.defaultMcpUrl) {
+          mcpUrl.value = slot.defaultMcpUrl;
+        }
+        if (pSel.value === 'custom' && mcpUrl.value.trim() === slot.defaultMcpUrl && isNew) {
+          mcpUrl.value = '';
+        }
+        const baseLbl = grid.querySelector(`label[for="${idp}-base"]`);
+        if (baseLbl) {
+          baseLbl.textContent = isMcp ? 'Base URL (optional — REST voice list)' : 'Base URL';
+        }
+      };
+      trSel.addEventListener('change', syncTransportFields);
+      pSel.addEventListener('change', syncTransportFields);
       grid.append(
-        el('div', { class: 'field' }, [el('label', { for: idp + '-transport', text: 'Transport' }), trSel]),
-        el('div', { class: 'field' }, [el('label', { for: idp + '-mcp-tool', text: 'MCP Tool' }), mcpTool]),
-        el('div', { class: 'field full' }, [el('label', { for: idp + '-mcp-url', text: 'MCP URL' }), mcpUrl])
+        el('div', { class: 'field' }, [el('label', { for: idp + '-transport', text: 'Transport (MCP or API)' }), trSel]),
+        mcpToolWrap,
+        mcpUrlWrap
       );
+      syncTransportFields();
     }
     let customHeadersIn = null, tempIn = null, maxTokIn = null;
     if (slot.id === 'llm') {
@@ -3555,9 +3639,10 @@ import {
               el('span', { class: 'dot ' + ((entry.hasApiKey || entry.hasAuthToken) ? 'ok' : 'idle'), 'aria-hidden': 'true' }),
               el('span', { text: entry.label || entry.id }),
               entry.isActive ? el('span', { class: 'tag ok', text: 'Active' }) : null,
+              slot.supportsTransport && entry.provider !== 'local' ? el('span', { class: 'tag mono', text: (entry.transport || 'api').toUpperCase() }) : null,
               isEditing && !entry.isActive ? el('span', { class: 'tag', text: 'Editing' }) : null
             ]),
-            el('div', { class: 'dim mono provider-row-sub', text: [entry.provider, entry.model, entry.baseUrl].filter(Boolean).join(' · ') || entry.provider })
+            el('div', { class: 'dim mono provider-row-sub', text: [entry.provider, entry.model, entry.transport === 'mcp' ? entry.mcpUrl : entry.baseUrl].filter(Boolean).join(' · ') || entry.provider })
           ]),
           el('div', { class: 'toolbar-row' }, [
             el('span', { class: 'tag ' + (entry.hasApiKey ? 'ok' : ''), text: 'Key: ' + (entry.hasApiKey ? entry.apiKeySource : 'unset') }),
@@ -3583,7 +3668,8 @@ import {
             type: 'button', class: 'btn small', text: 'Test',
             onclick: e => withBusy(e.currentTarget, async () => {
               const r = await api('POST', '/api/providers/' + encodeURIComponent(slot.id) + '/entries/' + encodeURIComponent(entry.id) + '/test', {});
-              toast(`${entry.label || entry.id}: OK${r.modelCount !== undefined ? ` (${r.modelCount} models)` : ''}.`, 'ok');
+              const detail = r.toolCount !== undefined ? ` (${r.toolCount} MCP tools)` : (r.modelCount !== undefined ? ` (${r.modelCount} models)` : '');
+              toast(`${entry.label || entry.id}: OK${detail}.`, 'ok');
             })
           }) : null,
           entry.persisted ? el('button', {
@@ -3654,7 +3740,8 @@ import {
                   ? '/api/providers/' + encodeURIComponent(slot.id) + '/entries/' + encodeURIComponent(current.id) + '/test'
                   : '/api/providers/' + encodeURIComponent(slot.id) + '/test';
                 const r = await api('POST', url, {});
-                toast(`OK${r.modelCount !== undefined ? ` (${r.modelCount} models)` : ''}.`, 'ok');
+                const detail = r.toolCount !== undefined ? ` (${r.toolCount} MCP tools)` : (r.modelCount !== undefined ? ` (${r.modelCount} models)` : '');
+                toast(`OK${detail}.`, 'ok');
               })
             }) : null,
             !isNew && slot.id === 'llm' ? el('button', {
@@ -3730,8 +3817,97 @@ import {
     ]);
   }
 
+  function buildModelProgressEl(p) {
+    if (!p || p.phase === 'idle') return null;
+    const isErr = p.phase === 'error';
+    const isDet = !isErr && Number.isFinite(p.percent);
+    const pct = isDet ? Math.max(0, Math.min(100, Math.round(p.percent))) : null;
+    const barAttrs = {
+      class: 'model-progress-track',
+      role: 'progressbar',
+      'aria-valuemin': '0',
+      'aria-valuemax': '100',
+      'aria-label': p.message || 'Install progress'
+    };
+    if (isDet) barAttrs['aria-valuenow'] = String(pct);
+    const fill = el('div', {
+      class: 'model-progress-fill' + (isErr ? ' is-error' : (!isDet ? ' is-indeterminate' : '')),
+      style: isDet ? `inline-size:${pct}%` : undefined
+    });
+    const metaRight = isErr ? 'Failed' : (isDet ? `${pct}%` : 'Working…');
+    return el('div', { class: 'model-progress' }, [
+      el('div', barAttrs, fill),
+      el('div', { class: 'model-progress-meta' + (isErr ? ' is-error' : '') }, [
+        el('span', { text: p.message || (isErr ? (p.error || 'Install failed.') : 'Installing…') }),
+        el('span', { text: metaRight })
+      ])
+    ]);
+  }
+
+  function updateModelProgressSlot(id, progress) {
+    const slot = document.querySelector(`[data-model-progress="${CSS.escape(id)}"]`);
+    if (!slot) return;
+    const node = buildModelProgressEl(progress);
+    slot.replaceChildren(...(node ? [node] : []));
+  }
+
+  function startModelProgressPoll(id, { refreshOnDone = false } = {}) {
+    const timers = (state.modelProgressTimers ||= {});
+    const map = (state.modelProgress ||= {});
+    if (timers[id]) return;
+    const tick = async () => {
+      try {
+        const snap = await api('GET', '/api/models/' + encodeURIComponent(id) + '/progress');
+        map[id] = snap;
+        updateModelProgressSlot(id, snap);
+        if (!snap.active) {
+          clearInterval(timers[id]);
+          delete timers[id];
+          if (refreshOnDone) {
+            state.models = await api('GET', '/api/models');
+            if (state.view === 'settings' && state.settingsTab === 'models') render();
+          }
+        }
+      } catch { /* ignore transient poll failure */ }
+    };
+    timers[id] = setInterval(tick, 450);
+    tick();
+  }
+
+  function stopModelProgressPoll(id) {
+    const timers = state.modelProgressTimers;
+    if (timers?.[id]) {
+      clearInterval(timers[id]);
+      delete timers[id];
+    }
+  }
+
+  function uploadModelWithProgress(url, file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url);
+      xhr.setRequestHeader('Authorization', 'Bearer ' + state.token);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.upload.addEventListener('progress', ev => {
+        if (ev.lengthComputable && typeof onProgress === 'function') {
+          onProgress(ev.loaded, ev.total);
+        }
+      });
+      xhr.addEventListener('load', () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || '{}'); } catch {}
+        if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+        else reject(new Error(data.error || `Upload failed (${xhr.status})`));
+      });
+      xhr.addEventListener('error', () => reject(new Error('Network error during model upload.')));
+      xhr.addEventListener('abort', () => reject(new Error('Model upload cancelled.')));
+      xhr.send(file);
+    });
+  }
+
   function buildModelsPane() {
     const models = state.models?.models || [];
+    const progressMap = (state.modelProgress ||= {});
     const effectiveCategory = models.length > 1 ? state.modelCategory : 'all';
     const vis = effectiveCategory === 'all' ? models : models.filter(m => m.category === effectiveCategory);
     const localIdIn = el('input', { id: 'model-local-id', type: 'text', class: 'mono', placeholder: 'Auto-generated from file name' });
@@ -3745,6 +3921,7 @@ import {
       'aria-label': 'Upload model file from PC'
     });
     const localPickedLabel = el('span', { class: 'dim mono', style: 'font-size:11.5px', text: 'No file selected yet.' });
+    const uploadProgressSlot = el('div', { 'data-model-progress': '__upload__' });
     let pickedLocalPath = null;
     let pickedUploadFile = null;
     const slugFromFile = raw => {
@@ -3784,6 +3961,19 @@ import {
     const urlIn = el('input', { id: 'model-reg-url', type: 'url', class: 'mono', placeholder: 'https://.../model.onnx' });
     const licIn = el('input', { id: 'model-reg-license', type: 'text', placeholder: 'Apache-2.0' });
 
+    // Re-attach progress bar automatically if an install is already running in the background.
+    for (const m of models) {
+      if (!m.installed && (m.downloadKind === 'huggingface-bundle' || m.downloadKind === 'filmcraft-tts')) {
+        api('GET', '/api/models/' + encodeURIComponent(m.id) + '/progress').then(snap => {
+          if (snap?.active) {
+            progressMap[m.id] = snap;
+            updateModelProgressSlot(m.id, snap);
+            startModelProgressPoll(m.id, { refreshOnDone: true });
+          }
+        }).catch(() => {});
+      }
+    }
+
     return el('div', { class: 'settings-card' }, [
       el('div', { class: 'settings-head' }, [
         el('div', {}, [
@@ -3798,7 +3988,10 @@ import {
         const directIn = m.downloadKind === 'external-repo' ? el('input', { type: 'url', class: 'mono', placeholder: 'Direct HTTPS file URL (optional)', 'aria-label': `Direct download URL for ${m.name}` }) : null;
         const metaText = m.downloadKind === 'local-file'
           ? `Added from PC${m.originalFileName ? ' · ' + m.originalFileName : ''}`
-          : (m.downloadKind === 'filmcraft-tts' ? 'Optional FilmCraft Kokoro-82M pack' : 'Opt-in download');
+          : (m.downloadKind === 'huggingface-bundle'
+            ? `Hugging Face · ${m.repoId || 'hexgrad/Kokoro-82M'} (9 EN + 4 HI voices)`
+            : (m.downloadKind === 'filmcraft-tts' ? 'Optional FilmCraft Kokoro-82M pack' : 'Opt-in download'));
+        const initialProg = buildModelProgressEl(progressMap[m.id]);
         return el('div', { class: 'model-row' }, [
           el('div', { class: 'model-top' }, [
             el('div', {}, [el('div', { style: 'font-weight:600', text: m.name }), el('div', { class: 'muted', style: 'font-size:12px', text: m.usage })]),
@@ -3807,31 +4000,58 @@ import {
           el('div', { class: 'dim', style: 'font-size:11.5px', text: `${m.vramHint} · ${m.license}` }),
           m.downloadKind !== 'builtin' ? el('div', { class: 'model-ops' }, [
             directIn || el('span', { class: 'dim mono', style: 'flex:1', text: metaText }),
-            (m.installed || !m.builtin) ? el('button', {
-              type: 'button', class: 'btn small btn-danger', 'data-focus-key': 'model-del-' + m.id, text: m.installed && m.builtin ? 'Remove' : 'Delete',
+            m.downloadKind !== 'local-file' ? el('button', {
+              type: 'button',
+              class: 'btn small btn-primary',
+              'data-focus-key': 'model-install-' + m.id,
+              disabled: Boolean(m.installed || progressMap[m.id]?.active),
+              text: m.installed ? 'Installed' : (progressMap[m.id]?.active ? 'Installing…' : 'Install'),
+              onclick: e => withBusy(e.currentTarget, async () => {
+                const startState = { active: true, phase: 'starting', percent: null, message: `Starting ${m.name} (${m.sizeLabel})…` };
+                progressMap[m.id] = startState;
+                updateModelProgressSlot(m.id, startState);
+                startModelProgressPoll(m.id);
+                try {
+                  const res = await api('POST', '/api/models/' + encodeURIComponent(m.id) + '/install', directIn?.value.trim() ? { downloadUrl: directIn.value.trim() } : {});
+                  stopModelProgressPoll(m.id);
+                  progressMap[m.id] = { active: false, phase: 'installed', percent: 100, message: 'Installed' };
+                  state.models = res?.models ? { schemaVersion: res.schemaVersion, modelsDir: res.modelsDir, models: res.models } : await api('GET', '/api/models');
+                  render();
+                  toast(`${m.name} installed.`, 'ok');
+                } catch (err) {
+                  stopModelProgressPoll(m.id);
+                  const errState = { active: false, phase: 'error', percent: null, message: err.message || 'Install failed.', error: err.message };
+                  progressMap[m.id] = errState;
+                  updateModelProgressSlot(m.id, errState);
+                  throw err;
+                }
+              })
+            }) : null,
+            el('button', {
+              type: 'button',
+              class: 'btn small btn-danger',
+              'data-focus-key': 'model-uninstall-' + m.id,
+              disabled: (m.builtin && !m.installed) || Boolean(progressMap[m.id]?.active),
+              text: 'Uninstall',
               onclick: e => withBusy(e.currentTarget, async () => {
                 const ok = await confirmAction({
-                  title: m.installed && m.builtin ? `Remove ${m.name}?` : `Delete ${m.name}?`,
-                  message: m.installed && m.builtin ? `Deletes the downloaded model files for ${m.name}. You can download them again later.` : 'Removes this custom model entry and any copied or downloaded files.',
-                  confirmLabel: m.installed && m.builtin ? 'Remove' : 'Delete'
+                  title: `Uninstall ${m.name}?`,
+                  message: m.builtin
+                    ? `Deletes the installed model files for ${m.name}. You can install them again anytime.`
+                    : 'Uninstalls this custom model entry and removes its copied or downloaded files.',
+                  confirmLabel: 'Uninstall'
                 });
                 if (!ok) return;
+                stopModelProgressPoll(m.id);
+                delete progressMap[m.id];
                 state.models = await api('DELETE', '/api/models/' + encodeURIComponent(m.id) + (!m.builtin ? '?entry=true' : ''));
                 if ((state.models?.models?.length || 0) <= 1) state.modelCategory = 'all';
                 render();
-                toast(m.installed && m.builtin ? 'Removed.' : 'Deleted.', 'ok');
+                toast(`${m.name} uninstalled.`, 'ok');
               })
-            }) : null,
-            !m.installed && m.downloadKind !== 'local-file' ? el('button', {
-              type: 'button', class: 'btn small btn-primary', 'data-focus-key': 'model-download-' + m.id, text: 'Download',
-              onclick: e => withBusy(e.currentTarget, async () => {
-                await api('POST', '/api/models/' + encodeURIComponent(m.id) + '/download', directIn?.value.trim() ? { downloadUrl: directIn.value.trim() } : {});
-                state.models = await api('GET', '/api/models');
-                render();
-                toast('Downloaded.', 'ok');
-              })
-            }) : null
-          ]) : null
+            })
+          ]) : null,
+          el('div', { 'data-model-progress': m.id }, initialProg ? [initialProg] : [])
         ]);
       }) : [el('div', { class: 'model-row' }, el('span', { class: 'dim', text: 'No models in this category yet.' }))]),
       el('div', { class: 'settings-section', style: 'margin-top:16px' }, [
@@ -3865,7 +4085,8 @@ import {
                 })
               }) : null
             ]),
-            localPickedLabel
+            localPickedLabel,
+            uploadProgressSlot
           ])
         ]),
         el('div', { style: 'display:flex;justify-content:flex-end;margin-top:8px' }, el('button', {
@@ -3875,15 +4096,21 @@ import {
           'data-focus-key': 'model-local-add',
           onclick: e => withBusy(e.currentTarget, async () => {
             if (pickedLocalPath) {
-              state.models = await api('POST', '/api/models/import-file', {
-                id: localIdIn.value.trim(),
-                name: localNameIn.value.trim(),
-                category: localCatIn.value,
-                license: localLicIn.value.trim(),
-                filePath: pickedLocalPath
-              });
-              render();
-              toast('Custom model imported from PC.', 'ok');
+              updateModelProgressSlot('__upload__', { active: true, phase: 'starting', percent: null, message: 'Copying local file into model store…' });
+              try {
+                state.models = await api('POST', '/api/models/import-file', {
+                  id: localIdIn.value.trim(),
+                  name: localNameIn.value.trim(),
+                  category: localCatIn.value,
+                  license: localLicIn.value.trim(),
+                  filePath: pickedLocalPath
+                });
+                render();
+                toast('Custom model imported from PC.', 'ok');
+              } catch (err) {
+                updateModelProgressSlot('__upload__', { active: false, phase: 'error', percent: null, message: err.message });
+                throw err;
+              }
               return;
             }
             if (pickedUploadFile) {
@@ -3894,16 +4121,23 @@ import {
                 category: localCatIn.value,
                 license: localLicIn.value.trim()
               });
-              const res = await fetch('/api/models/upload?' + qs.toString(), {
-                method: 'POST',
-                headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/octet-stream' },
-                body: pickedUploadFile
-              });
-              const data = await res.json().catch(() => ({}));
-              if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
-              state.models = data;
-              render();
-              toast('Custom model uploaded.', 'ok');
+              updateModelProgressSlot('__upload__', { active: true, phase: 'downloading', percent: 0, message: `Uploading ${pickedUploadFile.name}…` });
+              try {
+                state.models = await uploadModelWithProgress('/api/models/upload?' + qs.toString(), pickedUploadFile, (loaded, total) => {
+                  const pct = Math.min(99, Math.round((loaded / total) * 100));
+                  updateModelProgressSlot('__upload__', {
+                    active: true,
+                    phase: 'downloading',
+                    percent: pct,
+                    message: `Uploading ${formatSize(loaded)} / ${formatSize(total)}`
+                  });
+                });
+                render();
+                toast('Custom model uploaded.', 'ok');
+              } catch (err) {
+                updateModelProgressSlot('__upload__', { active: false, phase: 'error', percent: null, message: err.message });
+                throw err;
+              }
               return;
             }
             throw new Error('Select or browse a model file from your PC first.');

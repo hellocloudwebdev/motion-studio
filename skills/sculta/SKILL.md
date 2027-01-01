@@ -1,41 +1,36 @@
 ---
 name: sculta
-description: Optional pure-Rust parametric 3D CAD & hard-surface prop generator (sculta-3d). Use when an agent needs fast, checked .glb/.step/.3mf/.stl mechanical parts, gadgets, enclosures, or product props without GPU or headless Blender.
+description: "Use the optional Sculta Rust parametric CAD engine to create bounded hard-surface props and mechanical product assets. Use for Sculta, parametric CAD, STEP/STL/3MF, enclosures, brackets, flanges, or product props."
+compatibility: Motion Studio Node 24+; verify live adapter and host versions
+version: 2.0.0
+triggers: ["sculta", "parametric cad", "step export", "3mf", "stl", "hard surface prop", "enclosure", "bracket", "flange", "mechanical product asset"]
+requiredCapabilities: ["3d", "procedural-3d", "product-visualization"]
+dependencies: ["engine-routing", "blender", "qa-and-repair"]
+defaultEnabled: true
+deprecated: false
 ---
+# Sculta optional CAD workflow
 
-# Sculta — Optional Parametric 3D CAD Prop Generator
+## Availability and scope
+Sculta is optional and disabled by default in the documented Motion Studio setup. Check both the user's Settings toggle and the chat/MCP capability toggle before using it. Respect configured native-vs-pinned-npx mode and root confinement. Do not install or launch it just because a prompt mentions CAD.
 
-`sculta` (`wrong-nebula/sculta`, MIT, pinned default `sculta-3d@0.6.0`) is an **optional, opt-in** pure-Rust/WASM 3D modeling engine. It complements **Blender** and **Three.js** — it does **not** replace them.
+Use Sculta for parametric hard-surface mechanical parts, brackets, enclosures, flanges, product housings and simple CAD props. Use Blender for organic modeling, character work, Grease Pencil, complex simulations, high-end look development and actual Geometry Nodes; use Three.js for runtime WebGL.
 
-## When to Use Sculta vs Blender vs Three.js
-| Task | Use |
-|---|---|
-| Hard-surface mechanical parts, flanges, brackets, gadgets, bottles, product enclosures, packaging (`.glb` / `.step` / `.3mf` / `.stl`) | **Sculta** (tiny, zero GPU, named edge selection like `top_rim`, 3.5× fewer tokens than `bpy`) |
-| Grease Pencil 2D cartoon rigs, organic sculpting, cloth/fluid sims, Geometry Nodes, Cycles cinematic look-dev | **Blender `5.3.1`** (`--threads 2`) |
-| Interactive WebGL shaders, seeded particle clouds, `.glb` camera flythroughs, alpha PNG sequences | **Three.js** (`motion-render`) |
-| 2D kinetic typography, charts, HTML/Canvas Reels | **`motion-render@1.1.0`** |
+## Safe execution
+- Verify official binary/package source, exact version and checksum when available. Never use lookalike download sites.
+- Use a project-contained root and fixed executable + argument arrays (`shell:false`). Keep generated source and output under the project folder.
+- Inspect current CLI/MCP schema; syntax examples are not substitutes for live help.
+- Do not pass arbitrary filesystem paths, network URLs or untrusted scripts to the tool.
 
-## Prerequisites & User Settings Gate
-Sculta is **disabled by default**. Before running Sculta:
-1. Check **Settings → Craft Software → Sculta** (`GET /api/craft/settings` → `settings.sculta.enabled === true`) and confirm the **Sculta** chat/MCP toggle is ON.
-2. Respect the user's configured mode (`npx` pinned to `sculta-3d@0.6.0` or local native `binary`), `--root` confinement folder, `defaultFormat`, `defaultRenderSize`, and `autoLint`.
-3. If disabled, **do not bypass the setting** — inform the user to enable **Sculta** in **Settings → Craft Software** (or fall back to Blender/Three.js if allowed).
+## CAD workflow
+1. Convert the brief into dimensions, units, tolerances, part count, wall thickness, hole patterns, mating surfaces, manufacturing process and output format.
+2. Build a small declarative spec. Prefer named parameters and reusable subassemblies.
+3. Generate a preview and run lint/inspect. Check watertightness, manifoldness, wall thickness, gaps, intersections, normals, scale and dimensions.
+4. Inspect the mesh in Blender or a supported viewer. Check silhouette, proportions and part separations.
+5. Export the requested `.glb`, `.step`, `.3mf` or `.stl` only when the current engine supports that exact format. Verify export re-imports and preserves units/orientation/geometry.
 
-> **Supply-chain rule:** Only install/use official **GitHub Releases** (`wrong-nebula/sculta`) or npm **`sculta-3d`**. Never use unofficial lookalike sites such as `sculta.cc`. Always pass `--root <projectRoot>` to `sculta-mcp`.
+## Boundary
+A clean CAD mesh does not equal a finished product visualization. Materials, lighting, cameras and motion remain downstream. Do not claim engineering/manufacturing suitability from visual inspection alone; tolerance validation and domain-specific review are required.
 
-## Quick Pipe Syntax Example
-```text
-flange = box(4, 2, 0.4)
-  | mat("steel", color=(0.55, 0.68, 0.85), metallic=0.9)
-  | cut(cyl(0.5, 1))
-  | cut(cyl(0.25, 1), at=[(-1.4,-0.5,0), (-1.4,0.5,0), (1.4,-0.5,0), (1.4,0.5,0)])
-```
-CLI commands (use pinned `npx -y sculta-3d@0.6.0` or native `sculta`):
-- `sculta spec` — one-page language reference
-- `sculta eval --out part.glb --render part.png part.sculta` — build, check & preview (`--scene` exports multi-part scripts together)
-- `sculta lint part.sculta` — detect thin walls, gaps, and overlaps
-- `sculta draw --out part.svg part.sculta` — dimensioned technical drawing
-- `sculta inspect part.glb` — measure existing mesh
-
-## Integration Helper & Handoff
-Use `resolveScultaCommand()`, `buildScultaMcpInvocation()`, and `runScultaEval()` from `packages/craft-mcp-client/src/sculta.mjs` (`shell: false`, `--root`-confined, path-traversal-guarded, timeout `0` = unlimited). Import the generated `.glb` directly as a Canonical Video IR `model` asset inside **Three.js** or **Blender** scenes.
+## Handoff
+Return tool/version, source spec, units, parameter table, lint findings, dimensions, mesh stats, export format, file hash, re-import evidence and engineering limitations.

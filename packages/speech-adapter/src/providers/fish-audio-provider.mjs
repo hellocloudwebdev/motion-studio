@@ -37,7 +37,7 @@ export function createFishAudioProvider({ defaultEnv = process.env } = {}) {
     capabilities() {
       return { ...FISH_CAPS, prosody: { ...FISH_CAPS.prosody }, multilingual: [...FISH_CAPS.multilingual] };
     },
-    async checkHealth({ env = defaultEnv, secretStore = null, baseUrl, authMode } = {}) {
+    async checkHealth({ env = defaultEnv, secretStore = null, baseUrl, authMode, transport, mcpUrl, mcpTool } = {}) {
       try {
         const storedKey = typeof secretStore?.getSecret === 'function' ? await secretStore.getSecret('FISH_AUDIO_API_KEY') : null;
         const storedTok = typeof secretStore?.getSecret === 'function' ? await secretStore.getSecret('FISH_AUDIO_AUTH_TOKEN') : null;
@@ -45,9 +45,12 @@ export function createFishAudioProvider({ defaultEnv = process.env } = {}) {
           apiKey: storedKey || undefined,
           authToken: storedTok || undefined,
           authMode,
-          baseUrl
+          transport,
+          baseUrl,
+          mcpUrl,
+          mcpTool
         });
-        return { available: true, model: cfg.model, baseUrl: cfg.baseUrl, authMode: cfg.authMode, quotaRemaining: null };
+        return { available: true, model: cfg.model, transport: cfg.transport, baseUrl: cfg.baseUrl, mcpUrl: cfg.mcpUrl || null, authMode: cfg.authMode, quotaRemaining: null };
       } catch (err) {
         return { available: false, reason: err?.message || 'Fish Audio credentials missing.', quotaRemaining: null };
       }
@@ -103,6 +106,15 @@ export function createFishAudioProvider({ defaultEnv = process.env } = {}) {
         mcpTool: ctx.mcpTool,
         model: request.model || ctx.model || FISH_AUDIO_DEFAULT_MODEL,
         voiceId: request.voiceId || ctx.voiceId,
+        format: request.format,
+        sampleRate: request.sampleRate,
+        mp3Bitrate: request.mp3Bitrate,
+        opusBitrate: request.opusBitrate,
+        chunkLength: request.chunkLength,
+        latency: request.latency,
+        normalize: request.normalize,
+        repetitionPenalty: request.repetitionPenalty,
+        normalizeLoudness: request.normalizeLoudness,
         speed: request.speed,
         volume: request.volume,
         emotion: request.emotion,

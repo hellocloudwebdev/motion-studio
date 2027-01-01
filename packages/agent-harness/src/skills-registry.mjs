@@ -15,84 +15,94 @@ const DEFAULT_CONFIG_DIR = () => path.join(os.homedir(), '.motion-studio-secrets
 
 export const BUILTIN_SKILL_METADATA = Object.freeze({
   blender: {
-    version: '1.0.0', adapterId: 'motion.blender',
-    triggers: ['blender', 'cycles', 'eevee', 'geometry nodes', '3d render', 'rigid body', 'particles', 'glb', 'gltf', 'obj'],
-    requiredCapabilities: ['3d'], defaultEnabled: true, deprecated: false
+    version: '2.0.0', adapterId: 'motion.blender',
+    triggers: ['blender', 'bpy', 'cycles', 'eevee', 'geometry nodes', 'geometrynode', 'rigid body', 'physics bake', 'particle system', 'grease pencil', 'pbr material', 'blender render', 'blend file', '3d product render'],
+    requiredCapabilities: ['3d', 'simulation', 'product-visualization', 'camera-animation', 'lighting'], defaultEnabled: true, deprecated: false
   },
   effectcraft: {
-    version: '1.0.0', adapterId: 'motion.effectcraft',
-    triggers: ['effectcraft', 'vfx', 'compositing', 'mask', 'matte', 'expression', 'ectemplate', 'roto', 'tracking'],
-    requiredCapabilities: ['compositing', 'vfx'], defaultEnabled: true, deprecated: false
+    version: '2.0.0', adapterId: 'motion.effectcraft',
+    triggers: ['effectcraft', 'ectemplate', '.ecproj', 'compositing', 'track matte', 'rotoscope', 'roto', 'mask', 'vfx effect', 'effect catalog', 'expressions'],
+    requiredCapabilities: ['compositing', 'vfx', 'tracking', 'roto'], defaultEnabled: true, deprecated: false
   },
   'engine-routing': {
-    version: '1.0.0', adapterId: null,
+    version: '2.0.0', adapterId: null,
     triggers: ['route', 'routing', 'engine', 'which renderer', 'multi-engine', 'mixed'],
     requiredCapabilities: [], defaultEnabled: true, deprecated: false
   },
   filmcraft: {
-    version: '1.0.0', adapterId: 'motion.filmcraft',
+    version: '2.0.0', adapterId: 'motion.filmcraft',
     triggers: ['filmcraft', 'editorial', 'timeline', 'fcpxml', 'color grade', 'loudness', 'ducking', 'captions', 'assemble'],
-    requiredCapabilities: ['timeline-editing', 'fcpxml-interchange'], defaultEnabled: true, deprecated: false
+    requiredCapabilities: ['timeline-editing', 'audio-assembly', 'color', 'export'], defaultEnabled: true, deprecated: false
   },
   'hyperframes-gsap': {
-    version: '1.0.0', adapterId: 'motion.hyperframes',
+    version: '2.0.0', adapterId: 'motion.hyperframes',
     triggers: ['hyperframes', 'gsap', '2d', 'motion graphics', 'chart', 'bar chart', 'donut', 'lower third', 'title card', 'stagger', 'keyframe', 'transition'],
     requiredCapabilities: ['2d-motion'], defaultEnabled: true, deprecated: false
   },
+  'local-tts': {
+    version: '2.0.0', adapterId: null,
+    triggers: ['local tts', 'offline tts', 'kokoro', 'qwen3-tts', 'qwen3', 'kokoro-onnx', 'local voice', 'local speech', 'hardware probe'],
+    requiredCapabilities: ['local-tts', 'narration'], defaultEnabled: true, deprecated: false
+  },
   'mcp-tools-reference': {
-    version: '1.0.0', adapterId: null,
+    version: '2.0.0', adapterId: null,
     triggers: ['mcp', 'tools', 'render.check_health', 'parameters', 'watchdog', 'craft settings'],
     requiredCapabilities: [], defaultEnabled: true, deprecated: false
   },
   'motion-craft': {
-    version: '1.0.0', adapterId: null,
+    version: '2.0.0', adapterId: null,
     triggers: ['craft', 'bans', 'slop', 'palette', 'wada', 'color', 'physics', 'easing', 'weight', 'composition', 'sound design', 'taste'],
     requiredCapabilities: [], defaultEnabled: true, deprecated: false
   },
   'motion-render': {
-    version: '1.1.0', adapterId: 'motion.hyperframes',
+    version: '2.0.0', adapterId: 'motion.hyperframes',
     triggers: ['motion-render', 'cdp', 'chromium', 'mp4', 'render', 'alpha png', 'seek bridge', 'headless browser', 'onion', 'slice', 'motion blur', 'claims', 'scopes'],
     requiredCapabilities: ['2d-motion'], defaultEnabled: true, deprecated: false
   },
   'reels-skill': {
-    version: '1.0.0', adapterId: null,
+    version: '2.0.0', adapterId: null,
     triggers: ['reel', 'reels', 'shorts', 'tiktok', 'vertical', '9:16', 'remotion', 'dynamic captions', 'safe zone'],
     requiredCapabilities: [], defaultEnabled: true, deprecated: false
   },
   sculta: {
-    version: '1.0.0', adapterId: null,
+    version: '2.0.0', adapterId: null,
     triggers: ['sculta', 'cad', 'step', '3mf', 'stl', 'flange', 'bracket', 'enclosure', 'parametric', 'hard-surface', 'product prop', '3d prop'],
     requiredCapabilities: [], defaultEnabled: true, deprecated: false
   },
   'providers-and-models': {
-    version: '1.0.0', adapterId: null,
-    triggers: ['provider', 'api key', 'fish audio', 'openrouter', 'model', 'kokoro', 'voice', 'tts'],
-    requiredCapabilities: [], defaultEnabled: true, deprecated: false
+    version: '2.0.0', adapterId: null,
+    triggers: ['provider config', 'api key', 'model provider', 'fish audio', 'text to speech', 'tts voice', 'voice model', 'local model download', 'openrouter', 'ollama', 'custom endpoint'],
+    requiredCapabilities: ['planning'], defaultEnabled: true, deprecated: false
   },
   'qa-and-repair': {
-    version: '1.0.0', adapterId: 'motion.ffmpeg',
+    version: '2.0.0', adapterId: 'motion.ffmpeg',
     triggers: ['qa', 'quality', 'repair', 'defect', 'patch', 'review', 'ffprobe', 'silence', 'black frame', 'loudness', 'verify'],
     requiredCapabilities: ['media-probe'], defaultEnabled: true, deprecated: false
   },
   setup: {
-    version: '1.0.0', adapterId: null,
+    version: '2.0.0', adapterId: null,
     triggers: ['setup', 'install', 'doctor', 'mcp server', 'configure', 'environment'],
     requiredCapabilities: [], defaultEnabled: true, deprecated: false
   },
   'skill-evolution': {
-    version: '1.0.0', adapterId: null,
+    version: '2.0.0', adapterId: null,
     triggers: ['skill evolution', 'proposal', 'template registry', 'learning', 'promote'],
     requiredCapabilities: [], defaultEnabled: true, deprecated: false
   },
   'typography-system': {
-    version: '1.0.0', adapterId: 'motion.hyperframes',
+    version: '2.0.0', adapterId: 'motion.hyperframes',
     triggers: ['typography', 'font', 'kinetic', 'subtitle', 'caption', 'headline', 'type scale', 'glyph', 'safe area'],
     requiredCapabilities: ['kinetic-typography'], defaultEnabled: true, deprecated: false
   },
   'video-production': {
-    version: '1.0.0', adapterId: null,
-    triggers: ['video', 'ad', 'explainer', 'produce', 'storyboard', 'script', 'brief', 'narration', 'campaign', 'launch'],
-    requiredCapabilities: [], defaultEnabled: true, deprecated: false
+    version: '2.0.0', adapterId: null,
+    triggers: ['video production', 'produce video', 'explainer', 'product launch video', 'advertisement', 'storytime animation', 'video campaign', 'narration', 'storyboard', 'full production'],
+    requiredCapabilities: ['planning', '2d-motion', '3d', 'timeline-editing', 'audio-assembly', 'captions', 'qa'], defaultEnabled: true, deprecated: false
+  },
+  'voice-direction': {
+    version: '2.0.0', adapterId: null,
+    triggers: ['voice direction', 'voice casting', 'narration', 'hinglish', 'hindi voice', 'pronunciation', 'emotion tag', 'voice continuity', 'fish audio', 'gemini tts', 'audio qa'],
+    requiredCapabilities: ['voice-directing', 'voice-casting', 'narration', 'pronunciation'], defaultEnabled: true, deprecated: false
   }
 });
 
