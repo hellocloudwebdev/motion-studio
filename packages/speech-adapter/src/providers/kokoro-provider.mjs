@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { assertValidSpeechText, inside, probeAudio, run } from '../index.mjs';
 import { applyPronunciationToText, parsePronunciationSpecs } from '../direction.mjs';
 import { normalizeVoiceRecord, resolveControlWarnings } from '../provider-contract.mjs';
+import { registerActiveLocalModelRun, unregisterActiveLocalModelRun } from '../../../orchestrator/src/local-model-lifecycle.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = path.resolve(HERE, '../../../../scripts/local-tts-worker.py');
@@ -38,9 +39,53 @@ const KOKORO_CAPS = Object.freeze({
   licenseNote: 'Apache-2.0 (Kokoro-82M) + BSD (CMUdict); opt-in local weights (~335 MB).'
 });
 
+function findKokoroOnnxModel(dir) {
+  for (const name of ['kokoro-v1.0.int8.onnx', 'kokoro-v1.0.fp16.onnx', 'kokoro-v1.0.onnx']) {
+    const candidate = path.join(dir, name);
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function detectKokoroInstallation(modelsDir) {
+  const candidates = [
+    path.join(modelsDir, 'kokoro-82m-filmcraft'),
+    path.join(modelsDir, 'kokoro-82m-local')
+  ];
+  for (const dir of candidates) {
+    const onnxPath = findKokoroOnnxModel(dir);
+    if (onnxPath && existsSync(path.join(dir, 'voices-v1.0.bin'))) {
+      return { modelDir: dir, format: 'onnx', modelId: path.basename(dir), onnxFile: path.basename(onnxPath) };
+    }
+    if (existsSync(path.join(dir, 'kokoro-v1_0.pth')) && existsSync(path.join(dir, 'voices'))) {
+      return { modelDir: dir, format: 'pytorch', modelId: path.basename(dir) };
+    }
+  }
+  return { modelDir: candidates[0], format: null, modelId: path.basename(candidates[0]) };
+}
+
+function resolveKokoroPython(modelDir, explicitPython = null) {
+  if (explicitPython) return explicitPython;
+  if (modelDir) {
+    const venvPy = process.platform === 'win32'
+      ? path.join(modelDir, '.venv', 'Scripts', 'python.exe')
+      : path.join(modelDir, '.venv', 'bin', 'python');
+    if (existsSync(venvPy)) return venvPy;
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+function kokoroChildEnv() {
+  if (process.platform !== 'win32') return process.env;
+  const espeakDir = 'C:\\Program Files\\eSpeak NG';
+  if (!existsSync(espeakDir)) return process.env;
+  const curPath = process.env.PATH || '';
+  if (curPath.toLowerCase().includes(espeakDir.toLowerCase())) return process.env;
+  return { ...process.env, PATH: `${espeakDir};${curPath}` };
+}
+
 export function createKokoroLocalProvider({ modelsDir = path.join(os.homedir(), '.motion-studio-models'), pythonExe = null } = {}) {
   const id = 'kokoro-local';
-  const py = pythonExe || (process.platform === 'win32' ? 'python' : 'python3');
 
   return {
     id,
@@ -49,16 +94,43 @@ export function createKokoroLocalProvider({ modelsDir = path.join(os.homedir(), 
       return { ...KOKORO_CAPS, supportedEmotions: [], prosody: { ...KOKORO_CAPS.prosody }, multilingual: [...KOKORO_CAPS.multilingual] };
     },
     async checkHealth() {
-      const modelRoot = path.join(modelsDir, 'kokoro-82m-local');
+      const detected = detectKokoroInstallation(modelsDir);
+      const py = resolveKokoroPython(detected.modelDir, pythonExe);
       if (!existsSync(WORKER_SCRIPT)) return { available: false, reason: 'Local TTS worker script missing.', quotaRemaining: null };
-      if (!existsSync(modelRoot)) {
-        return { available: false, reason: 'Kokoro-82M weights not installed (opt-in under Settings → Models).', modelDir: modelRoot, quotaRemaining: null };
+      if (!detected.format) {
+        return {
+          available: false,
+          reason: 'Kokoro-82M weights not installed (opt-in under Settings → Audio & Narration).',
+          modelDir: detected.modelDir,
+          quotaRemaining: null
+        };
       }
+      const probeStmt = detected.format === 'pytorch'
+        ? 'import kokoro, soundfile, torch; print("ok")'
+        : 'import kokoro_onnx, soundfile; print("ok")';
+      const missingHint = detected.format === 'pytorch'
+        ? 'Python packages "kokoro", "torch", and "soundfile" are required for the downloaded Hugging Face PyTorch weights (opt-in local dependency).'
+        : 'Python packages "kokoro-onnx" and "soundfile" are missing — click Install in Settings → Audio & Narration to install them automatically.';
       try {
-        await run(py, ['-c', 'import kokoro_onnx; print("ok")'], { timeoutMs: 10_000 });
-        return { available: true, model: 'kokoro-82m-local', modelDir: modelRoot, device: 'cpu', quotaRemaining: null };
+        await run(py, ['-c', probeStmt], { timeoutMs: 10_000, env: kokoroChildEnv() });
+        return {
+          available: true,
+          model: detected.modelId,
+          format: detected.format,
+          modelDir: detected.modelDir,
+          pythonPath: py,
+          device: 'cpu',
+          quotaRemaining: null
+        };
       } catch {
-        return { available: false, reason: 'Python package "kokoro-onnx" is not installed (opt-in local dependency).', modelDir: modelRoot, quotaRemaining: null };
+        return {
+          available: false,
+          reason: missingHint,
+          format: detected.format,
+          modelDir: detected.modelDir,
+          pythonPath: py,
+          quotaRemaining: null
+        };
       }
     },
     async listVoices(query = {}) {
@@ -87,10 +159,14 @@ export function createKokoroLocalProvider({ modelsDir = path.join(os.homedir(), 
       const textFile = path.join(realDir, `.kokoro-${runId}.txt`);
       const tmpWav = path.join(realDir, `.kokoro-${runId}.wav`);
       await writeFile(textFile, rewritten.text.trim(), { encoding: 'utf8', flag: 'wx' });
+      const runCtrl = new AbortController();
+      const combinedSignal = ctx.signal ? AbortSignal.any([ctx.signal, runCtrl.signal]) : runCtrl.signal;
+      registerActiveLocalModelRun('kokoro-local', runCtrl);
       try {
         const speed = Number.isFinite(request.speed) ? Math.max(0.5, Math.min(2.0, request.speed)) : 1.0;
-        await run(py, [WORKER_SCRIPT, '--engine', 'kokoro', '--model-dir', health.modelDir, '--voice', String(request.voiceId || 'af_heart'), '--speed', String(speed), '--text-file', textFile, '--output', tmpWav], { cwd: realDir, signal: ctx.signal, timeoutMs: request.timeoutMs ?? 180_000 });
-        const audio = await probeAudio(tmpWav, { signal: ctx.signal, label: 'Kokoro-82M speech' });
+        const py = resolveKokoroPython(health.modelDir, pythonExe);
+        await run(py, [WORKER_SCRIPT, '--engine', 'kokoro', '--format', health.format || 'auto', '--model-dir', health.modelDir, '--voice', String(request.voiceId || 'af_heart'), '--speed', String(speed), '--text-file', textFile, '--output', tmpWav], { cwd: realDir, env: kokoroChildEnv(), signal: combinedSignal, timeoutMs: request.timeoutMs ?? 180_000 });
+        const audio = await probeAudio(tmpWav, { signal: combinedSignal, label: 'Kokoro-82M speech' });
         const st = await stat(tmpWav);
         await rename(tmpWav, output);
         const sha256 = createHash('sha256').update(await readFile(output)).digest('hex');
@@ -101,6 +177,7 @@ export function createKokoroLocalProvider({ modelsDir = path.join(os.homedir(), 
           providerTerms: { free: true, note: KOKORO_CAPS.licenseNote }
         };
       } finally {
+        unregisterActiveLocalModelRun('kokoro-local', runCtrl);
         await Promise.all([rm(textFile, { force: true }), rm(tmpWav, { force: true })]);
       }
     }

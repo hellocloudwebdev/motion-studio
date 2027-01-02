@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +8,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { validateProviderUrl } from './provider-config.mjs';
 import { createSecretStore } from './secret-store.mjs';
 import { authorizeMcpToolCall } from '../../craft-mcp-client/src/index.mjs';
+import { classifyMcpToolRisk } from '../../agent-harness/src/permissions.mjs';
 
 // Unified MCP Hub for Motion Studio.
 // Stores non-secret external MCP server definitions in mcp-servers.json
@@ -193,6 +194,7 @@ export async function saveMcpServer(input, { configDir = DEFAULT_CONFIG_DIR(), r
   if (input?.clearAuthToken === true) {
     await store.deleteSecret(tokenSecretName(targetId)).catch(() => {});
   }
+  await invalidateMcpServerCache(targetId);
   return (await listMcpServers({ configDir, repoRoot, env, secretStore: store })).servers.find(s => s.id === targetId);
 }
 
@@ -209,10 +211,54 @@ export async function deleteMcpServer(id, { configDir = DEFAULT_CONFIG_DIR(), re
   }
   await saveRegistry(registry, configDir);
   await store.deleteSecret(tokenSecretName(safeId)).catch(() => {});
+  await invalidateMcpServerCache(safeId);
   return { ok: true, id: safeId, deleted: true };
 }
 
-async function withMcpClient(server, { configDir, env = process.env, secretStore, timeoutMs = 15_000, projectsRoot, approvalPublicKey }, fn) {
+const mcpClientPool = new Map();
+const mcpCatalogCache = new Map();
+const CATALOG_CACHE_TTL_MS = 60_000;
+
+function serverPoolKey(server, { configDir, projectsRoot, approvalPublicKey }) {
+  const fp = JSON.stringify({
+    id: server.id,
+    transport: server.transport,
+    command: server.command || '',
+    args: server.args || [],
+    url: server.url || '',
+    configDir: configDir || '',
+    projectsRoot: projectsRoot || '',
+    hasPub: Boolean(approvalPublicKey)
+  });
+  return `${server.id}:${createHash('sha256').update(fp).digest('hex').slice(0, 12)}`;
+}
+
+export async function invalidateMcpServerCache(serverId = null) {
+  for (const key of [...mcpCatalogCache.keys()]) {
+    if (!serverId || key.startsWith(serverId + ':')) mcpCatalogCache.delete(key);
+  }
+  for (const [key, entry] of [...mcpClientPool.entries()]) {
+    if (!serverId || key.startsWith(serverId + ':')) {
+      mcpClientPool.delete(key);
+      await entry.client.close().catch(() => {});
+    }
+  }
+}
+
+export async function closeAllMcpClients() {
+  await invalidateMcpServerCache(null);
+}
+
+export function getCachedMcpToolInfo(serverId, toolName) {
+  for (const [key, cached] of mcpCatalogCache.entries()) {
+    if (!key.startsWith(serverId + ':')) continue;
+    const found = cached?.result?.tools?.find(t => t.name === toolName);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function createConnectedMcpClient(server, { configDir, env = process.env, secretStore, timeoutMs = 15_000, projectsRoot, approvalPublicKey }) {
   const store = secretStore || createSecretStore({ vaultDir: configDir, env });
   let transport;
   if (server.transport === 'stdio') {
@@ -243,10 +289,56 @@ async function withMcpClient(server, { configDir, env = process.env, secretStore
   });
   try {
     await Promise.race([client.connect(transport), timer]);
-    return await Promise.race([fn(client), timer]);
+    return client;
+  } catch (err) {
+    await client.close().catch(() => {});
+    throw err;
   } finally {
     if (handle) clearTimeout(handle);
-    await client.close().catch(() => {});
+  }
+}
+
+async function withMcpClient(server, opts, fn) {
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const reuse = opts.reuseClient !== false;
+  const key = serverPoolKey(server, opts);
+  let entry = reuse ? mcpClientPool.get(key) : null;
+  if (!entry) {
+    const client = await createConnectedMcpClient(server, opts);
+    entry = { client, lastUsedAt: Date.now() };
+    if (reuse) mcpClientPool.set(key, entry);
+  } else {
+    entry.lastUsedAt = Date.now();
+  }
+  const runWithTimer = async activeClient => {
+    let handle = null;
+    const timer = new Promise((_, reject) => {
+      handle = setTimeout(() => reject(new Error(`MCP server "${server.id}" timed out after ${timeoutMs}ms.`)), timeoutMs);
+      handle.unref?.();
+    });
+    try {
+      return await Promise.race([fn(activeClient), timer]);
+    } finally {
+      if (handle) clearTimeout(handle);
+    }
+  };
+  try {
+    return await runWithTimer(entry.client);
+  } catch (err) {
+    if (reuse) {
+      mcpClientPool.delete(key);
+      await entry.client.close().catch(() => {});
+      // One reconnect attempt only for transient closed-transport errors on read/probe calls.
+      if (opts.allowReconnect !== false && /closed|not connected|EPIPE|broken pipe|EOF/i.test(String(err?.message || ''))) {
+        const fresh = await createConnectedMcpClient(server, opts);
+        const retryEntry = { client: fresh, lastUsedAt: Date.now() };
+        mcpClientPool.set(key, retryEntry);
+        return await runWithTimer(fresh);
+      }
+    }
+    throw err;
+  } finally {
+    if (!reuse) await entry.client.close().catch(() => {});
   }
 }
 
@@ -255,16 +347,41 @@ export async function probeMcpServer(id, opts = {}) {
   const { servers } = await listMcpServers(opts);
   const server = servers.find(s => s.id === safeId);
   if (!server) throw new Error('Unknown MCP server: ' + safeId);
-  const result = await withMcpClient(server, opts, async client => {
+  const key = serverPoolKey(server, opts);
+  const cached = mcpCatalogCache.get(key);
+  if (opts.useCacheOnly === true) return cached?.result || null;
+  if (!opts.forceRefresh && cached && Date.now() - cached.at < CATALOG_CACHE_TTL_MS) {
+    return cached.result;
+  }
+  const result = await withMcpClient(server, { ...opts, timeoutMs: opts.timeoutMs ?? 15_000 }, async client => {
     const listed = await client.listTools();
-    const tools = (listed?.tools || []).map(t => ({
-      name: t.name,
-      description: t.description || '',
-      inputSchema: t.inputSchema || { type: 'object', properties: {} },
-      readOnlyHint: Boolean(t.annotations?.readOnlyHint)
-    }));
-    return { ok: true, id: safeId, name: server.name, transport: server.transport, toolCount: tools.length, tools };
+    const tools = (listed?.tools || []).map(t => {
+      const annotations = t.annotations || {};
+      return {
+        name: t.name,
+        description: t.description || '',
+        inputSchema: t.inputSchema || { type: 'object', properties: {} },
+        annotations,
+        readOnlyHint: Boolean(annotations.readOnlyHint),
+        risk: classifyMcpToolRisk({ serverId: safeId, toolName: t.name, annotations })
+      };
+    });
+    const catalogVersion = createHash('sha256')
+      .update(JSON.stringify(tools.map(t => ({ name: t.name, risk: t.risk, inputSchema: t.inputSchema }))))
+      .digest('hex')
+      .slice(0, 16);
+    return {
+      ok: true,
+      id: safeId,
+      name: server.name,
+      transport: server.transport,
+      catalogVersion,
+      discoveredAt: new Date().toISOString(),
+      toolCount: tools.length,
+      tools
+    };
   });
+  mcpCatalogCache.set(key, { at: Date.now(), result });
   return result;
 }
 

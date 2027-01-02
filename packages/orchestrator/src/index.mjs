@@ -11,9 +11,20 @@ export {
 export {
   DEFAULT_MODEL_CATALOG, assertValidModelId, loadModelState, listModels, addCustomModel, downloadModel, removeModel
 } from './model-catalog.mjs';
+export {
+  createLocalModelLifecycle, registerActiveLocalModelRun, unregisterActiveLocalModelRun
+} from './local-model-lifecycle.mjs';
 export { assessHostResources, createCheckpoint, loadLatestCheckpoint, pruneCheckpoints, runCancellableTask } from './scheduler.mjs';
 export { runProductionPipeline, loadProjectFile } from './produce.mjs';
-export { buildClientMcpConfigs, callMcpServerTool, deleteMcpServer, listMcpServers, probeMcpServer, saveMcpServer } from './mcp-hub.mjs';
+export { generateProductionFromIdea } from './generate-production.mjs';
+export {
+  ALL_PRODUCTION_STATES, PRODUCTION_PIPELINE_STAGES, PRODUCTION_RUN_SCHEMA_VERSION, PRODUCTION_SIDE_STATES,
+  acquireRunLease, createDurableProductionRun, invalidateDependentStages, listDurableRuns, loadDurableRun,
+  reconcileProviderJobs, recordProviderJob, recoverStuckRuns, replayRunEvents, requestDurableApproval,
+  requestRunCancellation, resolveDurableApproval, retryDurableStage, saveDurableRun, transitionDurableRun
+} from './production-run.mjs';
+export { listAgentRuns, loadAgentRun, runAgentDag, selectSpecialistRoles, validateAgentTaskOutput, withProjectMutationLock } from './agent-supervisor.mjs';
+export { buildClientMcpConfigs, callMcpServerTool, closeAllMcpClients, deleteMcpServer, getCachedMcpToolInfo, invalidateMcpServerCache, listMcpServers, probeMcpServer, saveMcpServer } from './mcp-hub.mjs';
 
 const TRANSITIONS = {
   draft: new Set(['planned', 'cancelled']), planned: new Set(['rendering', 'cancelled', 'failed']),

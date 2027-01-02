@@ -10,12 +10,14 @@ import { buildAiWorkspaceBar } from './ai-workspace-ext.js';
 import { mountRenderQueueButton } from './render-queue-ext.js';
 import { mountMcpGovernanceButton } from './mcp-governance-ext.js';
 import { mountVoiceStudioButton } from './voice-studio-ext.js';
+import { mountProductionWorkspaceButton } from './production-workspace-ext.js';
 import {
   attachFrameAnnotator,
   buildComposerTelemetry,
   buildInlineMediaGallery,
   buildScopesPanel,
-  estimateContextPercent
+  estimateContextPercent,
+  formatContextTokens
 } from './rich-studio-ext.js';
 
 (() => {
@@ -104,6 +106,8 @@ import {
     mcpEditingId: null,
     providerEditing: {},
     fetchedModels: {},
+    modelContextWindows: {},
+    pendingContextFetches: new Set(),
     skillsList: null,
     selectedSkillId: null,
     skillDraft: null,
@@ -1117,6 +1121,7 @@ import {
   let rqControl = null;
   let mgControl = null;
   let vsControl = null;
+  let pwControl = null;
 
   function syncChrome() {
     shell.classList.toggle('sb-closed', !state.sidebarOpen);
@@ -1126,6 +1131,7 @@ import {
     rqControl?.setUnlocked(Boolean(state.token));
     mgControl?.setUnlocked(Boolean(state.token));
     vsControl?.setUnlocked(Boolean(state.token));
+    pwControl?.setUnlocked(Boolean(state.token));
 
     for (const b of document.querySelectorAll('[data-nav]')) {
       b.setAttribute('aria-current', b.dataset.nav === state.view ? 'page' : 'false');
@@ -1440,12 +1446,83 @@ import {
     ]);
   }
 
+  function ctxCacheKey(entryId, modelId) {
+    return `${entryId || 'default'}:${String(modelId || '').trim()}`;
+  }
+
+  function cacheModelLimits(entryId, models) {
+    if (!Array.isArray(models)) return;
+    for (const m of models) {
+      if (!m?.id) continue;
+      if (Number.isFinite(m.contextWindow) && m.contextWindow > 0) {
+        state.modelContextWindows[ctxCacheKey(entryId, m.id)] = {
+          contextWindow: Number(m.contextWindow),
+          maxOutputTokens: Number.isFinite(m.maxOutputTokens) && m.maxOutputTokens > 0 ? Number(m.maxOutputTokens) : null
+        };
+      }
+    }
+  }
+
+  function getActiveModelLimits() {
+    const llmSlot = state.providers?.slots?.find(x => x.id === 'llm');
+    const entryId = state.activeSession?.providerEntryId || llmSlot?.activeEntryId || 'default';
+    const modelId = state.activeSession?.model || llmSlot?.model || '';
+    if (!modelId) return { entryId, modelId: '', contextWindow: null, maxOutputTokens: null };
+    const cached = state.modelContextWindows[ctxCacheKey(entryId, modelId)]
+      || state.modelContextWindows[ctxCacheKey('default', modelId)]
+      || state.llmModels.find(m => m.id === modelId);
+    return {
+      entryId,
+      modelId,
+      contextWindow: Number.isFinite(cached?.contextWindow) && cached.contextWindow > 0 ? Number(cached.contextWindow) : null,
+      maxOutputTokens: Number.isFinite(cached?.maxOutputTokens) && cached.maxOutputTokens > 0 ? Number(cached.maxOutputTokens) : null
+    };
+  }
+
+  function updateComposerContextMeter() {
+    const ct = document.getElementById('ct-ctx');
+    const wrap = document.getElementById('composer-telemetry');
+    if (!ct) return;
+    const { contextWindow } = getActiveModelLimits();
+    const ctxPct = estimateContextPercent(state.activeSession, { contextWindowTokens: contextWindow });
+    ct.className = ctxPct >= 85 ? 't-err' : (ctxPct >= 65 ? 't-warn' : '');
+    ct.textContent = `○ ${ctxPct}%${contextWindow > 0 ? ` / ${formatContextTokens(contextWindow)}` : ''}`;
+    if (wrap && contextWindow > 0) {
+      wrap.title = `Live velocity & estimated session fill (${ctxPct}% of ${Number(contextWindow).toLocaleString()} tokens, auto-fetched)`;
+    }
+  }
+
+  function ensureModelContextWindow(entryId, modelId) {
+    if (!state.token || !modelId) return;
+    const key = ctxCacheKey(entryId, modelId);
+    if (Object.hasOwn(state.modelContextWindows, key) || state.pendingContextFetches.has(key)) return;
+    state.pendingContextFetches.add(key);
+    const qs = new URLSearchParams({ model: modelId });
+    if (entryId && entryId !== 'default') qs.set('entryId', entryId);
+    api('GET', '/api/chat/models/context?' + qs.toString()).then(info => {
+      state.modelContextWindows[key] = {
+        contextWindow: Number.isFinite(info?.contextWindow) && info.contextWindow > 0 ? Number(info.contextWindow) : null,
+        maxOutputTokens: Number.isFinite(info?.maxOutputTokens) && info.maxOutputTokens > 0 ? Number(info.maxOutputTokens) : null,
+        source: info?.source || null
+      };
+      updateComposerContextMeter();
+    }).catch(() => {
+      state.modelContextWindows[key] = { contextWindow: null, maxOutputTokens: null, source: null };
+    }).finally(() => {
+      state.pendingContextFetches.delete(key);
+    });
+  }
+
   function syncModelDropdown() {
     const sel = document.querySelector('.c-model-select');
     if (!sel || !state.llmModels.length) return;
     const llmSlot = state.providers?.slots?.find(x => x.id === 'llm');
     const activeMod = state.activeSession?.model || llmSlot?.model || sel.value || '';
-    sel.replaceChildren(...state.llmModels.map(m => el('option', { value: m.id, text: m.label || m.id, selected: m.id === activeMod })));
+    sel.replaceChildren(...state.llmModels.map(m => el('option', {
+      value: m.id,
+      text: m.contextWindow ? `${m.label || m.id} (${formatContextTokens(m.contextWindow)})` : (m.label || m.id),
+      selected: m.id === activeMod
+    })));
   }
 
   async function bootstrap() {
@@ -1477,6 +1554,10 @@ import {
       });
       api('GET', '/api/chat/models').then(r => {
         state.llmModels = r.models || [];
+        cacheModelLimits(r.entryId || 'default', state.llmModels);
+        const cur = getActiveModelLimits();
+        if (cur.modelId && !cur.contextWindow) ensureModelContextWindow(cur.entryId, cur.modelId);
+        updateComposerContextMeter();
         if (document.querySelector('.c-model-select')) syncModelDropdown();
         else if (!state.streaming && document.activeElement?.id !== 'composer-input') render();
       }).catch(() => {});
@@ -1816,6 +1897,7 @@ import {
           if (tokEl) tokEl.textContent = `⏱ ${state.streamLiveTokPerSec.toFixed(state.streamLiveTokPerSec >= 100 ? 0 : 1)} tok/s`;
         }
         else if (evt.type === 'reasoning_delta') { state.streamReasoning += evt.delta || ''; updateLive(); }
+        else if (evt.type === 'assistant.reasoning.status') { state.streamReasoning = evt.status || 'Thinking…'; updateLive(); }
         else if (evt.type === 'tool_running') { state.streamStatusNote = ''; state.streamTools.push({ id: evt.toolCallId, name: evt.name, status: 'running' }); updateLive(); }
         else if (evt.type === 'tool_result') { const t = state.streamTools.find(x => x.id === evt.toolCallId); if (t) { t.status = evt.loopBlocked ? 'loop-blocked' : (evt.denied ? 'denied' : (evt.ok ? 'ok' : 'error')); t.durationMs = evt.durationMs; } updateLive(); }
         else if (evt.type === 'queued_input_ready') { state.lastNotice = `${evt.count} queued follow-up message(s) waiting in inbox.`; }
@@ -2090,11 +2172,13 @@ import {
               await withBusy(sel, async () => {
                 const ss = await ensureSession();
                 state.activeSession = (await api('PATCH', '/api/chat/sessions/' + encodeURIComponent(ss.id), { model: sel.value })).session;
+                const cur = getActiveModelLimits();
+                if (cur.modelId && !cur.contextWindow) ensureModelContextWindow(cur.entryId, cur.modelId);
                 syncChrome();
               });
               if (sel.isConnected) render();
             }
-          }, modelOpts.map(m => el('option', { value: m.id, text: m.label || m.id, selected: m.id === activeMod }))) : null,
+          }, modelOpts.map(m => el('option', { value: m.id, text: m.contextWindow ? `${m.label || m.id} (${formatContextTokens(m.contextWindow)})` : (m.label || m.id), selected: m.id === activeMod }))) : null,
           el('button', {
             type: 'button', class: 'c-pill', 'aria-pressed': String(curMode === 'plan'), 'data-focus-key': 'composer-mode',
             text: curMode === 'plan' ? 'Plan' : 'Build', title: 'Toggle Plan (read-only) / Build',
@@ -2162,11 +2246,16 @@ import {
           })()
         ]),
         el('div', { class: 'composer-right' }, [
-          buildComposerTelemetry({
-            streaming: state.streaming,
-            tokPerSec: state.streaming ? state.streamLiveTokPerSec : state.lastTokPerSec,
-            ctxPct: estimateContextPercent(state.activeSession)
-          }),
+          (() => {
+            const { entryId, modelId, contextWindow } = getActiveModelLimits();
+            if (modelId && !contextWindow) ensureModelContextWindow(entryId, modelId);
+            return buildComposerTelemetry({
+              streaming: state.streaming,
+              tokPerSec: state.streaming ? state.streamLiveTokPerSec : state.lastTokPerSec,
+              ctxPct: estimateContextPercent(state.activeSession, { contextWindowTokens: contextWindow }),
+              contextWindowTokens: contextWindow
+            });
+          })(),
           state.streaming
             ? el('button', {
               type: 'button', class: 'send-btn stop',
@@ -2210,6 +2299,9 @@ import {
           const qs = entryId ? `?entryId=${encodeURIComponent(entryId)}` : '';
           const r = await api('GET', '/api/chat/models' + qs);
           state.llmModels = r.models || [];
+          cacheModelLimits(r.entryId || entryId || 'default', state.llmModels);
+          const cur = getActiveModelLimits();
+          if (cur.modelId && !cur.contextWindow) ensureModelContextWindow(cur.entryId, cur.modelId);
           syncModelDropdown();
           render();
         } catch {}
@@ -2989,7 +3081,13 @@ import {
     else if (state.settingsTab === 'shortcuts') body.appendChild(buildShortcutsPane());
     else if (state.settingsTab === 'integrations') body.appendChild(buildIntegrationsPane({ api, toast, getActiveProjectId: () => state.activeProjectId }));
     else if (state.settingsTab === 'craft-software') body.appendChild(buildCraftSettingsPane({ api, toast }));
-    else if (state.settingsTab === 'skills-registry') body.appendChild(buildSkillsRegistryPane({ api, toast, getActiveProjectId: () => state.activeProjectId }));
+    else if (state.settingsTab === 'skills-registry') body.appendChild(buildSkillsRegistryPane({
+      api, toast, confirmAction, getActiveProjectId: () => state.activeProjectId,
+      onSkillsChanged: list => {
+        state.skillsList = list;
+        if (state.settingsInfo?.counts) state.settingsInfo.counts.skills = list.length;
+      }
+    }));
     else if (state.settingsTab === 'agent-profiles') body.appendChild(buildAgentProfilesPane({ api, toast }));
     else if (state.settingsTab === 'models') body.appendChild(buildModelsPane());
     else if (state.settingsTab === 'mcp') body.appendChild(buildMcpPane());
@@ -3433,37 +3531,71 @@ import {
     const activateChk = isNew ? el('input', { id: idp + '-activate', type: 'checkbox', checked: true }) : null;
 
     const refreshLlmIfNeeded = () => {
-      if (slot.id === 'llm') api('GET', '/api/chat/models').then(r => { state.llmModels = r.models || []; syncModelDropdown(); }).catch(() => {});
+      if (slot.id === 'llm') api('GET', '/api/chat/models').then(r => { state.llmModels = r.models || []; cacheModelLimits(r.entryId || 'default', state.llmModels); syncModelDropdown(); }).catch(() => {});
     };
     const modelPickerSlot = el('div', { style: 'display:flex;flex-direction:column;gap:5px' });
     const renderModelPicker = fetchInfo => {
       const list = fetchInfo?.models?.length ? fetchInfo.models : (slot.id === 'llm' && current.isActive ? state.llmModels : []);
       modDatalist.replaceChildren(...list.map(m => el('option', { value: m.id, text: m.label || m.id })));
       const kids = [];
+      const activePickMeta = list.find(m => m.id === (mod.value || current.model))
+        || state.modelContextWindows[ctxCacheKey(current.id || 'default', mod.value || current.model)]
+        || null;
+      const ctxMetaLine = el('div', { class: 'dim mono', style: 'font-size:11px' });
+      const paintCtxLine = meta => {
+        if (meta?.contextWindow > 0) {
+          const outPart = meta.maxOutputTokens > 0 ? ` · max output ${Number(meta.maxOutputTokens).toLocaleString()}` : '';
+          ctxMetaLine.textContent = `Context window: ${Number(meta.contextWindow).toLocaleString()} tokens${outPart}`;
+          ctxMetaLine.hidden = false;
+        } else {
+          ctxMetaLine.textContent = '';
+          ctxMetaLine.hidden = true;
+        }
+      };
+      paintCtxLine(activePickMeta);
       if (list.length) {
         kids.push(el('select', {
           id: idp + '-model-picker',
           class: 'mono',
           'aria-label': 'Choose a fetched model',
-          onchange: e => { if (e.currentTarget.value) mod.value = e.currentTarget.value; }
+          onchange: e => {
+            if (!e.currentTarget.value) return;
+            mod.value = e.currentTarget.value;
+            const picked = list.find(m => m.id === mod.value);
+            paintCtxLine(picked);
+            if (slot.id === 'llm' && !picked?.contextWindow) {
+              api('GET', '/api/chat/models/context?' + new URLSearchParams({ model: mod.value, ...(current.persisted ? { entryId: current.id } : {}) }).toString())
+                .then(info => {
+                  if (info?.contextWindow > 0) {
+                    state.modelContextWindows[ctxCacheKey(current.id || 'default', mod.value)] = info;
+                    paintCtxLine(info);
+                    updateComposerContextMeter();
+                  }
+                }).catch(() => {});
+            }
+          }
         }, [
           el('option', { value: '', text: `Pick from ${list.length} fetched model${list.length === 1 ? '' : 's'}…` }),
           ...list.map(m => el('option', {
             value: m.id,
-            text: m.label && m.label !== m.id ? `${m.id} — ${m.label}` : m.id,
+            text: `${m.label && m.label !== m.id ? `${m.id} — ${m.label}` : m.id}${m.contextWindow ? ` · ${formatContextTokens(m.contextWindow)} ctx` : ''}`,
             selected: m.id === (mod.value || current.model)
           }))
         ]));
       }
+      kids.push(ctxMetaLine);
       if (fetchInfo?.warning) {
         kids.push(el('div', { class: 'dim', style: 'font-size:11.5px', text: fetchInfo.warning }));
       } else if (fetchInfo?.models?.length) {
-        kids.push(el('div', { class: 'dim', style: 'font-size:11px', text: `Loaded from ${fetchInfo.endpoint || 'provider endpoint'}` }));
+        const srcLabel = fetchInfo.endpoint === 'builtin:fish-audio-catalog'
+          ? 'official Fish Audio model catalog'
+          : (fetchInfo.endpoint === 'local:model-catalog' ? 'local Audio & Voice Model catalog' : (fetchInfo.endpoint || 'provider endpoint'));
+        kids.push(el('div', { class: 'dim', style: 'font-size:11px', text: `Loaded from ${srcLabel}` }));
       }
       modelPickerSlot.replaceChildren(...kids);
     };
     renderModelPicker(cachedFetch);
-    const canFetchModels = () => !['local', 'local-gradient', 'pexels', 'unsplash'].includes(pSel.value);
+    const canFetchModels = () => slot.id === 'audio' ? true : !['local', 'local-gradient', 'pexels', 'unsplash'].includes(pSel.value);
     const fetchBtn = el('button', {
       type: 'button', class: 'btn-ghost', style: 'font-size:11px;padding:1px 6px;border-radius:4px', text: 'Fetch models',
       onclick: e => withBusy(e.currentTarget, async () => {
@@ -3484,9 +3616,13 @@ import {
           fetchedAt: Date.now()
         };
         state.fetchedModels[cacheKey] = info;
-        if (slot.id === 'llm' && current.isActive && r.models?.length) {
-          state.llmModels = r.models;
-          syncModelDropdown();
+        if (slot.id === 'llm') {
+          cacheModelLimits(current.id || 'default', info.models);
+          if (current.isActive && r.models?.length) {
+            state.llmModels = r.models;
+            syncModelDropdown();
+          }
+          updateComposerContextMeter();
         }
         renderModelPicker(info);
         toast(r.models?.length ? `Fetched ${r.models.length} model${r.models.length === 1 ? '' : 's'}.` : (r.warning || 'No models returned.'), r.models?.length ? 'ok' : '');
@@ -3692,7 +3828,7 @@ import {
       ]);
     }));
 
-    return el('div', { class: 'settings-card' }, [
+    const card = el('div', { class: 'settings-card' }, [
       el('div', { class: 'settings-head' }, [
         el('div', {}, [el('h1', { text: slot.label }), el('p', { text: slot.description })]),
         el('div', { class: 'toolbar-row' }, [
@@ -3815,6 +3951,10 @@ import {
         ])
       ])
     ]);
+    if (slot.id === 'audio') {
+      return el('div', { style: 'display:flex;flex-direction:column;gap:14px' }, [card, buildModelsPane({ embedded: true })]);
+    }
+    return card;
   }
 
   function buildModelProgressEl(p) {
@@ -3865,7 +4005,7 @@ import {
           delete timers[id];
           if (refreshOnDone) {
             state.models = await api('GET', '/api/models');
-            if (state.view === 'settings' && state.settingsTab === 'models') render();
+            if (state.view === 'settings' && (state.settingsTab === 'models' || state.settingsTab === 'audio')) render();
           }
         }
       } catch { /* ignore transient poll failure */ }
@@ -3905,7 +4045,7 @@ import {
     });
   }
 
-  function buildModelsPane() {
+  function buildModelsPane({ embedded = false } = {}) {
     const models = state.models?.models || [];
     const progressMap = (state.modelProgress ||= {});
     const effectiveCategory = models.length > 1 ? state.modelCategory : 'all';
@@ -3977,7 +4117,7 @@ import {
     return el('div', { class: 'settings-card' }, [
       el('div', { class: 'settings-head' }, [
         el('div', {}, [
-          el('h1', { text: 'Audio & Voice Models' }),
+          el(embedded ? 'h2' : 'h1', { text: embedded ? 'Local Audio & Voice Models' : 'Audio & Voice Models' }),
           el('p', { text: 'Only Kokoro-82M is built into the catalog (opt-in). Upload or add any custom model file directly from your PC.' })
         ]),
         models.length > 1
@@ -3989,7 +4129,7 @@ import {
         const metaText = m.downloadKind === 'local-file'
           ? `Added from PC${m.originalFileName ? ' · ' + m.originalFileName : ''}`
           : (m.downloadKind === 'huggingface-bundle'
-            ? `Hugging Face · ${m.repoId || 'hexgrad/Kokoro-82M'} (9 EN + 4 HI voices)`
+            ? `${m.repoId || 'thewh1teagle/kokoro-onnx'} · ONNX int8 (English + Hindi voices)`
             : (m.downloadKind === 'filmcraft-tts' ? 'Optional FilmCraft Kokoro-82M pack' : 'Opt-in download'));
         const initialProg = buildModelProgressEl(progressMap[m.id]);
         return el('div', { class: 'model-row' }, [
@@ -4444,5 +4584,6 @@ import {
   rqControl = mountRenderQueueButton({ api, getProjectId: () => state.activeProjectId || '', isUnlocked: () => Boolean(state.token), toast });
   mgControl = mountMcpGovernanceButton({ api, getProjectId: () => state.activeProjectId || '', isUnlocked: () => Boolean(state.token), toast });
   vsControl = mountVoiceStudioButton({ api, getProjectId: () => state.activeProjectId || '', isUnlocked: () => Boolean(state.token) });
+  pwControl = mountProductionWorkspaceButton({ api, getProjectId: () => state.activeProjectId || '', isUnlocked: () => Boolean(state.token), toast });
   bootstrap();
 })();

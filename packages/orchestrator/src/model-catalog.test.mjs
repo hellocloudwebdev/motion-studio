@@ -37,33 +37,33 @@ test('default model catalog lists only Kokoro-82M (opt-in, not installed by defa
     assert.equal(listed.models[0].id, 'kokoro-82m-filmcraft');
     assert.equal(listed.models[0].installed, false);
 
-    // Hugging Face bundle install downloads all 15 files with progress, SHA-256 manifest, and clean uninstall
+    // ONNX int8 bundle install downloads both files with progress, SHA-256 manifest, and clean uninstall
     const requestedUrls = [];
     const progressEvents = [];
     const bundleRes = await downloadModel('kokoro-82m-filmcraft', {
       configDir: cfg,
       modelsDir: dir,
-      lookupImpl: async () => [{ address: '13.225.5.26', family: 4 }],
+      lookupImpl: async () => [{ address: '140.82.121.3', family: 4 }],
       fetchImpl: async url => {
         requestedUrls.push(url);
-        if (url.startsWith('https://huggingface.co/') && url.endsWith('/kokoro-v1_0.pth')) {
-          return new Response(null, { status: 302, headers: { location: 'https://us.aws.cdn.hf.co/xet-bridge/kokoro-v1_0.pth' } });
+        if (url.startsWith('https://github.com/') && url.endsWith('/kokoro-v1.0.int8.onnx')) {
+          return new Response(null, { status: 302, headers: { location: 'https://objects.githubusercontent.com/kokoro-v1.0.int8.onnx' } });
         }
         return new Response(streamOf(['ok-' + path.basename(url)]), { status: 200 });
       },
       onProgress: p => progressEvents.push(p)
     });
     assert.equal(bundleRes.status, 'installed');
-    assert.equal(bundleRes.fileCount, 15);
-    assert.ok(requestedUrls.some(u => u === 'https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/kokoro-v1_0.pth'));
-    assert.ok(requestedUrls.some(u => u === 'https://us.aws.cdn.hf.co/xet-bridge/kokoro-v1_0.pth'));
-    assert.ok(requestedUrls.some(u => u === 'https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/voices/hf_alpha.pt'));
+    assert.equal(bundleRes.fileCount, 2);
+    assert.ok(requestedUrls.some(u => u === 'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx'));
+    assert.ok(requestedUrls.some(u => u === 'https://objects.githubusercontent.com/kokoro-v1.0.int8.onnx'));
+    assert.ok(requestedUrls.some(u => u === 'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin'));
     assert.ok(progressEvents.some(p => p.phase === 'installed' && p.percent === 100));
 
     const afterOk = await listModels({ configDir: cfg, modelsDir: dir });
     assert.equal(afterOk.models[0].installed, true);
-    assert.ok(afterOk.models[0].localPath.endsWith('kokoro-v1_0.pth'));
-    assert.deepEqual(await readdir(path.join(dir, 'kokoro-82m-filmcraft')), ['config.json', 'kokoro-v1_0.pth', 'voices']);
+    assert.ok(afterOk.models[0].localPath.endsWith('kokoro-v1.0.int8.onnx'));
+    assert.deepEqual(await readdir(path.join(dir, 'kokoro-82m-filmcraft')), ['kokoro-v1.0.int8.onnx', 'voices-v1.0.bin']);
 
     let uninstalled = false;
     await removeModel('kokoro-82m-filmcraft', {

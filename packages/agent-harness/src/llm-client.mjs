@@ -299,6 +299,63 @@ async function parseAnthropicSse(response, onEvent) {
   return { text, reasoning, toolCalls, stopReason, usage, outputStarted };
 }
 
+function toTokenCount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 256 && n <= 100_000_000 ? Math.floor(n) : null;
+}
+
+export function extractModelTokenLimits(modelObj) {
+  if (!modelObj || typeof modelObj !== 'object') return { contextWindow: null, maxOutputTokens: null };
+  const contextWindow = toTokenCount(
+    modelObj.loaded_context_length
+    ?? modelObj.context_length
+    ?? modelObj.top_provider?.context_length
+    ?? modelObj.context_window
+    ?? modelObj.max_context_length
+    ?? modelObj.max_input_tokens
+    ?? modelObj.input_token_limit
+    ?? modelObj.inputTokenLimit
+    ?? modelObj.limits?.context_window
+    ?? modelObj.limits?.max_context_tokens
+    ?? modelObj.details?.context_length
+  );
+  const maxOutputTokens = toTokenCount(
+    modelObj.top_provider?.max_completion_tokens
+    ?? modelObj.max_completion_tokens
+    ?? modelObj.max_output_tokens
+    ?? modelObj.output_token_limit
+    ?? modelObj.outputTokenLimit
+    ?? modelObj.limits?.max_output_tokens
+    ?? modelObj.max_tokens
+  );
+  return { contextWindow, maxOutputTokens };
+}
+
+function attachLimits(base, modelObj) {
+  const { contextWindow, maxOutputTokens } = extractModelTokenLimits(modelObj);
+  if (contextWindow !== null) base.contextWindow = contextWindow;
+  if (maxOutputTokens !== null) base.maxOutputTokens = maxOutputTokens;
+  return base;
+}
+
+function parseOllamaShowLimits(data) {
+  let contextWindow = toTokenCount(data?.details?.context_length ?? data?.context_length);
+  if (contextWindow === null && data?.model_info && typeof data.model_info === 'object') {
+    for (const [k, v] of Object.entries(data.model_info)) {
+      if (/context_length$/i.test(k)) {
+        const parsed = toTokenCount(v);
+        if (parsed !== null) { contextWindow = parsed; break; }
+      }
+    }
+  }
+  const paramsText = String(data?.parameters || '') + '\n' + String(data?.modelfile || '');
+  if (contextWindow === null) {
+    const m = /\bnum_ctx\s+(\d{3,8})\b/i.exec(paramsText);
+    if (m) contextWindow = toTokenCount(m[1]);
+  }
+  return { contextWindow, maxOutputTokens: null };
+}
+
 export async function listProviderModels({
   provider = 'openrouter',
   baseUrl,
@@ -317,6 +374,103 @@ export async function listProviderModels({
   const headers = { Accept: 'application/json' };
   const key = (apiKey || '').trim();
   const tok = (authToken || '').trim();
+  if (authMode === 'bearer') {
+    if (tok) headers.Authorization = 'Bearer ' + tok;
+    else if (key) headers.Authorization = 'Bearer ' + key;
+  } else if (authMode !== 'none') {
+    if (defaults.wire === 'anthropic' && key) {
+      headers['x-api-key'] = key;
+      headers['anthropic-version'] = '2023-06-01';
+    } else if (tok) headers.Authorization = 'Bearer ' + tok;
+    else if (key) headers.Authorization = 'Bearer ' + key;
+  }
+  applyCustomHeaders(headers, customHeaders);
+  const sentAuth = Boolean(headers.Authorization || headers['x-api-key'] || headers['X-API-Key'] || headers['xi-api-key']);
+
+  const baseNoEndpoint = clean.replace(/\/(chat\/completions|responses|messages|images\/generations|videos\/generations|tts|audio\/speech|mcp)$/, '');
+  const candidateUrl = provider === 'ollama'
+    ? baseNoEndpoint.replace(/\/v1$/, '') + '/api/tags'
+    : (baseNoEndpoint.endsWith('/models') ? baseNoEndpoint : baseNoEndpoint + '/models');
+
+  const response = await fetchImpl(candidateUrl, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const rawText = await response.text();
+      if (rawText) {
+        let parsed = null;
+        try { parsed = JSON.parse(rawText); } catch {}
+        detail = String(parsed?.error?.message || parsed?.message || parsed?.detail || rawText).trim();
+        detail = detail.replace(/(?:Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]').slice(0, 180);
+        if (key && key.length >= 6) detail = detail.replaceAll(key, '[REDACTED]');
+        if (tok && tok.length >= 6) detail = detail.replaceAll(tok, '[REDACTED]');
+      }
+    } catch {}
+    let suffix = '';
+    if (response.status === 401 || response.status === 403) {
+      suffix = !sentAuth
+        ? ': no credentials were sent (save your API key/token for this Base URL or enter it before clicking Fetch models).'
+        : `: ${detail || 'credentials were rejected — verify your API key/token and auth mode.'}`;
+    } else if (detail) {
+      suffix = `: ${detail}`;
+    }
+    const err = new Error(`Model discovery failed for ${provider} (HTTP ${response.status})${suffix}`);
+    err.httpStatus = response.status;
+    err.endpoint = candidateUrl;
+    err.sentAuth = sentAuth;
+    throw err;
+  }
+  const data = await response.json();
+  let rawModels = [];
+  if (provider === 'ollama' && Array.isArray(data?.models)) {
+    rawModels = data.models.map(m => attachLimits({ id: String(m.name || m.model || ''), label: String(m.name || m.model || ''), modalities: [] }, m)).filter(m => m.id);
+  } else if (Array.isArray(data?.data)) {
+    rawModels = data.data.map(m => attachLimits({
+      id: String(m.id || ''),
+      label: String(m.name || m.id || ''),
+      modalities: Array.isArray(m?.architecture?.output_modalities) ? m.architecture.output_modalities : []
+    }, m)).filter(m => m.id);
+  } else if (Array.isArray(data?.models)) {
+    rawModels = data.models.map(m => attachLimits({
+      id: String(m.id || m.name || ''),
+      label: String(m.display_name || m.name || m.id || ''),
+      modalities: Array.isArray(m?.architecture?.output_modalities) ? m.architecture.output_modalities : []
+    }, m)).filter(m => m.id);
+  }
+  let filtered = rawModels;
+  if (modality && rawModels.some(m => m.modalities.includes(modality))) {
+    filtered = rawModels.filter(m => m.modalities.includes(modality));
+  }
+  const models = filtered.slice(0, 300).map(({ id, label, contextWindow, maxOutputTokens }) => ({
+    id,
+    label,
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {})
+  }));
+  return { provider, endpoint: candidateUrl, models, totalAvailable: rawModels.length };
+}
+
+export async function fetchModelContextWindow({
+  provider = 'openrouter',
+  baseUrl,
+  model,
+  authMode = 'auto',
+  apiKey,
+  authToken,
+  customHeaders = null,
+  timeoutMs = 6_000,
+  fetchImpl = fetch
+} = {}) {
+  const targetModel = String(model || '').trim();
+  const defaults = PROVIDER_DEFAULTS[provider] || PROVIDER_DEFAULTS.custom;
+  const resolvedBase = (baseUrl || defaults.baseUrl || '').trim();
+  if (!targetModel || !resolvedBase) {
+    return { provider, model: targetModel || null, contextWindow: null, maxOutputTokens: null, source: null };
+  }
+  const clean = validateProviderUrl(resolvedBase, { label: 'Provider baseUrl' });
+  const headers = { Accept: 'application/json' };
+  const key = (apiKey || '').trim();
+  const tok = (authToken || '').trim();
   if (authMode === 'bearer' && tok) headers.Authorization = 'Bearer ' + tok;
   else if (authMode !== 'none') {
     if (defaults.wire === 'anthropic' && key) {
@@ -326,42 +480,72 @@ export async function listProviderModels({
     else if (key) headers.Authorization = 'Bearer ' + key;
   }
   applyCustomHeaders(headers, customHeaders);
+  const baseNoEndpoint = clean.replace(/\/(chat\/completions|responses|messages|images\/generations|videos\/generations|tts|audio\/speech|mcp)$/, '');
 
-  const baseNoEndpoint = clean.replace(/\/(chat\/completions|responses|messages|images\/generations|videos\/generations)$/, '');
-  const candidateUrl = provider === 'ollama'
-    ? baseNoEndpoint.replace(/\/v1$/, '') + '/api/tags'
-    : (baseNoEndpoint.endsWith('/models') ? baseNoEndpoint : baseNoEndpoint + '/models');
+  if (provider === 'ollama') {
+    try {
+      const showUrl = baseNoEndpoint.replace(/\/v1$/, '') + '/api/show';
+      const resp = await fetchImpl(showUrl, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: targetModel }),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (resp.ok) {
+        const parsed = parseOllamaShowLimits(await resp.json());
+        if (parsed.contextWindow !== null) {
+          return { provider, model: targetModel, ...parsed, source: 'ollama:/api/show' };
+        }
+      }
+    } catch {}
+    return { provider, model: targetModel, contextWindow: null, maxOutputTokens: null, source: null };
+  }
 
-  const response = await fetchImpl(candidateUrl, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
-  if (!response.ok) {
-    const err = new Error(`Model discovery failed for ${provider} (HTTP ${response.status}).`);
-    err.httpStatus = response.status;
-    err.endpoint = candidateUrl;
-    throw err;
+  if (provider === 'lm-studio') {
+    try {
+      const v0Url = baseNoEndpoint.replace(/\/v1$/, '') + '/api/v0/models';
+      const resp = await fetchImpl(v0Url, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
+      if (resp.ok) {
+        const data = await resp.json();
+        const list = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
+        const hit = list.find(m => m && (m.id === targetModel || m.name === targetModel));
+        if (hit) {
+          const limits = extractModelTokenLimits(hit);
+          if (limits.contextWindow !== null) {
+            return { provider, model: targetModel, ...limits, source: 'lm-studio:/api/v0/models' };
+          }
+        }
+      }
+    } catch {}
   }
-  const data = await response.json();
-  let rawModels = [];
-  if (provider === 'ollama' && Array.isArray(data?.models)) {
-    rawModels = data.models.map(m => ({ id: String(m.name || m.model || ''), label: String(m.name || m.model || ''), modalities: [] })).filter(m => m.id);
-  } else if (Array.isArray(data?.data)) {
-    rawModels = data.data.map(m => ({
-      id: String(m.id || ''),
-      label: String(m.name || m.id || ''),
-      modalities: Array.isArray(m?.architecture?.output_modalities) ? m.architecture.output_modalities : []
-    })).filter(m => m.id);
-  } else if (Array.isArray(data?.models)) {
-    rawModels = data.models.map(m => ({
-      id: String(m.id || m.name || ''),
-      label: String(m.display_name || m.name || m.id || ''),
-      modalities: Array.isArray(m?.architecture?.output_modalities) ? m.architecture.output_modalities : []
-    })).filter(m => m.id);
+
+  if (!targetModel.includes('/')) {
+    try {
+      const modelsBase = baseNoEndpoint.endsWith('/models') ? baseNoEndpoint : baseNoEndpoint + '/models';
+      const resp = await fetchImpl(`${modelsBase}/${encodeURIComponent(targetModel)}`, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
+      if (resp.ok) {
+        const limits = extractModelTokenLimits(await resp.json());
+        if (limits.contextWindow !== null) {
+          return { provider, model: targetModel, ...limits, source: 'models/:id' };
+        }
+      }
+    } catch {}
   }
-  let filtered = rawModels;
-  if (modality && rawModels.some(m => m.modalities.includes(modality))) {
-    filtered = rawModels.filter(m => m.modalities.includes(modality));
-  }
-  const models = filtered.slice(0, 300).map(({ id, label }) => ({ id, label }));
-  return { provider, endpoint: candidateUrl, models, totalAvailable: rawModels.length };
+
+  try {
+    const listed = await listProviderModels({ provider, baseUrl: resolvedBase, authMode, apiKey, authToken, customHeaders, timeoutMs, fetchImpl });
+    const hit = listed.models.find(m => m.id === targetModel);
+    if (hit?.contextWindow) {
+      return {
+        provider,
+        model: targetModel,
+        contextWindow: hit.contextWindow,
+        maxOutputTokens: hit.maxOutputTokens ?? null,
+        source: listed.endpoint || 'models'
+      };
+    }
+  } catch {}
+  return { provider, model: targetModel, contextWindow: null, maxOutputTokens: null, source: null };
 }
 
 export async function chatTurn({

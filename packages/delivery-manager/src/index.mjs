@@ -664,3 +664,5 @@ export async function compareDeliveryPackages(packageDirA, packageDirB) {
     integrityB: { passed: integrityB.passed, checked: integrityB.checked }
   };
 }
+
+export { verifyAndBuildDeliveryReceipt } from './delivery-receipt.mjs';

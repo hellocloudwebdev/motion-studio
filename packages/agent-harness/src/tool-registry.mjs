@@ -26,10 +26,14 @@ import { generateProjectNarration } from '../../speech-adapter/src/narration.mjs
 import { splitAudioCue, trimAudioCue } from '../../ffmpeg/src/audio-chain.mjs';
 import { probeComputeHardware } from '../../orchestrator/src/scheduler.mjs';
 import { listModels } from '../../orchestrator/src/model-catalog.mjs';
-import { callMcpServerTool, listMcpServers, probeMcpServer } from '../../orchestrator/src/mcp-hub.mjs';
+import { callMcpServerTool, getCachedMcpToolInfo, listMcpServers, probeMcpServer } from '../../orchestrator/src/mcp-hub.mjs';
+import { generateProductionFromIdea } from '../../orchestrator/src/generate-production.mjs';
+import { selectSpecialistRoles } from '../../orchestrator/src/agent-supervisor.mjs';
 import { getProviderSummary, resolveProviderSlotRuntime } from '../../orchestrator/src/provider-config.mjs';
 import { runProductionPipeline } from '../../orchestrator/src/produce.mjs';
 import { createSecretStore } from '../../orchestrator/src/secret-store.mjs';
+import { classifyMcpToolRisk } from './permissions.mjs';
+import { buildUnifiedToolCatalog, filterCatalogForAgent } from './tool-catalog.mjs';
 import { getSkill, listSkills } from './skills-manager.mjs';
 
 // First-party Motion Studio tool registry for the built-in agent harness.
@@ -411,14 +415,37 @@ export function createMotionStudioTools({
     {
       name: 'local_tts_status',
       risk: 'read',
-      description: 'Probe local CPU/RAM/GPU VRAM hardware and check opt-in Kokoro-82M / Qwen3-TTS availability.',
+      description: 'Probe local CPU/RAM/GPU VRAM hardware and check opt-in Kokoro-82M availability.',
       parameters: { type: 'object', properties: {} },
       execute: async () => {
         const hardware = await probeComputeHardware();
         const { registry } = createDefaultVoiceSystem({ env, hardwareProbe: async () => hardware });
         const kokoro = await registry.get('kokoro-local').checkHealth();
-        const qwen3 = await registry.get('qwen3-tts-local').checkHealth();
-        return { hardware, engines: { kokoro, qwen3 } };
+        return { hardware, engines: { kokoro }, autoStartOnBoot: false };
+      }
+    },
+    {
+      name: 'local_model_control',
+      risk: 'write',
+      resolveRisk: args => args?.action === 'status' ? 'read' : 'write',
+      description: 'Check, start (load on demand), or stop (unload / abort) local models such as kokoro-local or Ollama so they run ONLY when needed and shut down right after work.',
+      parameters: {
+        type: 'object',
+        required: ['action'],
+        properties: {
+          action: { type: 'string', enum: ['status', 'start', 'stop'] },
+          target: { type: 'string', enum: ['all', 'kokoro-local', 'ollama', 'lm-studio'] },
+          model: { type: 'string' },
+          reason: { type: 'string' }
+        }
+      },
+      execute: async ({ action, target = 'all', model = null, reason } = {}) => {
+        const { createLocalModelLifecycle } = await import('../../orchestrator/src/local-model-lifecycle.mjs');
+        const lifecycle = deps.localModelLifecycle || createLocalModelLifecycle();
+        if (action === 'status') return lifecycle.status({ target });
+        if (action === 'start') return lifecycle.start({ target: target === 'all' ? 'kokoro-local' : target, model });
+        if (action === 'stop') return lifecycle.stop({ target, model, reason });
+        throw new Error(`Unsupported local_model_control action: ${action}`);
       }
     },
     {
@@ -626,13 +653,51 @@ export function createMotionStudioTools({
     {
       name: 'produce_project',
       risk: 'render',
-      description: 'Run the one-shot end-to-end production pipeline (validate/route/QA -> render -> optional repair -> editorial/FCPXML -> delivery).',
-      parameters: { type: 'object', required: ['projectId'], properties: { projectId: { type: 'string' }, quality: { type: 'string' }, autoRepair: { type: 'boolean' }, exportStems: { type: 'boolean' } } },
-      execute: async ({ projectId, quality = 'draft', autoRepair = true, exportStems = false }) => {
-        const { root, projectFile, project } = await readContainedProject(projectsRoot, projectId);
+      description: 'Run the one-shot end-to-end production pipeline from an existing projectId OR a blank-workspace natural-language idea (brief -> plan -> IR -> route -> render -> repair -> editorial -> delivery).',
+      parameters: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          idea: { type: 'string' },
+          durationSeconds: { type: 'number' },
+          aspectRatio: { type: 'string' },
+          quality: { type: 'string' },
+          autoRepair: { type: 'boolean' },
+          exportStems: { type: 'boolean' }
+        }
+      },
+      execute: async ({ projectId, idea, durationSeconds, aspectRatio, quality = 'draft', autoRepair = true, exportStems = false }) => {
+        if (projectId) {
+          const { root, projectFile, project } = await readContainedProject(projectsRoot, projectId);
+          return runProductionPipeline({
+            project, projectFile, projectRoot: root, quality, autoRepair, exportStems,
+            deps: {
+              renderHyperFrames: renderHyperFramesProject,
+              renderMixed: renderMixedProject,
+              runRepair: ({ projectFile: pf, projectRoot: pr, quality: q }) => runRepairLoop({ projectFile: pf, projectRoot: pr, quality: q }),
+              createEditorialAssembly,
+              exportEditorialInterchange,
+              buildDeliveryPackage,
+              audioInputsFromProject,
+              discoverEngineProjects
+            }
+          });
+        }
+        if (!idea || !String(idea).trim()) {
+          throw new Error('Provide either projectId (existing project) or idea (blank-workspace natural-language production).');
+        }
+        const generated = await generateProductionFromIdea(idea, {
+          projectsRoot,
+          ...(durationSeconds ? { durationSeconds } : {}),
+          ...(aspectRatio ? { aspectRatio } : {})
+        });
         return runProductionPipeline({
-          project, projectFile, projectRoot: root, quality, autoRepair, exportStems,
+          project: generated.project,
+          projectFile: generated.projectFile,
+          projectRoot: generated.projectRoot,
+          quality, autoRepair, exportStems,
           deps: {
+            generateProduction: async (rawIdea, opts) => generateProductionFromIdea(rawIdea, { projectsRoot, ...opts }),
             renderHyperFrames: renderHyperFramesProject,
             renderMixed: renderMixedProject,
             runRepair: ({ projectFile: pf, projectRoot: pr, quality: q }) => runRepairLoop({ projectFile: pf, projectRoot: pr, quality: q }),
@@ -643,6 +708,29 @@ export function createMotionStudioTools({
             discoverEngineProjects
           }
         });
+      }
+    },
+    {
+      name: 'plan_production_from_idea',
+      risk: 'write',
+      description: 'Create a validated brief, creative workflow, planning artifacts, Canonical Video IR project.json, execution graph, and specialist role selection from a raw idea in a blank workspace.',
+      parameters: {
+        type: 'object',
+        required: ['idea'],
+        properties: {
+          idea: { type: 'string' },
+          projectId: { type: 'string' },
+          durationSeconds: { type: 'number' },
+          aspectRatio: { type: 'string' },
+          language: { type: 'string' }
+        }
+      },
+      execute: async ({ idea, projectId, durationSeconds, aspectRatio, language }) => {
+        const result = await generateProductionFromIdea(idea, { projectsRoot, projectId, durationSeconds, aspectRatio, language });
+        return {
+          ...result,
+          recommendedSpecialists: selectSpecialistRoles(idea)
+        };
       }
     },
     {
@@ -707,9 +795,38 @@ export function createMotionStudioTools({
       execute: async ({ serverId }) => probeMcpServer(serverId, { configDir, repoRoot, projectsRoot, env, secretStore: store })
     },
     {
+      name: 'list_mcp_catalog',
+      risk: 'read',
+      description: 'Return the unified tool catalog across native Motion Studio tools and connected MCP servers with exact JSON schemas, risk classes, and server health.',
+      parameters: { type: 'object', properties: { query: { type: 'string' }, forceRefresh: { type: 'boolean' } } },
+      execute: async ({ query = '', forceRefresh = false } = {}) => {
+        const { servers = [] } = await listMcpServers({ configDir, repoRoot, env, secretStore: store });
+        const probedServers = {};
+        for (const srv of servers) {
+          if (!srv.enabled) continue;
+          try { probedServers[srv.id] = await probeMcpServer(srv.id, { configDir, repoRoot, projectsRoot, env, secretStore: store, forceRefresh }); }
+          catch (err) { probedServers[srv.id] = { error: err?.message || String(err) }; }
+        }
+        const catalog = buildUnifiedToolCatalog({ nativeTools: tools, mcpServers: servers, probedServers });
+        return {
+          catalogVersion: catalog.catalogVersion,
+          serverHealth: catalog.serverHealth,
+          entries: filterCatalogForAgent(catalog, { query })
+        };
+      }
+    },
+    {
       name: 'call_mcp_tool',
       risk: 'mcp-write',
-      description: 'Call a tool on any enabled MCP server (EffectCraft, FilmCraft, or external software). Routed through the deny-by-default Ed25519 approval policy engine.',
+      resolveRisk: args => {
+        const cached = getCachedMcpToolInfo(args?.serverId, args?.toolName);
+        return cached?.risk || classifyMcpToolRisk({
+          serverId: args?.serverId,
+          toolName: args?.toolName,
+          annotations: cached?.annotations || {}
+        });
+      },
+      description: 'Call a tool on any enabled MCP server (EffectCraft, FilmCraft, or external software). Risk is resolved per tool; mutations, destructive, publish, and paid actions stay strictly approval-gated.',
       parameters: { type: 'object', required: ['serverId', 'toolName'], properties: { serverId: { type: 'string' }, toolName: { type: 'string' }, arguments: { type: 'object' } } },
       execute: async ({ serverId, toolName, arguments: toolArgs = {} }, ctx = {}) => {
         const projectId = ctx?.session?.projectId || (typeof toolArgs?.projectId === 'string' ? toolArgs.projectId : null);

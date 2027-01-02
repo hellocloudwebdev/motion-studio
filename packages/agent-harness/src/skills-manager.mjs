@@ -141,15 +141,35 @@ export async function createSkill(input, { skillsRoot }) {
 
 export async function updateSkill(id, input, { skillsRoot }) {
   const { safeId, file } = await resolveSkillDir(skillsRoot, id, { mustExist: true });
-  const current = parseSkillMarkdown(await readFile(file, 'utf8'), safeId);
-  const content = typeof input?.content === 'string' && input.content.trim().startsWith('---')
-    ? input.content.replace(/\r\n/g, '\n')
-    : formatSkillMarkdown({
-      id: safeId,
-      name: input?.name !== undefined ? input.name : current.name,
-      description: input?.description !== undefined ? input.description : current.description,
-      body: input?.body !== undefined ? input.body : (input?.content !== undefined ? input.content : current.body)
-    });
+  const rawCurrent = (await readFile(file, 'utf8')).replace(/\r\n/g, '\n');
+  const current = parseSkillMarkdown(rawCurrent, safeId);
+  let content;
+  if (typeof input?.content === 'string' && input.content.trim().startsWith('---')) {
+    content = input.content.replace(/\r\n/g, '\n');
+  } else {
+    const nextName = input?.name !== undefined ? input.name : current.name;
+    const nextDesc = input?.description !== undefined ? input.description : current.description;
+    const nextBody = input?.body !== undefined ? input.body : (input?.content !== undefined ? input.content : current.body);
+    const fmMatch = /^---\n([\s\S]*?)\n---\n?/.exec(rawCurrent);
+    if (fmMatch) {
+      const safeName = String(nextName || safeId).replace(/[\r\n]+/g, ' ').trim();
+      const safeDesc = String(nextDesc || '').replace(/[\r\n]+/g, ' ').trim();
+      const keptLines = [];
+      let sawName = false;
+      let sawDesc = false;
+      for (const line of fmMatch[1].split('\n')) {
+        if (/^name:\s*/.test(line)) { keptLines.push(`name: ${JSON.stringify(safeName)}`); sawName = true; }
+        else if (/^description:\s*/.test(line)) { keptLines.push(`description: ${JSON.stringify(safeDesc)}`); sawDesc = true; }
+        else keptLines.push(line);
+      }
+      if (!sawName) keptLines.unshift(`name: ${JSON.stringify(safeName)}`);
+      if (!sawDesc) keptLines.splice(sawName ? 1 : 0, 0, `description: ${JSON.stringify(safeDesc)}`);
+      const cleanBody = String(nextBody || '').replace(/\r\n/g, '\n').trim();
+      content = `---\n${keptLines.join('\n')}\n---\n\n${cleanBody}\n`;
+    } else {
+      content = formatSkillMarkdown({ id: safeId, name: nextName, description: nextDesc, body: nextBody });
+    }
+  }
   await writeFileAtomic(file, content);
   return getSkill(safeId, { skillsRoot });
 }

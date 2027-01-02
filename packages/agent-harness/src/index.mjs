@@ -1,7 +1,9 @@
 export { SLASH_COMMANDS, formatCommandHelp, parseSlashCommand } from './commands.mjs';
+export { EVENT_SCHEMA_VERSION, createRunEventBuffer, normalizeEventName, redactEventPayload, summarizeSafeReasoningStatus } from './event-stream.mjs';
 export { repairAndValidateToolArgs } from './input-repair.mjs';
-export { PROVIDER_DEFAULTS, chatTurn, isContextOverflowError, listProviderModels } from './llm-client.mjs';
-export { AGENT_MODES, PERMISSION_MODES, TOOL_RISK_LEVELS, canGrantSessionAllow, evaluateToolPermission, hashToolArgs, stableStringify, verifyApprovalMatch } from './permissions.mjs';
+export { PROVIDER_DEFAULTS, chatTurn, extractModelTokenLimits, fetchModelContextWindow, isContextOverflowError, listProviderModels } from './llm-client.mjs';
+export { AGENT_MODES, PERMISSION_MODES, TOOL_RISK_LEVELS, canGrantSessionAllow, classifyMcpToolRisk, evaluateToolPermission, hashToolArgs, stableStringify, verifyApprovalMatch } from './permissions.mjs';
+export { buildUnifiedToolCatalog, computeCatalogVersion, filterCatalogForAgent, resolveCatalogEntry } from './tool-catalog.mjs';
 export { assertValidSessionId, buildCompactionSummary, compactSessionMessages, compactSessionWithMeta, createSession, deleteSession, enqueueInbox, forkSession, listSessions, loadSession, normalizeSession, saveSession, settleStaleToolCalls } from './session-store.mjs';
 export { buildSystemPrompt } from './system-prompt.mjs';
 export { assertValidSkillId, createSkill, deleteSkill, formatSkillMarkdown, getSkill, listSkills, parseSkillMarkdown, updateSkill } from './skills-manager.mjs';

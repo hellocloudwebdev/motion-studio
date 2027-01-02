@@ -402,7 +402,15 @@ export function buildScopesPanel({ api, projectId, mediaRel, playTimeSec, stageB
 // ---------------------------------------------------------------------------
 // 4. Live Terminal-Font Telemetry Meter (tok/s & context fill %)
 // ---------------------------------------------------------------------------
-export function estimateContextPercent(session, budgetChars = 180_000) {
+export function formatContextTokens(tokens) {
+  const n = Number(tokens);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return String(Math.round(n));
+}
+
+export function estimateContextPercent(session, budgetOrOpts = 180_000) {
   const msgs = Array.isArray(session?.messages) ? session.messages : [];
   if (!msgs.length) return 0;
   let chars = 0;
@@ -410,16 +418,27 @@ export function estimateContextPercent(session, budgetChars = 180_000) {
     chars += String(m?.content || '').length;
     if (Array.isArray(m?.toolCalls)) chars += JSON.stringify(m.toolCalls).length;
   }
+  const opts = typeof budgetOrOpts === 'object' && budgetOrOpts !== null ? budgetOrOpts : { budgetChars: budgetOrOpts };
+  const ctxTokens = Number(opts.contextWindowTokens);
+  if (Number.isFinite(ctxTokens) && ctxTokens > 0) {
+    const estTokens = Math.ceil(chars / 4);
+    return Math.min(100, Math.round((estTokens / ctxTokens) * 100));
+  }
+  const budgetChars = Number(opts.budgetChars) || 180_000;
   return Math.min(100, Math.round((chars / Math.max(1000, budgetChars)) * 100));
 }
 
-export function buildComposerTelemetry({ streaming, tokPerSec, ctxPct }) {
+export function buildComposerTelemetry({ streaming, tokPerSec, ctxPct, contextWindowTokens = null }) {
   const tokLabel = tokPerSec !== null && Number.isFinite(tokPerSec) && tokPerSec > 0
     ? `${tokPerSec.toFixed(tokPerSec >= 100 ? 0 : 1)} tok/s`
     : (streaming ? '… tok/s' : '— tok/s');
   const ctxCls = ctxPct >= 85 ? 't-err' : (ctxPct >= 65 ? 't-warn' : '');
-  return h('div', { class: 'composer-telemetry', id: 'composer-telemetry', 'aria-live': 'off', title: 'Live generation velocity & estimated session context fill' }, [
+  const ctxSuffix = contextWindowTokens > 0 ? ` / ${formatContextTokens(contextWindowTokens)}` : '';
+  const title = contextWindowTokens > 0
+    ? `Live velocity & estimated session fill (${ctxPct}% of ${Number(contextWindowTokens).toLocaleString()} tokens, auto-fetched)`
+    : 'Live generation velocity & estimated session context fill (default 180k-char budget)';
+  return h('div', { class: 'composer-telemetry', id: 'composer-telemetry', 'aria-live': 'off', title }, [
     h('span', { id: 'ct-tok', text: `⏱ ${tokLabel}` }),
-    h('span', { class: ctxCls, id: 'ct-ctx', text: `○ ${ctxPct}%` })
+    h('span', { class: ctxCls, id: 'ct-ctx', text: `○ ${ctxPct}%${ctxSuffix}` })
   ]);
 }

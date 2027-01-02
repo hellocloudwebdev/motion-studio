@@ -23,13 +23,18 @@ export function mountVoiceStudioButton({ api, getProjectId, isUnlocked }) {
   const btn = h('button', { type: 'button', class: 'wh-pill', id: 'voice-studio-btn', text: 'Voice Studio', hidden: true });
   host.insertBefore(btn, host.firstChild);
 
-  const dlg = h('dialog', { class: 'vs-dialog', 'aria-labelledby': 'vs-title' });
+  const dlg = h('dialog', { class: 'vs-dialog', closedby: 'any', 'aria-labelledby': 'vs-title' });
   document.body.appendChild(dlg);
 
+  const tabDefs = [
+    ['library', 'Voice Library'],
+    ['pronunciation', 'Pronunciation'],
+    ['local', 'Local TTS']
+  ];
   let activeTab = 'library';
-  async function renderTab() {
+  async function renderTab(focusTab = false) {
     const pid = getProjectId();
-    const content = h('div', { style: 'display:flex;flex-direction:column;gap:10px' });
+    const content = h('div', { id: `vs-panel-${activeTab}`, role: 'tabpanel', 'aria-labelledby': `vs-tab-${activeTab}`, style: 'display:flex;flex-direction:column;gap:10px' });
 
     if (activeTab === 'library') {
       const qIn = h('input', { placeholder: 'Search voices…', 'aria-label': 'Search voices' });
@@ -63,48 +68,53 @@ export function mountVoiceStudioButton({ api, getProjectId, isUnlocked }) {
     } else if (activeTab === 'pronunciation') {
       if (!pid) { content.appendChild(h('div', { class: 'vs-meta', text: 'Select a project to manage its pronunciation dictionary.' })); }
       else {
-        const sample = h('input', { placeholder: 'Test line (e.g. H2O aur Seedha Simple)…', style: 'flex:1' });
-        const previewOut = h('div', { class: 'vs-card' }, [h('span', { class: 'vs-meta', text: 'Enter text and click Preview to inspect language detection & rewrite.' })]);
+        const sample = h('input', { placeholder: 'Test line (e.g. H2O aur Seedha Simple)…', 'aria-label': 'Pronunciation test line', style: 'flex:1' });
+        const previewOut = h('div', { class: 'vs-card', 'aria-live': 'polite' }, [h('span', { class: 'vs-meta', text: 'Enter text and click Preview to inspect language detection & rewrite.' })]);
         const doPreview = async () => {
-          const r = await api('POST', `/api/projects/${encodeURIComponent(pid)}/pronunciation`, { action: 'preview', text: sample.value });
-          previewOut.replaceChildren(
-            h('strong', { text: `Detected: ${r.language?.language} (${r.language?.script}${r.language?.codeSwitched ? ', code-switched' : ''})` }),
-            h('span', { class: 'vs-meta', text: `Original: ${r.originalText}` }),
-            h('span', { class: 'vs-meta', text: `Directed: ${r.directedText}` })
-          );
+          try {
+            const r = await api('POST', `/api/projects/${encodeURIComponent(pid)}/pronunciation`, { action: 'preview', text: sample.value });
+            previewOut.replaceChildren(
+              h('strong', { text: `Detected: ${r.language?.language} (${r.language?.script}${r.language?.codeSwitched ? ', code-switched' : ''})` }),
+              h('span', { class: 'vs-meta', text: `Original: ${r.originalText}` }),
+              h('span', { class: 'vs-meta', text: `Directed: ${r.directedText}` })
+            );
+          } catch (err) {
+            previewOut.replaceChildren(h('span', { class: 'vs-meta', text: `Preview failed: ${err?.message || 'Unable to reach runtime.'}` }));
+          }
         };
         content.append(h('div', { class: 'vs-row' }, [sample, h('button', { type: 'button', class: 'btn small btn-primary', text: 'Preview', onclick: doPreview })]), previewOut);
       }
     } else {
-      const box = h('div', { class: 'vs-meta', text: 'Probing local hardware & opt-in engines…' });
+      const box = h('div', { class: 'vs-meta', text: 'Probing local hardware & Kokoro-82M…' });
       content.appendChild(box);
       api('GET', '/api/voice/local-status').then(s => {
+        const kokoro = s.engines?.kokoro;
         content.replaceChildren(
           h('div', { class: 'vs-card' }, [
             h('strong', { text: `Hardware: ${s.hardware?.device?.toUpperCase()} (${s.hardware?.cpuCount} cores, ${s.hardware?.totalMemoryMb} MB RAM)` }),
-            h('span', { class: 'vs-meta', text: `GPU: ${s.hardware?.gpuName || 'None detected'} · Recommended local TTS: ${s.hardware?.recommendedLocalTts}` })
+            h('span', { class: 'vs-meta', text: `GPU: ${s.hardware?.gpuName || 'None detected'}` })
           ]),
           h('div', { class: 'vs-card' }, [
-            h('strong', { text: `Kokoro-82M: ${s.engines?.kokoro?.available ? 'Ready' : 'Not installed (opt-in)'}` }),
-            h('span', { class: 'vs-meta', text: s.engines?.kokoro?.reason || 'Offline CPU neural TTS (~335 MB, Apache-2.0)' })
+            h('strong', { text: `Kokoro-82M: ${kokoro?.available ? 'Ready' : 'Not ready (opt-in)'}` }),
+            h('span', { class: 'vs-meta', text: kokoro?.reason || `Format: ${kokoro?.format || 'onnx'} · Offline neural TTS (~115 MB int8, Apache-2.0)` })
           ]),
-          h('div', { class: 'vs-card' }, [
-            h('strong', { text: `Qwen3-TTS: ${s.engines?.qwen3?.available ? 'Ready' : 'Not installed (opt-in)'}` }),
-            h('span', { class: 'vs-meta', text: s.engines?.qwen3?.reason || 'Offline multilingual TTS (0.6B/1.7B, Apache-2.0)' })
-          ])
+          h('div', { class: 'vs-meta', text: 'Manage Kokoro-82M install, uninstall, or PC custom model uploads under Settings → Audio & Narration (TTS).' })
         );
       }).catch(err => { box.textContent = err.message; });
     }
 
-    const tabs = h('div', { class: 'vs-tabs', role: 'tablist' }, [
-      ['library', 'Voice Library'],
-      ['pronunciation', 'Pronunciation'],
-      ['local', 'Local TTS']
-    ].map(([id, lbl]) => h('button', {
-      type: 'button', role: 'tab', class: 'vs-tab' + (activeTab === id ? ' active' : ''),
-      'aria-selected': String(activeTab === id), text: lbl,
+    const tabs = h('div', { class: 'vs-tabs', role: 'tablist', 'aria-label': 'Voice Studio views' }, tabDefs.map(([id, lbl]) => h('button', {
+      type: 'button', id: `vs-tab-${id}`, role: 'tab', class: 'vs-tab' + (activeTab === id ? ' active' : ''),
+      'aria-selected': String(activeTab === id), tabindex: activeTab === id ? '0' : '-1', text: lbl,
       onclick: () => { activeTab = id; renderTab(); }
     })));
+    tabs.addEventListener('keydown', e => {
+      const idx = tabDefs.findIndex(([id]) => id === activeTab);
+      if (e.key === 'ArrowRight') { e.preventDefault(); activeTab = tabDefs[(idx + 1) % tabDefs.length][0]; renderTab(true); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); activeTab = tabDefs[(idx - 1 + tabDefs.length) % tabDefs.length][0]; renderTab(true); }
+      else if (e.key === 'Home') { e.preventDefault(); activeTab = tabDefs[0][0]; renderTab(true); }
+      else if (e.key === 'End') { e.preventDefault(); activeTab = tabDefs[tabDefs.length - 1][0]; renderTab(true); }
+    });
 
     dlg.replaceChildren(
       h('div', { class: 'vs-head' }, [
@@ -113,6 +123,7 @@ export function mountVoiceStudioButton({ api, getProjectId, isUnlocked }) {
       ]),
       h('div', { class: 'vs-body' }, [tabs, content])
     );
+    if (focusTab) dlg.querySelector(`#vs-tab-${activeTab}`)?.focus();
   }
 
   btn.addEventListener('click', () => { renderTab(); dlg.showModal(); });

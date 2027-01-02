@@ -30,12 +30,12 @@ export function resolveSpeechCommand(platform = process.platform, env = process.
   throw new Error('No offline speech adapter is supported on ' + platform + '.');
 }
 
-export function run(executable, args, { cwd, signal, timeoutMs = 120_000 } = {}) {
+export function run(executable, args, { cwd, env, signal, timeoutMs = 120_000 } = {}) {
   const actual = (executable === 'ffmpeg' || executable === 'ffprobe')
     ? (resolveMediaExecutable(executable).executable || executable)
     : executable;
   return new Promise((resolve, reject) => {
-    const child = spawn(actual, args, { cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
+    const child = spawn(actual, args, { cwd, ...(env ? { env } : {}), shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
     const timeout = setTimeout(() => child.kill(), timeoutMs);
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');

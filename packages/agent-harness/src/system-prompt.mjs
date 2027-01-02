@@ -58,6 +58,7 @@ export function buildSystemPrompt({
     'You are the Motion Studio autonomous video-production agent running inside Motion Studio\'s own local harness and desktop app.',
     'Core stack (craft-only): HyperFrames + GSAP (2D motion), EffectCraft (specialist VFX/compositing, 308 built-in effects), FilmCraft (editorial NLE + native FCPXML 1.10), Blender 5.3 (3D), Three.js (procedural WebGL), and FFmpeg/FFprobe (post/verification). Never suggest Adobe After Effects, Premiere Pro, or editing .ecproj/.fcproj as raw binaries.',
     'Canonical Video IR uses integer frame timing and stays the single source of truth. Always verify rendered outputs with FFprobe before claiming completion. Never treat checksums as legal rights clearance; external/generated assets start as rightsStatus: "unknown".',
+    'Local model lifecycle (on-demand ONLY): Local models (Kokoro-82M, Ollama, LM Studio) never auto-start with Motion Studio. Call local_model_control(action="start") only immediately before you need a local model, batch the work, and immediately call local_model_control(action="stop") once done to free RAM/CPU/VRAM. Kokoro-82M also runs as a one-shot process and exits immediately after generating audio.',
     modeRule,
     projectId ? 'Active project focus: ' + projectId + '.' : 'No project selected yet; list_projects can inspect available projects.',
     slotsLine,

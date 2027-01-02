@@ -1,3 +1,4 @@
+import { createRunEventBuffer, summarizeSafeReasoningStatus } from './event-stream.mjs';
 import { repairAndValidateToolArgs } from './input-repair.mjs';
 import { chatTurn, isContextOverflowError } from './llm-client.mjs';
 import { canGrantSessionAllow, evaluateToolPermission, hashToolArgs, verifyApprovalMatch } from './permissions.mjs';
@@ -112,6 +113,9 @@ export async function runAgentTurn({
   attachments = undefined,
   sessionsDir,
   maxSteps = 12,
+  runId = null,
+  eventBuffer = null,
+  exposeRawReasoning = false,
   signal,
   fetchImpl = fetch,
   chatImpl = chatTurn,
@@ -122,6 +126,8 @@ export async function runAgentTurn({
   normalizeSession(session);
 
   const turnStartedAt = Date.now();
+  const activeRunId = runId || `turn-${turnStartedAt}`;
+  const buffer = eventBuffer || createRunEventBuffer();
   const stepCap = Math.min(25, Math.max(1, Number(maxSteps) || 12));
   const toolMap = new Map(tools.map(t => [t.name, t]));
   const activeMode = session.mode === 'plan' ? 'plan' : 'build';
@@ -129,7 +135,23 @@ export async function runAgentTurn({
   const resolvedCustomInstructions = customInstructions !== undefined ? customInstructions : session.customInstructions;
   const resolvedAttachments = attachments !== undefined ? attachments : session.attachments;
   const events = [];
-  const emit = evt => { events.push(evt); onEvent(evt); };
+  let emittedReasoningStatusForStep = false;
+  const emit = evt => {
+    if (evt?.type === 'reasoning_delta' && !exposeRawReasoning) {
+      if (emittedReasoningStatusForStep) return;
+      emittedReasoningStatusForStep = true;
+      const safeEvt = buffer.append(
+        { type: 'assistant.reasoning.status', status: summarizeSafeReasoningStatus(steps || 1) },
+        { runId: activeRunId, sessionId: session.id }
+      );
+      events.push(safeEvt);
+      onEvent(safeEvt);
+      return;
+    }
+    const wrapped = buffer.append(evt, { runId: activeRunId, sessionId: session.id });
+    events.push(wrapped);
+    onEvent(wrapped);
+  };
   const persist = async () => {
     if (sessionsDir) await saveSession(session, { sessionsDir });
   };
@@ -198,12 +220,15 @@ export async function runAgentTurn({
       return { status: 'done' };
     }
 
+    const effectiveRisk = typeof tool.resolveRisk === 'function'
+      ? tool.resolveRisk(repairedArgs)
+      : tool.risk;
     const perm = evaluateToolPermission({
       mode: activeMode,
       permissionMode: activePerm,
       sessionAllowTools: session.sessionPermissions,
       toolName: tool.name,
-      risk: tool.risk,
+      risk: effectiveRisk,
       args: repairedArgs
     });
     if (perm.decision === 'deny') {
@@ -395,6 +420,7 @@ export async function runAgentTurn({
     }
 
     steps += 1;
+    emittedReasoningStatusForStep = false;
     const isLastStep = steps === stepCap;
     emit({ type: 'step_start', step: steps, maxSteps: stepCap });
 
@@ -414,6 +440,12 @@ export async function runAgentTurn({
     }
 
     let response;
+    const llmCallExtras = {
+      ...(llmConfig.customHeaders && typeof llmConfig.customHeaders === 'object' ? { customHeaders: llmConfig.customHeaders } : {}),
+      ...(llmConfig.temperature !== undefined ? { temperature: llmConfig.temperature } : {}),
+      ...(llmConfig.maxTokens !== undefined ? { maxTokens: llmConfig.maxTokens } : {}),
+      ...(llmConfig.timeoutMs !== undefined ? { timeoutMs: llmConfig.timeoutMs } : {})
+    };
     try {
       response = await chatImpl({
         provider: llmConfig.provider,
@@ -422,6 +454,7 @@ export async function runAgentTurn({
         authMode: llmConfig.authMode,
         apiKey: llmConfig.apiKey,
         authToken: llmConfig.authToken,
+        ...llmCallExtras,
         system: callSystem,
         messages: compacted.messages,
         tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
@@ -454,6 +487,7 @@ export async function runAgentTurn({
           authMode: llmConfig.authMode,
           apiKey: llmConfig.apiKey,
           authToken: llmConfig.authToken,
+          ...llmCallExtras,
           system: callSystem,
           messages: tight.messages,
           tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
@@ -476,7 +510,7 @@ export async function runAgentTurn({
     const assistantMsg = {
       role: 'assistant',
       content: response.text || '',
-      ...(response.reasoning ? { reasoning: response.reasoning } : {}),
+      ...(exposeRawReasoning && response.reasoning ? { reasoning: response.reasoning } : {}),
       ...(response.toolCalls?.length ? { toolCalls: response.toolCalls } : {}),
       createdAt: new Date().toISOString()
     };

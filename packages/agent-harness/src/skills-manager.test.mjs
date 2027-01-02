@@ -36,6 +36,19 @@ test('skills-manager supports create, list, get, update, delete, and rejects uns
     const loaded = await getSkill('kinetic-type', { skillsRoot: dir });
     assert.equal(loaded.id, 'kinetic-type');
 
+    // Verify updateSkill preserves extra YAML frontmatter fields (version, triggers, adapterId)
+    await createSkill({
+      id: 'rich-skill',
+      content: '---\nname: "Rich Skill"\ndescription: "Initial"\nversion: 2.0.0\nadapterId: blender\ntriggers:\n  - 3d\n---\n\n# Old body\n'
+    }, { skillsRoot: dir });
+    const richUpdated = await updateSkill('rich-skill', { description: 'Edited desc', body: '# New body' }, { skillsRoot: dir });
+    assert.match(richUpdated.content, /version: 2\.0\.0/);
+    assert.match(richUpdated.content, /adapterId: blender/);
+    assert.match(richUpdated.content, /triggers:\n {2}- 3d/);
+    assert.equal(richUpdated.description, 'Edited desc');
+    assert.match(richUpdated.body, /# New body/);
+    await deleteSkill('rich-skill', { skillsRoot: dir });
+
     await deleteSkill('kinetic-type', { skillsRoot: dir });
     assert.deepEqual(await listSkills({ skillsRoot: dir }), []);
   } finally {

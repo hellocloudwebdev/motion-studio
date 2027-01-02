@@ -27,7 +27,8 @@ import {
   updateSkill
 } from '../../../packages/agent-harness/src/index.mjs';
 import { chatTurn } from '../../../packages/agent-harness/src/llm-client.mjs';
-import { listFishAudioMcpTools } from '../../../packages/speech-adapter/src/fish-audio.mjs';
+import { FISH_AUDIO_DEFAULT_BASE_URL, FISH_AUDIO_MODELS, listFishAudioMcpTools } from '../../../packages/speech-adapter/src/fish-audio.mjs';
+import { setupKokoroRuntime } from './kokoro-runtime-setup.mjs';
 import {
   craftSettingsPath,
   detectCraftCliCapabilities,
@@ -220,8 +221,9 @@ export function createSettingsRoutes({
     const requestedBase = typeof input.baseUrl === 'string' && input.baseUrl.trim()
       ? input.baseUrl.trim()
       : (savedCfg?.baseUrl || '');
-    const normalizedReqBase = requestedBase.replace(/\/+$/, '');
-    const normalizedSavedBase = String(savedCfg?.baseUrl || '').replace(/\/+$/, '');
+    const normBasePrefix = u => String(u || '').trim().replace(/\/+$/, '').replace(/\/(chat\/completions|responses|messages|images\/generations|videos\/generations|tts|audio\/speech|mcp)$/i, '');
+    const normalizedReqBase = normBasePrefix(requestedBase);
+    const normalizedSavedBase = normBasePrefix(savedCfg?.baseUrl);
     const canReuseVault = Boolean(savedCfg) && normalizedReqBase === normalizedSavedBase && provider === savedCfg.provider;
     const typedKey = typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim() : '';
     const typedTok = typeof input.authToken === 'string' && input.authToken.trim() ? input.authToken.trim() : '';
@@ -231,6 +233,48 @@ export function createSettingsRoutes({
       ? input.authMode.trim().toLowerCase()
       : (savedCfg?.authMode || 'auto');
     const modality = slotId === 'image-gen' ? 'image' : (slotId === 'video-gen' ? 'video' : null);
+
+    if (slotId === 'audio' && provider === 'local') {
+      const cat = await listModels(modelOpts);
+      const localList = (cat.models || []).map(m => ({
+        id: m.id,
+        label: `${m.name || m.id}${m.installed ? ' (installed)' : ' (not installed)'}`
+      }));
+      return {
+        ok: true,
+        slot: slotId,
+        entryId: savedCfg?.entryId || entryId || null,
+        provider,
+        endpoint: 'local:model-catalog',
+        models: localList,
+        totalAvailable: localList.length
+      };
+    }
+
+    const fishAudioCatalog = () => FISH_AUDIO_MODELS.map(id => ({
+      id,
+      label: id.endsWith('-free') ? `${id} (Fish Audio free tier)` : `${id} (Fish Audio)`
+    }));
+
+    const isDefaultFishBase = (() => {
+      if (!requestedBase) return true;
+      try { return new URL(requestedBase).origin === FISH_AUDIO_DEFAULT_BASE_URL; }
+      catch { return false; }
+    })();
+
+    if (slotId === 'audio' && provider === 'fish-audio' && isDefaultFishBase) {
+      const catalog = fishAudioCatalog();
+      return {
+        ok: true,
+        slot: slotId,
+        entryId: savedCfg?.entryId || entryId || null,
+        provider,
+        endpoint: 'builtin:fish-audio-catalog',
+        models: catalog,
+        totalAvailable: catalog.length,
+        warning: 'Fish Audio does not expose a REST /models endpoint; loaded the built-in Fish Audio model list.'
+      };
+    }
 
     try {
       const resModels = await listProviderModels({
@@ -255,9 +299,15 @@ export function createSettingsRoutes({
           provider,
           endpoint: err?.endpoint || null,
           models: [],
-          warning: `Provider "${provider}" does not expose a standard /models endpoint. Enter a model ID manually.`
+          warning: slotId === 'audio'
+            ? `Provider "${provider}" does not expose a standard /models endpoint. Use "Fetch MCP tools" for MCP servers or enter a model ID manually.`
+            : `Provider "${provider}" does not expose a standard /models endpoint. Enter a model ID manually.`
         };
       }
+      const keyMismatchHint = !canReuseVault && !typedKey && !typedTok && (savedCfg?.apiKey || savedCfg?.authToken)
+        && (err?.httpStatus === 401 || err?.httpStatus === 403)
+        ? ' Stored credentials were withheld because Base URL or provider changed — save first or enter the key above.'
+        : '';
       return {
         ok: false,
         slot: slotId,
@@ -265,7 +315,7 @@ export function createSettingsRoutes({
         provider,
         endpoint: err?.endpoint || null,
         models: [],
-        warning: err?.message || 'Could not fetch models from provider.'
+        warning: (err?.message || 'Could not fetch models from provider.') + keyMismatchHint
       };
     }
   }
@@ -411,9 +461,10 @@ export function createSettingsRoutes({
         const body = await readJson(req).catch(() => ({}));
         setProgress(modelId, {
           active: true, phase: 'starting', downloadedBytes: 0, totalBytes: null, percent: null,
-          message: 'Connecting to Hugging Face…', error: null
+          message: 'Connecting to model server…', error: null
         });
         try {
+          const isKokoroBundle = modelId === 'kokoro-82m-filmcraft';
           const result = await downloadModel(modelId, {
             ...modelOpts,
             downloadUrl: body.downloadUrl || null,
@@ -425,13 +476,19 @@ export function createSettingsRoutes({
               const byteLabel = p.totalBytes
                 ? `${formatBytesShort(p.downloadedBytes)} / ${formatBytesShort(p.totalBytes)}`
                 : formatBytesShort(p.downloadedBytes);
+              const rawPct = Number.isFinite(p.percent) ? p.percent : null;
+              const scaledPct = isKokoroBundle && rawPct !== null
+                ? Math.min(85, Math.round(rawPct * 0.85))
+                : rawPct;
               setProgress(modelId, {
-                active: p.phase !== 'installed',
-                phase: p.phase || 'downloading',
+                active: isKokoroBundle ? true : p.phase !== 'installed',
+                phase: p.phase === 'installed' && isKokoroBundle ? 'installing-runtime' : (p.phase || 'downloading'),
                 downloadedBytes: p.downloadedBytes || 0,
                 totalBytes: p.totalBytes ?? null,
-                percent: Number.isFinite(p.percent) ? p.percent : null,
-                message: p.phase === 'installed' ? 'Installed' : `${fileLabel}${byteLabel}`,
+                percent: scaledPct,
+                message: p.phase === 'installed'
+                  ? (isKokoroBundle ? 'Weights downloaded; setting up runtime…' : 'Installed')
+                  : `${fileLabel}${byteLabel}`,
                 error: null
               });
             },
@@ -449,12 +506,29 @@ export function createSettingsRoutes({
               return { installed: true, stdout: stdout.trim().slice(-400), status: verified };
             }
           });
+          let runtimeSetup = null;
+          if (isKokoroBundle && result?.modelDir && body.skipRuntimeSetup !== true) {
+            runtimeSetup = await setupKokoroRuntime(result.modelDir, {
+              onProgress: rp => setProgress(modelId, {
+                active: true,
+                phase: rp.phase || 'installing-runtime',
+                downloadedBytes: result.byteSize || 0,
+                totalBytes: result.byteSize || null,
+                percent: Number.isFinite(rp.percent) ? rp.percent : null,
+                message: rp.message || 'Installing runtime…',
+                error: null
+              })
+            });
+          }
+          const doneMsg = runtimeSetup?.warnings?.length
+            ? `Installed (note: ${runtimeSetup.warnings[0]})`
+            : 'Installed & ready';
           setProgress(modelId, {
             active: false, phase: 'installed', downloadedBytes: result.byteSize || 0,
-            totalBytes: result.byteSize || null, percent: 100, message: 'Installed', error: null
+            totalBytes: result.byteSize || null, percent: 100, message: doneMsg, error: null
           });
           const listed = await listModelsWithStatus();
-          return send(res, 200, { ...listed, ...result }), true;
+          return send(res, 200, { ...listed, ...result, ...(runtimeSetup ? { runtimeSetup } : {}) }), true;
         } catch (err) {
           setProgress(modelId, { active: false, phase: 'error', percent: null, message: String(err?.message || err), error: String(err?.message || err) });
           throw err;

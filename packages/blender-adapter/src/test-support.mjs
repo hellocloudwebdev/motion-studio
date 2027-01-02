@@ -1,5 +1,6 @@
 import { rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { resolveBlenderCommand } from '../../../scripts/software-detect.mjs';
 
 let toolchain = null;
 
@@ -11,11 +12,12 @@ function probe(executable, args) {
   });
 }
 
-// Fixture and recovery tests need Blender, FFprobe and FFmpeg on PATH;
-// environments without them skip instead of failing the suite.
+// Fixture and recovery tests need Blender (via PATH or standard install root),
+// FFprobe and FFmpeg; environments without them skip instead of failing.
 export async function blenderToolchainAvailable() {
   if (toolchain === null) {
-    const [blender, ffprobe, ffmpeg] = await Promise.all([probe('blender', ['--version']), probe('ffprobe', ['-version']), probe('ffmpeg', ['-version'])]);
+    const blenderBin = process.env.BLENDER_BIN || process.env.BLENDER_PATH || resolveBlenderCommand() || 'blender';
+    const [blender, ffprobe, ffmpeg] = await Promise.all([probe(blenderBin, ['--version']), probe('ffprobe', ['-version']), probe('ffmpeg', ['-version'])]);
     toolchain = blender && ffprobe && ffmpeg;
   }
   return toolchain;

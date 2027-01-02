@@ -7,8 +7,42 @@ import { createHash, randomUUID } from 'node:crypto';
 
 export const AGENT_MODES = new Set(['plan', 'build']);
 export const PERMISSION_MODES = new Set(['ask', 'allow-workspace']);
-export const TOOL_RISK_LEVELS = new Set(['read', 'write', 'render', 'external-paid', 'mcp-write']);
+export const TOOL_RISK_LEVELS = new Set(['read', 'write', 'render', 'external-paid', 'destructive', 'publish', 'mcp-write']);
 const SESSION_ALLOWABLE_RISKS = new Set(['write', 'render']);
+
+const DESTRUCTIVE_TOOL_RE = /(?:^|[_.-])(delete|remove|drop|destroy|purge|reset|uninstall|wipe|revoke|truncate|clear)(?:$|[_.-])/i;
+const PUBLISH_TOOL_RE = /(?:^|[_.-])(publish|upload|deploy|send_email|post|tweet|release|push)(?:$|[_.-])/i;
+const PAID_TOOL_RE = /(?:^|[_.-])(search_stock|search_web|generate_video|generate_image|synthesize|tts_render|transcribe)(?:$|[_.-])/i;
+const READ_ONLY_PREFIX_RE = /^(list|get|read|inspect|describe|check|probe|validate|route|analyze|compare|calculate|build_design|echo|ping|status|health|voices|search_local|query|find|fetch_metadata|preview_info)([_.-]|$)/i;
+const MUTATING_HINT_RE = /(?:^|[_.-])(create|update|save|write|set|add|apply|edit|patch|move|copy|rename|import|export|render|build|run|exec|execute|batch|download|install|assign|trim|split|razor)(?:$|[_.-])/i;
+
+export function classifyMcpToolRisk({ serverId = '', toolName = '', annotations = {}, policyOverrides = {} } = {}) {
+  const fullKey = `${serverId}:${toolName}`;
+  const override = policyOverrides?.[fullKey] ?? policyOverrides?.[toolName];
+  if (override && TOOL_RISK_LEVELS.has(override)) return override;
+
+  const name = String(toolName || '').trim();
+  const baseName = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
+  if (annotations?.destructiveHint === true || DESTRUCTIVE_TOOL_RE.test(name) || DESTRUCTIVE_TOOL_RE.test(baseName)) {
+    return 'destructive';
+  }
+  if (PUBLISH_TOOL_RE.test(name) || PUBLISH_TOOL_RE.test(baseName)) {
+    return 'publish';
+  }
+  if (PAID_TOOL_RE.test(name) || PAID_TOOL_RE.test(baseName)) {
+    return 'external-paid';
+  }
+  if (annotations?.readOnlyHint === true && !MUTATING_HINT_RE.test(baseName)) {
+    return 'read';
+  }
+  if (READ_ONLY_PREFIX_RE.test(baseName) && !MUTATING_HINT_RE.test(baseName)) {
+    return 'read';
+  }
+  if (/(?:^|[_.-])(render|export|compile|deliver)(?:$|[_.-])/i.test(baseName)) {
+    return 'render';
+  }
+  return 'mcp-write';
+}
 
 export function stableStringify(value) {
   if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';

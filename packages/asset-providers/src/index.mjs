@@ -8,5 +8,9 @@ export {
 export { generateVideoClip, buildVideoClipPlan, DEFAULT_VIDEO_PALETTE, VIDEO_CLIP_TERMS } from './generate-video-clip.mjs';
 export { searchStockVideos, downloadStockVideo, assertValidStockQuery, STOCK_TERMS_NOTE } from './stock-provider.mjs';
 export { searchStockImages, generateCustomImage, generateCustomVideo, searchCustomWeb } from './custom-providers.mjs';
+export {
+  MEDIA_CAPABILITY_KEYS, MEDIA_PROVIDER_MATRIX, createBuiltinMediaRegistry,
+  createMediaProviderAdapter, normalizeMediaError, resolveAdapterForCapability
+} from './capability-registry.mjs';
 export { attachProviderReceipt, PROVIDER_CAPABILITIES, GENERATED_ASSET_TERMS, GENERATED_ASSET_LICENSE } from './provider-receipt.mjs';
 export { inside } from './runtime.mjs';

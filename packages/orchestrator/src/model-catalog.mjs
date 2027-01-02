@@ -39,41 +39,29 @@ async function updateModelState(configDir, updater) {
   finally { if (stateWriteQueues.get(key) === next) stateWriteQueues.delete(key); }
 }
 
-const KOKORO_HF_BASE = 'https://huggingface.co/hexgrad/Kokoro-82M/resolve/main';
-const KOKORO_HF_FILES = Object.freeze([
-  { path: 'config.json', bytes: 2351 },
-  { path: 'kokoro-v1_0.pth', bytes: 327212226 },
-  { path: 'voices/af_heart.pt', bytes: 523425 },
-  { path: 'voices/af_bella.pt', bytes: 523425 },
-  { path: 'voices/af_nicole.pt', bytes: 523430 },
-  { path: 'voices/am_michael.pt', bytes: 523435 },
-  { path: 'voices/am_fenrir.pt', bytes: 523430 },
-  { path: 'voices/am_puck.pt', bytes: 523420 },
-  { path: 'voices/af_aoede.pt', bytes: 523425 },
-  { path: 'voices/af_kore.pt', bytes: 523420 },
-  { path: 'voices/af_sarah.pt', bytes: 523425 },
-  { path: 'voices/hf_alpha.pt', bytes: 523425 },
-  { path: 'voices/hf_beta.pt', bytes: 523420 },
-  { path: 'voices/hm_omega.pt', bytes: 523425 },
-  { path: 'voices/hm_psi.pt', bytes: 523351 }
+const KOKORO_ONNX_BASE = 'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0';
+const KOKORO_ONNX_FILES = Object.freeze([
+  { path: 'kokoro-v1.0.int8.onnx', bytes: 92361271 },
+  { path: 'voices-v1.0.bin', bytes: 28214398 }
 ]);
-const KOKORO_HF_TOTAL_BYTES = KOKORO_HF_FILES.reduce((sum, f) => sum + f.bytes, 0);
+const KOKORO_ONNX_TOTAL_BYTES = KOKORO_ONNX_FILES.reduce((sum, f) => sum + f.bytes, 0);
 
 export const DEFAULT_MODEL_CATALOG = [
   {
     id: 'kokoro-82m-filmcraft',
-    name: 'Kokoro-82M Neural Voices',
+    name: 'Kokoro-82M ONNX (int8)',
     category: 'voice',
-    usage: 'Official hexgrad/Kokoro-82M weights + 9 English & 4 Hindi voices (opt-in)',
-    sizeLabel: '~334 MB',
-    totalBytes: KOKORO_HF_TOTAL_BYTES,
+    usage: 'Lightest & fastest CPU neural TTS (English + Hindi voices, opt-in)',
+    sizeLabel: '~115 MB',
+    totalBytes: KOKORO_ONNX_TOTAL_BYTES,
     vramHint: 'CPU / low RAM',
-    license: 'Apache-2.0 (Kokoro-82M by hexgrad)',
+    license: 'Apache-2.0 (Kokoro-82M / kokoro-onnx)',
     downloadKind: 'huggingface-bundle',
-    repoId: 'hexgrad/Kokoro-82M',
-    sourceUrl: 'https://huggingface.co/hexgrad/Kokoro-82M',
+    source: 'github-release',
+    repoId: 'thewh1teagle/kokoro-onnx',
+    sourceUrl: 'https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0',
     downloadUrl: null,
-    files: KOKORO_HF_FILES.map(f => ({ ...f, url: `${KOKORO_HF_BASE}/${f.path}` })),
+    files: KOKORO_ONNX_FILES.map(f => ({ ...f, url: `${KOKORO_ONNX_BASE}/${f.path}` })),
     installedByDefault: false,
     builtin: true
   }
@@ -693,7 +681,7 @@ async function downloadModelLocked(id, {
         byteSize: completedBytes,
         sha256,
         files: receipts,
-        source: 'huggingface',
+        source: entry.source || 'huggingface',
         repoId: entry.repoId || null,
         sourceUrl: entry.sourceUrl,
         downloadedAt: new Date().toISOString()

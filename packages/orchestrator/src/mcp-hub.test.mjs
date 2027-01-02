@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildClientMcpConfigs, callMcpServerTool, deleteMcpServer, listMcpServers, probeMcpServer, saveMcpServer } from './mcp-hub.mjs';
+import { buildClientMcpConfigs, callMcpServerTool, closeAllMcpClients, deleteMcpServer, listMcpServers, probeMcpServer, saveMcpServer } from './mcp-hub.mjs';
 import { generateApprovalKeyPair } from '../../craft-mcp-client/src/index.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -66,6 +66,7 @@ test('mcp-hub exposes built-in Craft servers, validates custom stdio/http server
       assert.equal(/[A-Za-z]:\\/.test(text), false, 'URL-only configs must not contain Windows drive paths');
     }
   } finally {
+    await closeAllMcpClients();
     await rm(cfg, { recursive: true, force: true });
   }
 });
@@ -95,6 +96,7 @@ test('mcp-hub probes the real motion-studio stdio MCP server and discovers all e
     assert.equal(denied.governanceGate, 'mcp-hub');
     assert.match(denied.reason, /Human-signed approval/i);
   } finally {
+    await closeAllMcpClients();
     await rm(cfg, { recursive: true, force: true });
   }
 });

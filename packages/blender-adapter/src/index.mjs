@@ -3,10 +3,13 @@ import { lstat, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/pr
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { resolveMediaExecutable } from '../../ffmpeg/src/resolve.mjs';
+import { resolveBlenderCommand } from '../../../scripts/software-detect.mjs';
 import {
   BLENDER_MATERIAL_PRESETS,
   CYCLES_PROFILES,
   GEOMETRY_NODE_RECIPES,
+  RECIPE_IMPLEMENTATION_KIND,
+  RECIPE_IMPLEMENTATION_MAP,
   parseBlenderRenderLogLine,
   resolveMaterialPreset,
   validateCyclesSettings,
@@ -16,6 +19,8 @@ export {
   BLENDER_MATERIAL_PRESETS,
   CYCLES_PROFILES,
   GEOMETRY_NODE_RECIPES,
+  RECIPE_IMPLEMENTATION_KIND,
+  RECIPE_IMPLEMENTATION_MAP,
   parseBlenderRenderLogLine,
   resolveMaterialPreset,
   validateCyclesSettings,
@@ -133,33 +138,62 @@ def make_object(item):
     make_geometry_nodes(item, obj)
     return obj
 
+def _new_geonodes_modifier(obj, group_name):
+    tree = bpy.data.node_groups.new(name=group_name, type='GeometryNodeTree')
+    tree.interface.new_socket(name='Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
+    tree.interface.new_socket(name='Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    mod = obj.modifiers.new(name=group_name, type='NODES')
+    mod.node_group = tree
+    g_in = tree.nodes.new('NodeGroupInput')
+    g_out = tree.nodes.new('NodeGroupOutput')
+    return tree, g_in, g_out
+
 def make_geometry_nodes(item, obj):
     gn = item.get('geometryNodes')
     if not gn:
         return None
     recipe = gn.get('recipe')
+    group_name = 'MotionStudioGN_' + item['id'] + '_' + recipe
+    tree, g_in, g_out = _new_geonodes_modifier(obj, group_name)
+    links = tree.links
     if recipe == 'smooth-subdiv':
-        mod = obj.modifiers.new(name='MotionStudioSubdiv', type='SUBSURF')
-        mod.levels = int(gn.get('levels', 2))
-        mod.render_levels = int(gn.get('levels', 2))
+        sub = tree.nodes.new('GeometryNodeSubdivisionSurface')
+        sub.inputs['Level'].default_value = int(gn.get('levels', 2))
+        links.new(g_in.outputs['Geometry'], sub.inputs['Mesh'])
+        links.new(sub.outputs['Mesh'], g_out.inputs['Geometry'])
     elif recipe == 'bevel-extrude':
-        mod = obj.modifiers.new(name='MotionStudioBevel', type='BEVEL')
-        mod.width = float(gn.get('width', 0.08))
-        mod.segments = int(gn.get('segments', 3))
+        if hasattr(bpy.types, 'GeometryNodeMeshBevel'):
+            bevel = tree.nodes.new('GeometryNodeMeshBevel')
+            bevel.inputs['Offset'].default_value = float(gn.get('width', 0.08))
+            bevel.inputs['Segments'].default_value = int(gn.get('segments', 3))
+            links.new(g_in.outputs['Geometry'], bevel.inputs['Mesh'])
+            links.new(bevel.outputs['Mesh'], g_out.inputs['Geometry'])
+        else:
+            raise RuntimeError('Blender build does not ship GeometryNodeMeshBevel; refusing silent fallback to legacy modifier.')
     elif recipe == 'scatter-grid':
         cx = int(gn.get('countX', 3)); cy = int(gn.get('countY', 3)); sp = float(gn.get('spacing', 2.2))
-        ax = obj.modifiers.new(name='MotionStudioGridX', type='ARRAY')
-        ax.count = cx; ax.use_relative_offset = False; ax.use_constant_offset = True; ax.constant_offset_displace = (sp, 0.0, 0.0)
-        ay = obj.modifiers.new(name='MotionStudioGridY', type='ARRAY')
-        ay.count = cy; ay.use_relative_offset = False; ay.use_constant_offset = True; ay.constant_offset_displace = (0.0, sp, 0.0)
+        grid = tree.nodes.new('GeometryNodeMeshGrid')
+        grid.inputs['Size X'].default_value = max(0.0, (cx - 1) * sp)
+        grid.inputs['Size Y'].default_value = max(0.0, (cy - 1) * sp)
+        grid.inputs['Vertices X'].default_value = max(1, cx)
+        grid.inputs['Vertices Y'].default_value = max(1, cy)
+        inst = tree.nodes.new('GeometryNodeInstanceOnPoints')
+        realize = tree.nodes.new('GeometryNodeRealizeInstances')
+        links.new(grid.outputs['Mesh'], inst.inputs['Points'])
+        links.new(g_in.outputs['Geometry'], inst.inputs['Instance'])
+        links.new(inst.outputs['Instances'], realize.inputs['Geometry'])
+        links.new(realize.outputs['Geometry'], g_out.inputs['Geometry'])
     elif recipe == 'radial-array':
         count = int(gn.get('count', 8)); radius = float(gn.get('radius', 3.0))
-        import math
-        for idx in range(1, count):
-            angle = (2.0 * math.pi * idx) / count
-            dup = obj.copy(); dup.data = obj.data
-            dup.location = (obj.location.x + math.cos(angle) * radius, obj.location.y + math.sin(angle) * radius, obj.location.z)
-            bpy.context.scene.collection.objects.link(dup)
+        circle = tree.nodes.new('GeometryNodeCurvePrimitiveCircle')
+        circle.inputs['Resolution'].default_value = max(3, count)
+        circle.inputs['Radius'].default_value = radius
+        inst = tree.nodes.new('GeometryNodeInstanceOnPoints')
+        realize = tree.nodes.new('GeometryNodeRealizeInstances')
+        links.new(circle.outputs['Curve'], inst.inputs['Points'])
+        links.new(g_in.outputs['Geometry'], inst.inputs['Instance'])
+        links.new(inst.outputs['Instances'], realize.inputs['Geometry'])
+        links.new(realize.outputs['Geometry'], g_out.inputs['Geometry'])
     return gn
 
 def make_physics(item, obj):
@@ -275,15 +309,19 @@ scene = bpy.context.scene
 available_engines = {item.identifier for item in bpy.types.RenderSettings.bl_rna.properties['engine'].enum_items}
 render_engine = 'BLENDER_EEVEE_NEXT' if 'BLENDER_EEVEE_NEXT' in available_engines else 'BLENDER_EEVEE'
 requested_renderer = spec.get('renderer') or 'eevee'
+engine_fallback_used = False
 if requested_renderer == 'cycles':
     # Cycles registers through its add-on, so it is absent from the static RNA
     # enum; assigning it is the only reliable capability check (TypeError when
-    # the add-on is disabled).
+    # the add-on is disabled). Fail closed unless allowEngineFallback is True.
     try:
         scene.render.engine = 'CYCLES'
         render_engine = 'CYCLES'
-    except TypeError:
-        pass
+    except TypeError as exc:
+        if spec.get('allowEngineFallback') is True:
+            engine_fallback_used = True
+        else:
+            raise RuntimeError('Requested renderer CYCLES is unavailable in this Blender build; refusing silent fallback to EEVEE. Original error: ' + str(exc))
 scene.render.engine = render_engine
 quality = spec.get('quality') or {}
 cycles_cfg = spec.get('cycles') or {}
@@ -352,6 +390,7 @@ if physics_planes:
     floor.modifiers.new(name='MotionStudioCollision', type='COLLISION')
     if any(item.get('physics', {}).get('rigidBody') for item in spec['objects']):
         bpy.ops.rigidbody.object_add(type='PASSIVE')
+physics_bake_status = 'none'
 if any(item.get('physics') for item in spec['objects']):
     scene.frame_set(scene.frame_start)
     try:
@@ -359,8 +398,9 @@ if any(item.get('physics') for item in spec['objects']):
             scene.rigidbody_world.point_cache.frame_start = scene.frame_start
             scene.rigidbody_world.point_cache.frame_end = scene.frame_end
         bpy.ops.ptcache.bake_all(bake=True)
-    except Exception:
-        pass
+        physics_bake_status = 'baked'
+    except Exception as exc:
+        raise RuntimeError('Blender physics cache bake failed: ' + str(exc))
 os.makedirs(spec['outputDirectory'], exist_ok=True)
 single_frame = spec.get('singleFrame')
 requested_frames = spec.get('frames')
@@ -384,7 +424,7 @@ for frame in frame_list:
     scene.render.filepath = os.path.join(spec['outputDirectory'], 'frame_' + str(frame).zfill(4))
     bpy.ops.render.render(write_still=True)
 with open(spec['metadataPath'], 'w', encoding='utf-8') as handle:
-    json.dump({'width': spec['width'], 'height': spec['height'], 'fpsNumerator': spec['fpsNumerator'], 'fpsDenominator': spec['fpsDenominator'], 'durationFrames': spec['durationFrames'], 'alpha': spec['alpha'], 'quality': spec.get('quality') or {}, 'requestedRenderer': requested_renderer, 'renderer': render_engine, 'particleObjects': [item['id'] for item in spec['objects'] if item.get('particles')], 'physicsObjects': [item['id'] for item in spec['objects'] if item.get('physics')], 'blenderVersion': bpy.app.version_string}, handle, indent=2)
+    json.dump({'width': spec['width'], 'height': spec['height'], 'fpsNumerator': spec['fpsNumerator'], 'fpsDenominator': spec['fpsDenominator'], 'durationFrames': spec['durationFrames'], 'alpha': spec['alpha'], 'quality': spec.get('quality') or {}, 'requestedRenderer': requested_renderer, 'renderer': render_engine, 'engineFallbackUsed': engine_fallback_used, 'physicsBakeStatus': physics_bake_status, 'geometryRecipeImplementation': 'geometry-nodes', 'particleObjects': [item['id'] for item in spec['objects'] if item.get('particles')], 'physicsObjects': [item['id'] for item in spec['objects'] if item.get('physics')], 'blenderVersion': bpy.app.version_string}, handle, indent=2)
 `;
 
 function safeProjectId(value) {
@@ -582,7 +622,7 @@ function buildAssetObject(layer, content, transform, keyframes, materialParams, 
 export const BLENDER_QUALITY_PROFILES = { draft: 16, standard: 64, high: 128, final: 256 };
 const BLENDER_RENDERERS = new Set(['eevee', 'cycles']);
 
-export function buildBlenderSceneSpec(project, scene, { outputDirectory, metadataPath, projectRoot, quality } = {}) {
+export function buildBlenderSceneSpec(project, scene, { outputDirectory, metadataPath, projectRoot, quality, allowEngineFallback = process.env.MOTION_STUDIO_ALLOW_BLENDER_FALLBACK === '1' } = {}) {
   if (!project?.project || !scene?.id || !Number.isInteger(scene.durationFrames) || scene.durationFrames <= 0) throw new Error('A valid project and scene with integer-frame duration are required.');
   const fps = project.project.frameRate, canvas = project.project.canvas;
   if (!outputDirectory || !metadataPath) throw new Error('Output frame directory and metadata path are required.');
@@ -621,6 +661,7 @@ export function buildBlenderSceneSpec(project, scene, { outputDirectory, metadat
     durationFrames: scene.durationFrames, alpha: Boolean(outputContract?.alpha),
     quality: { name: qualityName, samples: BLENDER_QUALITY_PROFILES[qualityName] },
     ...(outputContract?.renderer ? { renderer: outputContract.renderer } : {}),
+    ...(allowEngineFallback ? { allowEngineFallback: true } : {}),
     ...(cycles ? { cycles } : {}),
     camera: validateCamera(scene.camera, scene.durationFrames),
     ...(lighting ? { lighting } : {}),
@@ -679,9 +720,38 @@ export function blenderSpecHash(spec) {
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
+export function validatePngIntegrity(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 33) return { valid: false, reason: 'too-short' };
+  if (!bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return { valid: false, reason: 'bad-signature' };
+  let offset = 8;
+  let sawIhdr = false;
+  let sawIend = false;
+  while (offset + 8 <= bytes.length) {
+    const length = bytes.readUInt32BE(offset);
+    const type = bytes.toString('ascii', offset + 4, offset + 8);
+    const nextOffset = offset + 12 + length;
+    if (nextOffset > bytes.length) return { valid: false, reason: 'truncated-chunk' };
+    if (offset === 8) {
+      if (type !== 'IHDR' || length !== 13) return { valid: false, reason: 'missing-ihdr' };
+      sawIhdr = true;
+    }
+    if (type === 'IEND') {
+      if (length !== 0) return { valid: false, reason: 'invalid-iend' };
+      sawIend = true;
+      offset = nextOffset;
+      break;
+    }
+    offset = nextOffset;
+  }
+  if (!sawIhdr) return { valid: false, reason: 'missing-ihdr' };
+  if (!sawIend) return { valid: false, reason: 'missing-iend' };
+  if (offset !== bytes.length) return { valid: false, reason: 'trailing-bytes' };
+  return { valid: true, reason: null };
+}
+
 async function hasValidPngHeader(file) {
   const bytes = await readFile(file);
-  return bytes.length >= 24 && bytes.subarray(0, 8).equals(PNG_SIGNATURE);
+  return validatePngIntegrity(bytes).valid;
 }
 
 async function collectFrameEvidence(framesDir, durationFrames, { validatePng = false } = {}) {
@@ -704,12 +774,17 @@ async function collectFrameEvidence(framesDir, durationFrames, { validatePng = f
   };
 }
 
+function resolveBlenderExecutable() {
+  return process.env.BLENDER_BIN || process.env.BLENDER_PATH || resolveBlenderCommand() || 'blender';
+}
+
 async function runBlender({ engineRoot, specPath, driverPath, threads, signal, onLine }) {
   const args = ['--background', '--factory-startup'];
   if (threads !== undefined) args.push('--threads', String(threads));
   args.push('--python', driverPath, '--', '--spec', specPath);
+  const blenderBin = resolveBlenderExecutable();
   return await new Promise((resolve, reject) => {
-    const child = spawn('blender', args, { cwd: engineRoot, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
+    const child = spawn(blenderBin, args, { cwd: engineRoot, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let stdout = '', stderr = '';
     for (const [stream, name] of [[child.stdout, 'stdout'], [child.stderr, 'stderr']]) {
       stream.setEncoding('utf8'); stream.on('data', chunk => { if (name === 'stdout') stdout += chunk; else stderr += chunk; onLine({ stream: name, text: chunk }); });

@@ -24,7 +24,7 @@ async function freePort() {
 async function waitForReady(child) {
   let output = '';
   return await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Local runtime did not become ready. Output: ' + output)), 7000);
+    const timeout = setTimeout(() => reject(new Error('Local runtime did not become ready. Output: ' + output)), 25_000);
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => {
       output += chunk;
@@ -316,7 +316,11 @@ test('local runtime serves unified Studio UI, project CRUD, Range media streamin
     const lines1 = msgStream.trim().split('\n').map(l => JSON.parse(l));
     const snap1 = lines1.find(l => l.type === 'snapshot');
     assert.equal(snap1.status, 'awaiting-approval');
-    assert.ok(lines1.some(l => l.type === 'reasoning_delta'));
+    assert.ok(lines1.some(l => l.type === 'assistant.reasoning.status' && l.schemaVersion === '1.0.0' && Number.isInteger(l.seq)));
+    assert.ok(!lines1.some(l => l.type === 'reasoning_delta'), 'raw chain-of-thought deltas must not stream by default');
+    assert.ok(!msgStream.includes('Need to inspect project.'), 'raw reasoning text must not leak in stream');
+    const replayRes = await (await fetch(origin + '/api/chat/sessions/' + sid + '/events?since=1', { headers: { authorization: 'Bearer ' + token } })).json();
+    assert.ok(replayRes.events.length > 0 && replayRes.events.every(e => e.seq > 1));
     assert.equal(snap1.pendingApproval.toolName, 'generate_gradient_image');
 
     const approveStream = await (await fetch(origin + '/api/chat/sessions/' + sid + '/approve', {

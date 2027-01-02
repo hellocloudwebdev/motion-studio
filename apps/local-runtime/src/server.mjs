@@ -12,6 +12,7 @@ import { createCraftSessionBroker } from '../../../packages/craft-session/src/in
 import { createPlatformRoutes } from './platform-routes.mjs';
 import { createPhase7Routes } from './phase7-routes.mjs';
 import { createRenderJobsRoutes } from './render-jobs-routes.mjs';
+import { createProductionRunRoutes } from './production-run-routes.mjs';
 import { createMcpEcosystemRoutes } from './mcp-ecosystem-routes.mjs';
 import { createMcpHttpRoutes } from './mcp-http-routes.mjs';
 import { createMediaRoutes } from './media-routes.mjs';
@@ -86,7 +87,8 @@ const STATIC_ASSETS = new Set([
   '/editor.js', '/editor-model.js', '/editor.css',
   '/ai-workspace-ext.js', '/ai-workspace-ext.css', '/render-queue-ext.js', '/render-queue-ext.css',
   '/mcp-governance-ext.js', '/mcp-governance-ext.css', '/rich-studio-ext.js', '/rich-studio-ext.css',
-  '/voice-studio-ext.js', '/voice-studio-ext.css'
+  '/voice-studio-ext.js', '/voice-studio-ext.css',
+  '/production-workspace-ext.js', '/production-workspace-ext.css'
 ]);
 const CSP = [
   "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
@@ -192,6 +194,7 @@ const providerOpts = { ...(configDir ? { configDir } : {}), env: process.env, se
 const platformRoutes = createPlatformRoutes({ configDir, skillsRoot: SKILLS_ROOT, send, readJson });
 const phase7Routes = createPhase7Routes({ configDir, projectsRoot: PROJECTS_ROOT, sessOpts, activeTurnControllers, send, readJson });
 const renderJobsRoutes = createRenderJobsRoutes({ projectsRoot: PROJECTS_ROOT, configDir, send, readJson });
+const productionRunRoutes = createProductionRunRoutes({ configDir, projectsRoot: PROJECTS_ROOT, send, readJson });
 const mcpEcosystemRoutes = createMcpEcosystemRoutes({
   configDir, projectsRoot: PROJECTS_ROOT, skillsRoot: SKILLS_ROOT,
   runtimeBaseUrl: `http://${host}:${Number.isInteger(requestedPort) && requestedPort > 0 ? requestedPort : 47831}`,
@@ -271,6 +274,7 @@ const server = createServer(async (req, res) => {
     if (await platformRoutes.handle(req, res, pathname, parsedUrl)) return;
     if (await phase7Routes.handle(req, res, pathname, parsedUrl)) return;
     if (await renderJobsRoutes.handle(req, res, pathname, parsedUrl)) return;
+    if (await productionRunRoutes.handle(req, res, pathname, parsedUrl)) return;
     if (await mcpEcosystemRoutes.handle(req, res, pathname, parsedUrl)) return;
     if (await settingsRoutes.handle(req, res, pathname, parsedUrl)) return;
     if (await chatRoutes.handle(req, res, pathname)) return;
@@ -289,9 +293,10 @@ server.on('error', err => {
   console.error(err?.message || err);
   process.exit(1);
 });
-server.once('close', () => { craftBroker.closeAll().catch(() => {}); try { opLog.close(); } catch {} });
+server.once('close', () => { craftBroker.closeAll().catch(() => {}); import('../../../packages/orchestrator/src/mcp-hub.mjs').then(m => m.closeAllMcpClients()).catch(() => {}); try { opLog.close(); } catch {} });
 server.listen(requestedPort, host, () => {
   const addr = server.address();
   actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
+  void productionRunRoutes.reconcileOnStartup();
   console.log(`Motion Studio local runtime listening on http://${host}:${actualPort}`);
 });

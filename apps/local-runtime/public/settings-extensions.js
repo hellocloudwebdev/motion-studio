@@ -181,11 +181,117 @@ export function buildIntegrationsPane({ api, toast, getActiveProjectId }) {
   return container;
 }
 
-export function buildSkillsRegistryPane({ api, toast, getActiveProjectId }) {
+export function buildSkillsRegistryPane({ api, toast, confirmAction, getActiveProjectId, onSkillsChanged }) {
   const container = makeEl('div', { class: 'settings-card' });
+  const editorHost = makeEl('div', { class: 'settings-section' });
   const testerHost = makeEl('div', { class: 'settings-section' });
   const listHost = makeEl('div', { class: 'settings-section' }, [makeEl('p', { class: 'dim', text: 'Loading skills…' })]);
   let scope = 'global';
+  let editingId = null;
+
+  const skIdIn = makeEl('input', { id: 'sr-skill-id', type: 'text', class: 'mono', placeholder: 'e.g. my-custom-skill', autocomplete: 'off' });
+  const skNameIn = makeEl('input', { id: 'sr-skill-name', type: 'text', placeholder: 'Display name' });
+  const skDescIn = makeEl('input', { id: 'sr-skill-desc', type: 'text', placeholder: 'When the agent should load this skill' });
+  const skBodyIn = makeEl('textarea', { id: 'sr-skill-body', rows: '6', class: 'mono', placeholder: '# Workflow\n\nDescribe the steps, constraints, and checks for this skill.' });
+  const editorHeading = makeEl('h2', { text: 'Add Skill' });
+  const saveBtn = makeEl('button', { type: 'button', class: 'btn small btn-primary', text: 'Create skill' });
+  const cancelEditBtn = makeEl('button', { type: 'button', class: 'btn small', text: 'Cancel', hidden: true });
+  const deleteEditBtn = makeEl('button', { type: 'button', class: 'btn small btn-danger', text: 'Delete skill', hidden: true });
+
+  const resetEditor = () => {
+    editingId = null;
+    skIdIn.value = '';
+    skIdIn.disabled = false;
+    skNameIn.value = '';
+    skDescIn.value = '';
+    skBodyIn.value = '';
+    editorHeading.textContent = 'Add Skill';
+    saveBtn.textContent = 'Create skill';
+    cancelEditBtn.hidden = true;
+    deleteEditBtn.hidden = true;
+  };
+
+  const openSkillForEdit = async id => {
+    try {
+      const res = await api('GET', '/api/skills/' + encodeURIComponent(id));
+      const sk = res.skill || {};
+      editingId = sk.id || id;
+      skIdIn.value = editingId;
+      skIdIn.disabled = true;
+      skNameIn.value = sk.name || editingId;
+      skDescIn.value = sk.description || '';
+      skBodyIn.value = sk.body || '';
+      editorHeading.textContent = `Modify Skill: ${editingId}`;
+      saveBtn.textContent = 'Save changes';
+      cancelEditBtn.hidden = false;
+      deleteEditBtn.hidden = false;
+      editorHost.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      skNameIn.focus();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  };
+
+  const confirmAndDeleteSkill = async id => {
+    const ok = typeof confirmAction === 'function'
+      ? await confirmAction({
+        title: `Delete skill “${id}”?`,
+        message: `Permanently removes skills/${id}/SKILL.md from disk.`,
+        confirmLabel: 'Delete skill'
+      })
+      : false;
+    if (!ok) return;
+    try {
+      const res = await api('DELETE', '/api/skills/' + encodeURIComponent(id));
+      if (editingId === id) resetEditor();
+      if (typeof onSkillsChanged === 'function') onSkillsChanged(res.skills || []);
+      toast(`Deleted skill "${id}".`, 'ok');
+      load();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  };
+
+  cancelEditBtn.addEventListener('click', resetEditor);
+  deleteEditBtn.addEventListener('click', () => { if (editingId) void confirmAndDeleteSkill(editingId); });
+  saveBtn.addEventListener('click', async () => {
+    const rawId = (editingId || skIdIn.value).trim().toLowerCase();
+    if (!rawId) { toast('Skill ID is required (2-64 lowercase letters, digits, or hyphens).', 'err'); skIdIn.focus(); return; }
+    saveBtn.disabled = true;
+    try {
+      const payload = {
+        id: rawId,
+        name: skNameIn.value.trim() || rawId,
+        description: skDescIn.value.trim(),
+        body: skBodyIn.value
+      };
+      const res = editingId
+        ? await api('PUT', '/api/skills/' + encodeURIComponent(editingId), payload)
+        : await api('POST', '/api/skills', payload);
+      if (typeof onSkillsChanged === 'function') onSkillsChanged(res.skills || []);
+      toast(editingId ? `Updated skill "${rawId}".` : `Created skill "${rawId}".`, 'ok');
+      if (!editingId) resetEditor();
+      load();
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  editorHost.append(
+    makeEl('div', { class: 'settings-row' }, [
+      editorHeading,
+      makeEl('button', { type: 'button', class: 'btn small', text: '+ New skill', onclick: () => { resetEditor(); skIdIn.focus(); } })
+    ]),
+    makeEl('div', { class: 'form-grid' }, [
+      makeEl('div', { class: 'field' }, [makeEl('label', { for: 'sr-skill-id', text: 'Skill ID (folder under skills/)' }), skIdIn]),
+      makeEl('div', { class: 'field' }, [makeEl('label', { for: 'sr-skill-name', text: 'Name' }), skNameIn]),
+      makeEl('div', { class: 'field full' }, [makeEl('label', { for: 'sr-skill-desc', text: 'Description' }), skDescIn]),
+      makeEl('div', { class: 'field full' }, [makeEl('label', { for: 'sr-skill-body', text: 'SKILL.md body' }), skBodyIn])
+    ]),
+    makeEl('div', { class: 'row-actions' }, [saveBtn, cancelEditBtn, deleteEditBtn])
+  );
 
   const taskInput = makeEl('input', { type: 'text', placeholder: 'e.g. Create kinetic typography with EffectCraft VFX' });
   const previewOut = makeEl('div', { class: 'dim' });
@@ -236,6 +342,14 @@ export function buildSkillsRegistryPane({ api, toast, getActiveProjectId }) {
               makeEl('p', { class: 'dim', text: skill.description })
             ]),
             makeEl('div', { class: 'row-actions' }, [
+              makeEl('button', {
+                type: 'button', class: 'btn small', text: 'Edit',
+                onclick: () => openSkillForEdit(skill.id)
+              }),
+              makeEl('button', {
+                type: 'button', class: 'btn small btn-danger', text: 'Delete',
+                onclick: () => confirmAndDeleteSkill(skill.id)
+              }),
               skill.enabledSource === 'project' ? makeEl('button', {
                 type: 'button', class: 'btn small btn-ghost', text: 'Reset override',
                 onclick: async () => {
@@ -305,9 +419,10 @@ export function buildSkillsRegistryPane({ api, toast, getActiveProjectId }) {
     makeEl('div', { class: 'settings-head' }, [
       makeEl('div', {}, [
         makeEl('h1', { text: 'Skills Manager' }),
-        makeEl('p', { text: 'Skills are independent of adapters. Configure global or project overrides and custom instructions.' })
+        makeEl('p', { text: 'Add, modify, delete, or toggle skills across global and project scopes. Existing frontmatter metadata is preserved on save.' })
       ])
     ]),
+    editorHost,
     testerHost,
     listHost
   );

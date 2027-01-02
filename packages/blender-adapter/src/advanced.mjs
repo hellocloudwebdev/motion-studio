@@ -1,6 +1,7 @@
-// Phase 10: Cycles explicit profiles, declarative Geometry Nodes recipes
-// (ZERO arbitrary Python execution), named PBR material presets, and
-// structured live Blender render-log progress parsing.
+// Phase 10 / Phase 8 upgraded: Cycles explicit profiles, native Blender 5.x
+// GeometryNodeTree recipes (ZERO arbitrary Python execution; see
+// RECIPE_IMPLEMENTATION_MAP), named PBR material presets, and structured live
+// Blender render-log progress parsing.
 
 export const CYCLES_PROFILES = Object.freeze({
   draft: Object.freeze({ samples: 16, maxBounces: 4, denoising: false, adaptiveSampling: true, device: 'CPU', threads: 2 }),
@@ -24,6 +25,15 @@ export const GEOMETRY_NODE_RECIPES = Object.freeze([
   'bevel-extrude',
   'smooth-subdiv'
 ]);
+
+export const RECIPE_IMPLEMENTATION_KIND = 'geometry-nodes';
+
+export const RECIPE_IMPLEMENTATION_MAP = Object.freeze({
+  'scatter-grid': 'GeometryNodeMeshGrid+InstanceOnPoints+RealizeInstances',
+  'radial-array': 'GeometryNodeCurvePrimitiveCircle+InstanceOnPoints+RealizeInstances',
+  'bevel-extrude': 'GeometryNodeMeshBevel',
+  'smooth-subdiv': 'GeometryNodeSubdivisionSurface'
+});
 
 export function resolveMaterialPreset(presetName, overrides = {}) {
   const base = BLENDER_MATERIAL_PRESETS[presetName];

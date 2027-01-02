@@ -2,13 +2,17 @@
 // turn streaming (extracted from server.mjs in Phase 3 Task 3.4).
 
 import { loadProviderConfig, resolveProviderSlotRuntime } from '../../../packages/orchestrator/src/provider-config.mjs';
+import { listAgentRuns, loadAgentRun } from '../../../packages/orchestrator/src/agent-supervisor.mjs';
+import path from 'node:path';
 import {
   SLASH_COMMANDS,
   compactSessionWithMeta,
   createMotionStudioTools,
+  createRunEventBuffer,
   createSession,
   deleteSession,
   enqueueInbox,
+  fetchModelContextWindow,
   forkSession,
   listProviderModels,
   listSessions,
@@ -45,6 +49,15 @@ export function createChatRoutes({
   readJson,
   HttpError
 }) {
+  const sessionEventBuffers = new Map();
+  const getEventBuffer = sid => {
+    let buf = sessionEventBuffers.get(sid);
+    if (!buf) {
+      buf = createRunEventBuffer({ maxEvents: 500 });
+      sessionEventBuffers.set(sid, buf);
+    }
+    return buf;
+  };
   return {
     async handle(req, res, pathname) {
       if (req.method === 'GET' && pathname === '/api/chat/commands') {
@@ -73,6 +86,23 @@ export function createChatRoutes({
         } catch (err) {
           return send(res, 200, { provider: llmSlot.provider, entryId: llmSlot.entryId, activeModel: llmSlot.model, models: fallback, warning: err.message }), true;
         }
+      }
+      if (req.method === 'GET' && pathname === '/api/chat/models/context') {
+        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        const reqEntryId = reqUrl.searchParams.get('entryId')?.trim().toLowerCase() || null;
+        const llmSlot = await resolveProviderSlotRuntime('llm', reqEntryId ? { ...providerOpts, entryId: reqEntryId } : providerOpts).catch(() => resolveProviderSlotRuntime('llm', providerOpts));
+        const modelId = reqUrl.searchParams.get('model')?.trim() || llmSlot.model || '';
+        const info = await fetchModelContextWindow({
+          provider: llmSlot.provider,
+          baseUrl: llmSlot.baseUrl,
+          model: modelId,
+          authMode: llmSlot.authMode,
+          apiKey: llmSlot.apiKey,
+          authToken: llmSlot.authToken,
+          customHeaders: llmSlot.customHeaders,
+          timeoutMs: 6000
+        });
+        return send(res, 200, { ...info, entryId: llmSlot.entryId }), true;
       }
       if (req.method === 'GET' && pathname === '/api/chat/sessions') {
         return send(res, 200, { sessions: await listSessions(sessOpts) }), true;
@@ -178,6 +208,25 @@ export function createChatRoutes({
         if (ctrl) ctrl.abort();
         return send(res, 200, { ok: true, cancelled: Boolean(ctrl) }), true;
       }
+      const agentRunsRoot = configDir ? path.join(configDir, 'agent-runs') : null;
+      if (req.method === 'GET' && pathname === '/api/agent-runs') {
+        return send(res, 200, { runs: await listAgentRuns(agentRunsRoot) }), true;
+      }
+      const agentRunMatch = /^\/api\/agent-runs\/([a-zA-Z0-9_-]{1,80})$/.exec(pathname);
+      if (req.method === 'GET' && agentRunMatch) {
+        const run = await loadAgentRun(agentRunsRoot, agentRunMatch[1]);
+        if (!run) return send(res, 404, { error: 'Agent run not found.' }), true;
+        return send(res, 200, { run }), true;
+      }
+      const eventsMatch = /^\/api\/chat\/sessions\/([a-zA-Z0-9_-]{4,80})\/events$/.exec(pathname);
+      if (eventsMatch && req.method === 'GET') {
+        const sid = eventsMatch[1];
+        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        const cursor = req.headers['last-event-id'] || reqUrl.searchParams.get('since') || null;
+        const buf = getEventBuffer(sid);
+        const replayed = buf.replaySince(cursor);
+        return send(res, 200, { sessionId: sid, ...replayed }), true;
+      }
       const turnMatch = /^\/api\/chat\/sessions\/([a-zA-Z0-9_-]{4,80})\/(message|approve)$/.exec(pathname);
       if (turnMatch && req.method === 'POST') {
         const sessionId = turnMatch[1];
@@ -188,13 +237,17 @@ export function createChatRoutes({
         }
         const ctrl = new AbortController();
         activeTurnControllers.set(sessionId, ctrl);
+        const eventBuffer = getEventBuffer(sessionId);
+        const runId = `turn-${Date.now()}`;
+        const detachOnDisconnect = body.detachOnDisconnect === true;
         const wantsStream = String(req.headers.accept || '').includes('application/x-ndjson');
         const writeEvent = evt => {
+          const envelope = evt?.schemaVersion && evt?.seq ? evt : eventBuffer.append(evt, { runId, sessionId });
           if (res.writableEnded || res.destroyed) return;
-          res.write(JSON.stringify(evt) + '\n');
+          res.write(JSON.stringify(envelope) + '\n');
         };
         const onClientClose = () => {
-          if (!res.writableEnded) ctrl.abort();
+          if (!res.writableEnded && !detachOnDisconnect) ctrl.abort();
         };
         res.once('close', onClientClose);
         let session = null;
@@ -365,6 +418,9 @@ export function createChatRoutes({
             agentProfile,
             customInstructions: combinedInstructions,
             attachments: session.attachments,
+            runId,
+            eventBuffer,
+            exposeRawReasoning: false,
             ...sessOpts,
             signal: ctrl.signal
           };
