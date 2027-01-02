@@ -108,17 +108,30 @@ test('render-jobs HTTP routes support enqueue, dedupe, validation, get, cancel, 
     customRunner: async ctx => {
       runCount += 1;
       if (ctx.job.targetId === 'slow-cancel') {
-        await ctx.update('rendering', { progress: 40, currentStage: 'rendering', log: 'Mock slow render started.' });
-        await new Promise((resolve, reject) => {
-          const timer = setTimeout(resolve, 5000);
-          ctx.signal.addEventListener('abort', () => {
-            sawAbort = true;
-            clearTimeout(timer);
-            const err = new Error('Mock runner aborted');
-            err.name = 'AbortError';
-            reject(err);
-          }, { once: true });
-        });
+        const onAbort = () => { sawAbort = true; };
+        if (ctx.signal.aborted) { sawAbort = true; const err = new Error('Mock runner aborted'); err.name = 'AbortError'; throw err; }
+        ctx.signal.addEventListener('abort', onAbort, { once: true });
+        try {
+          await ctx.update('rendering', { progress: 40, currentStage: 'rendering', log: 'Mock slow render started.' });
+          await new Promise((resolve, reject) => {
+            if (ctx.signal.aborted) {
+              sawAbort = true;
+              const err = new Error('Mock runner aborted');
+              err.name = 'AbortError';
+              return reject(err);
+            }
+            const timer = setTimeout(resolve, 5000);
+            ctx.signal.addEventListener('abort', () => {
+              sawAbort = true;
+              clearTimeout(timer);
+              const err = new Error('Mock runner aborted');
+              err.name = 'AbortError';
+              reject(err);
+            }, { once: true });
+          });
+        } finally {
+          ctx.signal.removeEventListener('abort', onAbort);
+        }
       }
       if (ctx.job.targetId === 'flaky-retry' && shouldFailFirst) {
         shouldFailFirst = false;
@@ -130,6 +143,11 @@ test('render-jobs HTTP routes support enqueue, dedupe, validation, get, cancel, 
       if (ctx.job.targetId === 'hang-sweep') {
         await ctx.update('rendering', { progress: 50, currentStage: 'rendering' });
         await new Promise((resolve, reject) => {
+          if (ctx.signal.aborted) {
+            const err = new Error('Swept by heartbeat timeout');
+            err.name = 'AbortError';
+            return reject(err);
+          }
           const timer = setTimeout(resolve, 5000);
           ctx.signal.addEventListener('abort', () => {
             clearTimeout(timer);
